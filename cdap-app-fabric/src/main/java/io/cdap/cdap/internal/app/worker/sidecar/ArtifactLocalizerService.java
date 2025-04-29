@@ -86,7 +86,7 @@ public class ArtifactLocalizerService extends AbstractIdleService {
           injector.getInstance(Key.get(new TypeLiteral<Codec<AccessToken>>() { }));
       handlers.add(new TaskWorkerClientAuthHttpHandler(cConf, tokenManager, accessTokenCodec));
     }
-    this.httpService = commonNettyHttpServiceFactory.builder(Constants.Service.TASK_WORKER)
+    this.httpService = commonNettyHttpServiceFactory.builder(Constants.Service.TASK_WORKER, false)
         .setHost(InetAddress.getLoopbackAddress().getHostName())
         .setPort(cConf.getInt(Constants.ArtifactLocalizer.PORT))
         .setBossThreadPoolSize(cConf.getInt(Constants.ArtifactLocalizer.BOSS_THREADS))

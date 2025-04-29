@@ -47,6 +47,7 @@ import io.cdap.cdap.common.app.RunIds;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.discovery.URIScheme;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
@@ -239,7 +240,8 @@ public class RuntimeServiceRoutingTest {
           bind(MetricsCollectionService.class).to(NoOpMetricsCollectionService.class);
         }
       },
-      new NoOpAuditLogModule()
+      new NoOpAuditLogModule(),
+      new UserCredentialAeadEncryptionModule()
     );
 
     messagingService = injector.getInstance(MessagingService.class);
@@ -714,7 +716,7 @@ public class RuntimeServiceRoutingTest {
             public void modify(ChannelPipeline pipeline) {
               EventExecutor dispatcherExecutor = pipeline.context("dispatcher").executor();
               pipeline.addBefore(dispatcherExecutor, "dispatcher", "authenticator",
-                  new AuthenticationChannelHandler(true, false, null));
+                  new AuthenticationChannelHandler(true, false, false, null, null));
             }
           })
           .setHttpHandlers(fileFetcher)

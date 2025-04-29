@@ -1461,7 +1461,7 @@ public class DirectRuntimeRequestValidatorTest {
               // handler share the same thread for SecurityRequestContext (ThreadLocal).
               EventExecutor executor = pipeline.context("dispatcher").executor();
               pipeline.addBefore(executor, "dispatcher", "authenticator",
-                  new AuthenticationChannelHandler(true, false, null));
+                  new AuthenticationChannelHandler(true, false, false, null, null));
             }
           })
           .setHttpHandlers(new EnforcedRunRecordHandler(

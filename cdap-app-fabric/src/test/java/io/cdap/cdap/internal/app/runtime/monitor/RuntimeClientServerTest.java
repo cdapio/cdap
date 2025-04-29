@@ -166,6 +166,7 @@ public class RuntimeClientServerTest {
       new IOModule(),
       RemoteAuthenticatorModules.getNoOpModule(),
       new NoOpAuditLogModule(),
+      new UserCredentialAeadEncryptionModule(),
       new InMemoryDiscoveryModule(),
       new LocalLocationModule(),
       new MessagingServerRuntimeModule().getInMemoryModules(),

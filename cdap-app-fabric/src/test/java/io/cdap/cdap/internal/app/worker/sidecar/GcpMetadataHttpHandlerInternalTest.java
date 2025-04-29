@@ -23,6 +23,7 @@ import io.cdap.cdap.common.ServiceException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.discovery.URIScheme;
+import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
 import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.NoOpInternalAuthenticator;
@@ -119,7 +120,7 @@ public class GcpMetadataHttpHandlerInternalTest {
     RemoteClientFactory remoteClientFactory =
         new RemoteClientFactory(discoveryService, new NoOpInternalAuthenticator());
     httpService = new CommonNettyHttpServiceBuilder(cConf, "test",
-        new NoOpMetricsCollectionService(), auditLogContexts -> {})
+        new NoOpMetricsCollectionService(), true, auditLogContexts -> {}, new NoOpAeadCipher())
         // GcpMetadataTaskContextUtil connects to the loopback address.
         .setHost(InetAddress.getLoopbackAddress().getHostName())
         .setHttpHandlers(
@@ -947,7 +948,7 @@ public class GcpMetadataHttpHandlerInternalTest {
   private static NettyHttpService startService(CConfiguration cConf,
       GcpMetadataHttpHandlerInternal handler) throws Exception {
     NettyHttpService service = new CommonNettyHttpServiceBuilder(cConf, "test",
-        new NoOpMetricsCollectionService(), auditLogContexts -> {})
+        new NoOpMetricsCollectionService(), false, auditLogContexts -> {}, new NoOpAeadCipher())
         .setHttpHandlers(handler)
         .setChannelPipelineModifier(new ChannelPipelineModifier() {
           @Override

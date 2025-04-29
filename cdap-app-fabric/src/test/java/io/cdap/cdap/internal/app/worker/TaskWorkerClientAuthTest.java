@@ -29,6 +29,7 @@ import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
+import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
@@ -302,7 +303,7 @@ public class TaskWorkerClientAuthTest {
     ArtifactLocalizer artifactLocalizer = new ArtifactLocalizer(cConf, remoteClientFactory,
         (namespaceId, retryStrategy) -> Mockito.mock(ArtifactManager.class));
     artifactLocalizerService = new ArtifactLocalizerService(cConf, artifactLocalizer,
-        new CommonNettyHttpServiceFactory(cConf, METRICS, auditLogContexts -> { }),
+        new CommonNettyHttpServiceFactory(cConf, METRICS, auditLogContexts -> { }, new NoOpAeadCipher()),
         remoteClientFactory, new NoOpRemoteAuthenticator(), injector);
     Services.startAndWait(artifactLocalizerService);
   }
@@ -311,7 +312,7 @@ public class TaskWorkerClientAuthTest {
       InMemoryDiscoveryService discoveryService) {
     taskWorkerService = new TaskWorkerService(cConf, SConfiguration.create(), discoveryService,
         discoveryService, METRICS,
-        new CommonNettyHttpServiceFactory(cConf, METRICS, auditLogContexts -> { }));
+        new CommonNettyHttpServiceFactory(cConf, METRICS, auditLogContexts -> { }, new NoOpAeadCipher()));
     Services.startAndWait(taskWorkerService);
   }
 

@@ -25,6 +25,7 @@ import io.cdap.cdap.common.ServiceException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.discovery.URIScheme;
+import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.features.Feature;
@@ -89,8 +90,8 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
   public static void init() throws Exception {
     workerHandler = new StubWorkerHandler();
     httpService = new CommonNettyHttpServiceBuilder(CConfiguration.create(), "test",
-        new NoOpMetricsCollectionService(), auditLogContexts -> {
-    })
+        new NoOpMetricsCollectionService(), false, auditLogContexts -> {
+    }, new NoOpAeadCipher())
         .setHttpHandlers(workerHandler)
         .build();
     httpService.start();
@@ -157,7 +158,7 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
     workerHandler.setResponseDelayMillis(1000L);
     RemoteTaskExecutor executor = new RemoteTaskExecutor(cConf, new NoOpMetricsCollectionService(),
         newClientFactory(cConf), RemoteTaskExecutor.Type.TASK_WORKER,
-        new HttpRequestConfig(1000, 200, false));
+        new HttpRequestConfig(1000, 200, false), new NoOpAeadCipher());
 
     try {
       executor.runTask(taskRequest(TENANT_NAMESPACE));
@@ -310,7 +311,7 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
     register(Constants.Service.SYSTEM_WORKER);
     RemoteTaskExecutor systemExecutor = new RemoteTaskExecutor(systemConf,
         new NoOpMetricsCollectionService(), newClientFactory(systemConf),
-        RemoteTaskExecutor.Type.SYSTEM_WORKER);
+        RemoteTaskExecutor.Type.SYSTEM_WORKER, new NoOpAeadCipher());
     assertTooManyRequestsRetriedAsRetryableException("system-worker", systemExecutor,
         maxRetries + 1);
 
@@ -425,7 +426,7 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
     workerHandler.setResponseDelayMillis(1000L);
     RemoteTaskExecutor executor = new RemoteTaskExecutor(cConf, new NoOpMetricsCollectionService(),
         newClientFactory(cConf), RemoteTaskExecutor.Type.TASK_WORKER,
-        new HttpRequestConfig(1000, 200, false));
+        new HttpRequestConfig(1000, 200, false), new NoOpAeadCipher());
 
     try {
       executor.runTask(taskRequest(TENANT_NAMESPACE));
@@ -520,7 +521,7 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
 
     RemoteTaskExecutor executor = new RemoteTaskExecutor(managerEnabledConf(),
         new NoOpMetricsCollectionService(), newClientFactory(managerEnabledConf()),
-        RemoteTaskExecutor.Type.SYSTEM_WORKER);
+        RemoteTaskExecutor.Type.SYSTEM_WORKER, new NoOpAeadCipher());
 
     byte[] result = executor.runTask(taskRequest(TENANT_NAMESPACE));
 
@@ -577,7 +578,7 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
 
   private RemoteTaskExecutor newExecutor(CConfiguration cConf) {
     return new RemoteTaskExecutor(cConf, new NoOpMetricsCollectionService(),
-        newClientFactory(cConf), RemoteTaskExecutor.Type.TASK_WORKER);
+        newClientFactory(cConf), RemoteTaskExecutor.Type.TASK_WORKER, new NoOpAeadCipher());
   }
 
   private void register(String serviceName) {
