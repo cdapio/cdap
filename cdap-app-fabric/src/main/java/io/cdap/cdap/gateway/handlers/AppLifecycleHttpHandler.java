@@ -29,13 +29,17 @@ import com.google.gson.stream.JsonWriter;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import io.cdap.cdap.api.artifact.ArtifactScope;
+import io.cdap.cdap.api.common.HttpErrorStatusProvider;
 import io.cdap.cdap.api.feature.FeatureFlagsProvider;
 import io.cdap.cdap.api.security.AccessException;
+import io.cdap.cdap.api.service.worker.RemoteExecutionException;
+import io.cdap.cdap.api.service.worker.RemoteTaskException;
 import io.cdap.cdap.app.runtime.ProgramRuntimeService;
 import io.cdap.cdap.app.store.ApplicationFilter;
 import io.cdap.cdap.app.store.ScanApplicationsRequest;
 import io.cdap.cdap.common.ApplicationNotFoundException;
 import io.cdap.cdap.common.ArtifactAlreadyExistsException;
+import io.cdap.cdap.common.ArtifactNotFoundException;
 import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.ConflictException;
 import io.cdap.cdap.common.InvalidArtifactException;
@@ -102,6 +106,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import javax.annotation.Nullable;
 import javax.ws.rs.DELETE;
 import javax.ws.rs.DefaultValue;
@@ -132,6 +137,15 @@ public class AppLifecycleHttpHandler extends AbstractAppLifecycleHttpHandler {
   private final AccessEnforcer accessEnforcer;
   private final AuthenticationContext authenticationContext;
   private final FeatureFlagsProvider featureFlagsProvider;
+
+  private static final Map<String, BiFunction<String, RemoteExecutionException, HttpErrorStatusProvider>>
+    REMOTE_EXCEPTION_MAPPERS = Map.of(
+        BadRequestException.class.getName(), BadRequestException::new,
+        InvalidArtifactException.class.getName(), BadRequestException::new,
+        NotFoundException.class.getName(), NotFoundException::new,
+        ArtifactNotFoundException.class.getName(), NotFoundException::new,
+        NotImplementedException.class.getName(), (msg, ex) -> new NotImplementedException(msg)
+    );
 
   @Inject
   AppLifecycleHttpHandler(CConfiguration configuration,
@@ -569,8 +583,13 @@ public class AppLifecycleHttpHandler extends AbstractAppLifecycleHttpHandler {
     validateApplicationId(namespaceId, appName);
     Set<ArtifactScope> allowedArtifactScopes = getArtifactScopes(artifactScopes);
     // Always upgrade the latest version
-    ApplicationId appId = applicationLifecycleService.upgradeLatestApplication(
-        new ApplicationReference(namespaceId, appName), allowedArtifactScopes, allowSnapshot);
+    ApplicationId appId;
+    try {
+      appId = applicationLifecycleService.upgradeLatestApplication(
+          new ApplicationReference(namespaceId, appName), allowedArtifactScopes, allowSnapshot);
+    } catch (RemoteExecutionException e) {
+      throw (Exception) toStatusCodeProviderException(e);
+    }
     ApplicationUpdateDetail updateDetail = new ApplicationUpdateDetail(appId);
     responder.sendJson(HttpResponseStatus.OK, GSON.toJson(updateDetail));
   }
@@ -626,6 +645,9 @@ public class AppLifecycleHttpHandler extends AbstractAppLifecycleHttpHandler {
                 new NotImplementedException(errorMessage));
           } catch (InvalidArtifactException | NotFoundException e) {
             updateDetail = new ApplicationUpdateDetail(appId, e);
+          } catch (RemoteExecutionException e) {
+            HttpErrorStatusProvider statusException = toStatusCodeProviderException(e);
+            updateDetail = new ApplicationUpdateDetail(appId, statusException);
           } catch (Exception e) {
             updateDetail = new ApplicationUpdateDetail(appId,
                 new ServiceException("Upgrade failed due to internal error.", e,
@@ -643,6 +665,20 @@ public class AppLifecycleHttpHandler extends AbstractAppLifecycleHttpHandler {
       chunkResponder.sendChunk(Unpooled.wrappedBuffer(outputStream.toByteArray()));
     }
   }
+
+private HttpErrorStatusProvider toStatusCodeProviderException(RemoteExecutionException e) {
+  RemoteTaskException cause = e.getCause();
+  String exceptionClass = cause != null ? cause.getRemoteExceptionClassName() : null;
+  String message = cause != null ? cause.getMessage() : e.getMessage();
+
+  var mapper = REMOTE_EXCEPTION_MAPPERS.get(exceptionClass);
+  if (mapper != null) {
+    return mapper.apply(message, e);
+  }
+
+  return new ServiceException(
+      "Upgrade failed due to internal error.", e, HttpResponseStatus.INTERNAL_SERVER_ERROR);
+}
 
   /**
    * Gets {@link ApplicationDetail} for a set of applications. It expects a post body as a array of
