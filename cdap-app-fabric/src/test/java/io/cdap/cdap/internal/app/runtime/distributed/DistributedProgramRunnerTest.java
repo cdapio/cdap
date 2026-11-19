@@ -94,8 +94,10 @@ public class DistributedProgramRunnerTest {
   @Test
   public void testJvmOpts() throws URISyntaxException {
     cConf.set(Constants.AppFabric.PROGRAM_JVM_OPTS, "-Dkey1=val1");
-    BasicArguments userArgs =
-        new BasicArguments(ImmutableMap.of(SystemArguments.JVM_OPTS, "-Dkey2=val2"));
+    cConf.set(Constants.AppFabric.PROGRAM_USER_JVM_OPTS_ALLOWED_PROPERTIES,
+        "user.timezone,key2");
+    BasicArguments userArgs = new BasicArguments(
+        ImmutableMap.of(SystemArguments.JVM_OPTS, "-Duser.timezone=UTC -Dkey2=val2"));
     ProgramOptions options =
         new SimpleProgramOptions(program.getId(), new BasicArguments(), userArgs);
 
@@ -103,8 +105,58 @@ public class DistributedProgramRunnerTest {
         Collections.emptyMap());
 
     Assert.assertEquals(
-        "-Dkey1=val1 -Dkey2=val2 -Dlogback.configurationFile=resources.jar/resources/logback.xml"
+        "-Dkey1=val1 -Duser.timezone=UTC -Dkey2=val2"
+            + " -Dlogback.configurationFile=resources.jar/resources/logback.xml"
             + " -DCDAP_LOG_DIR=<LOG_DIR>", preparer.getJvmOpts());
+  }
+
+  @Test
+  public void testJvmOptsRejectsMaliciousFlags() throws URISyntaxException {
+    cConf.set(Constants.AppFabric.PROGRAM_JVM_OPTS, "-XX:+UseG1GC");
+    String[] maliciousPayloads = new String[] {
+        "-Dcustom.injected.flag=PROVEN -XX:OnOutOfMemoryError=/bin/id -Xmx8m",
+        "-XX:OnError=/bin/sh",
+        "-javaagent:/tmp/evil.jar",
+        "-Dfoo=$(id)",
+        "-Dlogback.configurationFile=/tmp/evil.xml",
+        "-Droot.namespace=evil",
+        "-Dhttp.proxyHost=evil.example",
+        "-Dkey2=val2"
+    };
+    for (String payload : maliciousPayloads) {
+      BasicArguments userArgs =
+          new BasicArguments(ImmutableMap.of(SystemArguments.JVM_OPTS, payload));
+      ProgramOptions options =
+          new SimpleProgramOptions(program.getId(), new BasicArguments(), userArgs);
+      try {
+        runner.setJvmOpts(new TestTwillPreparer(), options,
+            new URI("file:///etc/cdap/conf/logback.xml"), Collections.emptyMap());
+        Assert.fail("Expected IllegalArgumentException for payload: " + payload);
+      } catch (IllegalArgumentException expected) {
+        // expected
+      }
+    }
+  }
+
+  @Test
+  public void testValidateOptionsRejectsUnscopedAndScopedJvmOpts() {
+    String[] keys = new String[] {
+        SystemArguments.JVM_OPTS,
+        "spark.mySpark." + SystemArguments.JVM_OPTS,
+        "workflow.*." + SystemArguments.JVM_OPTS
+    };
+    for (String key : keys) {
+      BasicArguments userArgs =
+          new BasicArguments(ImmutableMap.of(key, "-XX:OnOutOfMemoryError=/bin/id"));
+      ProgramOptions options =
+          new SimpleProgramOptions(program.getId(), new BasicArguments(), userArgs);
+      try {
+        runner.validateOptions(program, options);
+        Assert.fail("Expected IllegalArgumentException for key: " + key);
+      } catch (IllegalArgumentException expected) {
+        // expected
+      }
+    }
   }
 
   @Test

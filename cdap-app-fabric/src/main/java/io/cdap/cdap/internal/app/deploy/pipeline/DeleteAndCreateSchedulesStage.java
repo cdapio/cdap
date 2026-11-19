@@ -19,6 +19,8 @@ package io.cdap.cdap.internal.app.deploy.pipeline;
 import com.google.common.reflect.TypeToken;
 import io.cdap.cdap.api.app.ApplicationSpecification;
 import io.cdap.cdap.api.schedule.Trigger;
+import io.cdap.cdap.common.conf.CConfiguration;
+import io.cdap.cdap.internal.app.runtime.SystemArguments;
 import io.cdap.cdap.internal.app.runtime.schedule.ProgramSchedule;
 import io.cdap.cdap.internal.app.runtime.schedule.ScheduleManager;
 import io.cdap.cdap.internal.schedule.ScheduleCreationSpec;
@@ -34,12 +36,14 @@ import java.util.Set;
  */
 public class DeleteAndCreateSchedulesStage extends AbstractStage<ApplicationWithPrograms> {
 
+  private final CConfiguration cConf;
   private final ScheduleManager scheduleManager;
   private final RuntimeImpersonationAuthorizer runtimeImpersonationAuthorizer;
 
-  public DeleteAndCreateSchedulesStage(ScheduleManager scheduleManager,
+  public DeleteAndCreateSchedulesStage(CConfiguration cConf, ScheduleManager scheduleManager,
       RuntimeImpersonationAuthorizer runtimeImpersonationAuthorizer) {
     super(TypeToken.of(ApplicationWithPrograms.class));
+    this.cConf = cConf;
     this.scheduleManager = scheduleManager;
     this.runtimeImpersonationAuthorizer = runtimeImpersonationAuthorizer;
   }
@@ -58,6 +62,7 @@ public class DeleteAndCreateSchedulesStage extends AbstractStage<ApplicationWith
     Set<ProgramSchedule> newSchedules = getProgramScheduleSet(appId, input.getSpecification());
     for (ProgramSchedule schedule : newSchedules) {
       runtimeImpersonationAuthorizer.authorize(schedule.getProperties());
+      SystemArguments.validateJvmOpts(cConf, schedule.getProperties());
     }
     for (ProgramSchedule schedule : scheduleManager.listSchedules(appId)) {
       if (newSchedules.contains(schedule)) {

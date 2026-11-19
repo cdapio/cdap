@@ -28,6 +28,7 @@ import io.cdap.cdap.api.app.ApplicationSpecification;
 import io.cdap.cdap.api.app.ProgramType;
 import io.cdap.cdap.api.workflow.WorkflowSpecification;
 import io.cdap.cdap.app.store.Store;
+import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.data2.dataset2.DatasetFramework;
 import io.cdap.cdap.internal.app.runtime.SystemArguments;
 import io.cdap.cdap.internal.app.runtime.schedule.trigger.TimeTrigger;
@@ -80,8 +81,8 @@ public class ApplicationVerificationStageTest {
         .when(contextAccessEnforcer)
         .enforce(VICTIM_ID, AccessPermission.IMPERSONATE);
 
-    stage = new ApplicationVerificationStage(store, dsFramework, ownerAdmin, authContext,
-        new RuntimeImpersonationAuthorizer(contextAccessEnforcer));
+    stage = new ApplicationVerificationStage(CConfiguration.create(), store, dsFramework,
+        ownerAdmin, authContext, new RuntimeImpersonationAuthorizer(contextAccessEnforcer));
   }
 
   @Test

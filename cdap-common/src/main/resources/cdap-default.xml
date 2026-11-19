@@ -566,6 +566,29 @@
   </property>
 
   <property>
+    <name>app.program.user.jvm.opts.allowed.properties</name>
+    <value>user.timezone,file.encoding</value>
+    <description>
+      Comma-separated allowlist of Java system property keys that may be supplied
+      via the user runtime argument system.program.jvm.opts (as -Dkey=value).
+      Internal CDAP configuration keys and security-sensitive JVM/logging/framework
+      properties are always blocked regardless of this setting.
+    </description>
+  </property>
+
+  <property>
+    <name>app.program.user.jvm.opts.allowed.flags</name>
+    <value></value>
+    <description>
+      Optional comma-separated operator allowlist of exact non-property JVM option tokens
+      (for example, -XX:+UseG1GC,-Xss4m) permitted in user-supplied JVM options during
+      migration. Empty by default (fail-closed). Security-sensitive flags such as
+      -XX:OnOutOfMemoryError, -XX:OnError, -javaagent, -agentpath, -agentlib, -Xbootclasspath,
+      -Xlog, -XX:Flags, -Xmx, -Xms, and @argfiles are always blocked regardless of this setting.
+    </description>
+  </property>
+
+  <property>
     <name>app.max.concurrent.runs</name>
     <value>-1</value>
     <description>

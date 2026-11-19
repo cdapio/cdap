@@ -35,7 +35,10 @@ import io.cdap.cdap.api.workflow.WorkflowSpecification;
 import io.cdap.cdap.app.store.Store;
 import io.cdap.cdap.app.verification.Verifier;
 import io.cdap.cdap.app.verification.VerifyResult;
+import io.cdap.cdap.common.BadRequestException;
+import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.data2.dataset2.DatasetFramework;
+import io.cdap.cdap.internal.app.runtime.SystemArguments;
 import io.cdap.cdap.internal.app.verification.ApplicationVerification;
 import io.cdap.cdap.internal.app.verification.DatasetCreationSpecVerifier;
 import io.cdap.cdap.internal.app.verification.ProgramVerification;
@@ -72,16 +75,19 @@ public class ApplicationVerificationStage extends AbstractStage<ApplicationDeplo
 
   private static final Logger LOG = LoggerFactory.getLogger(ApplicationVerificationStage.class);
   private final Map<Class<?>, Verifier<?>> verifiers = Maps.newIdentityHashMap();
+  private final CConfiguration cConf;
   private final DatasetFramework dsFramework;
   private final Store store;
   private final OwnerAdmin ownerAdmin;
   private final AuthenticationContext authenticationContext;
   private final RuntimeImpersonationAuthorizer runtimeImpersonationAuthorizer;
 
-  public ApplicationVerificationStage(Store store, DatasetFramework dsFramework,
-      OwnerAdmin ownerAdmin, AuthenticationContext authenticationContext,
+  public ApplicationVerificationStage(CConfiguration cConf, Store store,
+      DatasetFramework dsFramework, OwnerAdmin ownerAdmin,
+      AuthenticationContext authenticationContext,
       RuntimeImpersonationAuthorizer runtimeImpersonationAuthorizer) {
     super(TypeToken.of(ApplicationDeployable.class));
+    this.cConf = cConf;
     this.store = store;
     this.dsFramework = dsFramework;
     this.ownerAdmin = ownerAdmin;
@@ -124,10 +130,17 @@ public class ApplicationVerificationStage extends AbstractStage<ApplicationDeplo
       for (ScheduleCreationSpec spec : specification.getProgramSchedules().values()) {
         runtimeImpersonationAuthorizer.authorize(spec.getProperties());
       }
+      verifySchedules(specification);
     }
 
     // Emit the input to next stage.
     emit(input);
+  }
+
+  private void verifySchedules(ApplicationSpecification specification) throws BadRequestException {
+    for (ScheduleCreationSpec scheduleSpec : specification.getProgramSchedules().values()) {
+      SystemArguments.validateJvmOpts(cConf, scheduleSpec.getProperties());
+    }
   }
 
   private void verifySpec(ApplicationId appId,
