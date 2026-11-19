@@ -22,10 +22,12 @@ import io.cdap.cdap.api.Resources;
 import io.cdap.cdap.api.common.RuntimeArguments;
 import io.cdap.cdap.app.runtime.Arguments;
 import io.cdap.cdap.app.runtime.ProgramOptions;
+import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.service.RetryStrategies;
 import io.cdap.cdap.common.service.RetryStrategy;
+import io.cdap.cdap.common.utils.JvmOptionsValidator;
 import io.cdap.cdap.logging.appender.LogAppenderInitializer;
 import io.cdap.cdap.proto.NamespaceConfig;
 import io.cdap.cdap.proto.ProgramType;
@@ -41,6 +43,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import javax.annotation.Nullable;
 import org.apache.tephra.TxConstants;
@@ -112,8 +115,41 @@ public final class SystemArguments {
   public static final String RUNTIME_CLEANUP_DISABLED = "system.runtime.cleanup.disabled";
 
   public static final String JVM_OPTS = "system.program.jvm.opts";
+  private static final String SCOPED_JVM_OPTS_SUFFIX = "." + JVM_OPTS;
   // Runtime argument to skip the normal macro evaluation during app spec regeneration.
   public static final String SKIP_NORMAL_MACRO_EVALUATION = "system.skip.normal.macro.evaluation";
+
+  /**
+   * Validates {@link #JVM_OPTS} (including scoped variants resolved by
+   * {@link RuntimeArguments#extractScope}) in user-supplied runtime arguments, preferences, or
+   * schedule properties.
+   *
+   * @param cConf {@link CConfiguration} providing allowlist and config keys
+   * @param userArgs map of runtime arguments or properties to validate
+   * @throws BadRequestException if any matching JVM options value is disallowed or malformed
+   */
+  public static void validateJvmOpts(CConfiguration cConf,
+      @Nullable Map<String, String> userArgs) throws BadRequestException {
+    Objects.requireNonNull(cConf, "cConf must not be null");
+    if (userArgs == null || userArgs.isEmpty()) {
+      return;
+    }
+    for (Map.Entry<String, String> entry : userArgs.entrySet()) {
+      String key = entry.getKey();
+      if (key == null || (!JVM_OPTS.equals(key) && !key.endsWith(SCOPED_JVM_OPTS_SUFFIX))) {
+        continue;
+      }
+      String runtimeJvmOpts = entry.getValue();
+      if (runtimeJvmOpts == null) {
+        continue;
+      }
+      try {
+        JvmOptionsValidator.validateUserJvmOptions(cConf, runtimeJvmOpts, key);
+      } catch (IllegalArgumentException e) {
+        throw new BadRequestException(e.getMessage(), e);
+      }
+    }
+  }
 
   /**
    * Extracts log level settings from the given arguments. It extracts arguments prefixed with key

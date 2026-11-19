@@ -49,6 +49,7 @@ import io.cdap.cdap.common.lang.FilterClassLoader;
 import io.cdap.cdap.common.lang.InstantiatorFactory;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
 import io.cdap.cdap.common.service.Services;
+import io.cdap.cdap.common.utils.JvmOptionsValidator;
 import io.cdap.cdap.data.ProgramContextAware;
 import io.cdap.cdap.data2.dataset2.DatasetFramework;
 import io.cdap.cdap.data2.metadata.writer.FieldLineageWriter;
@@ -236,6 +237,7 @@ public final class SparkProgramRunner extends AbstractProgramRunnerWithPlugin
       }
 
       String jvmOpts = options.getUserArguments().getOption(SystemArguments.JVM_OPTS);
+      JvmOptionsValidator.validateUserJvmOptions(cConf, jvmOpts);
       SparkRuntimeService sparkRuntimeService = new SparkRuntimeService(cConf, spark, getPluginArchive(options),
                                                                         jvmOpts, runtimeContext, submitter,
                                                                         locationFactory, isLocal,

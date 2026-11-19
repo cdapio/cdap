@@ -24,6 +24,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableMap;
+import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.config.PreferencesService;
 import io.cdap.cdap.internal.app.runtime.SystemArguments;
 import io.cdap.cdap.internal.app.runtime.schedule.ProgramSchedule;
@@ -81,8 +82,9 @@ public class ProgramScheduleServiceTest {
         .enforce(VICTIM_ID, AccessPermission.IMPERSONATE);
 
     scheduleService = new ProgramScheduleService(
-        accessEnforcer, authContext, scheduler, mock(TimeSchedulerService.class),
-        preferencesService, new RuntimeImpersonationAuthorizer(contextAccessEnforcer));
+        CConfiguration.create(), accessEnforcer, authContext, scheduler,
+        mock(TimeSchedulerService.class), preferencesService,
+        new RuntimeImpersonationAuthorizer(contextAccessEnforcer));
     ApplicationId appId = NamespaceId.DEFAULT.app("app");
     workflowId = appId.workflow("DataPipelineWorkflow");
     scheduleId = appId.schedule("sched");

@@ -73,6 +73,7 @@ import io.cdap.cdap.internal.app.namespace.LocalStorageProviderNamespaceAdmin;
 import io.cdap.cdap.internal.app.namespace.NamespaceResourceDeleter;
 import io.cdap.cdap.internal.app.namespace.NoopNamespaceResourceDeleter;
 import io.cdap.cdap.internal.app.namespace.StorageProviderNamespaceAdmin;
+import io.cdap.cdap.internal.app.runtime.SystemArguments;
 import io.cdap.cdap.internal.app.runtime.monitor.LogAppenderLogProcessor;
 import io.cdap.cdap.internal.app.runtime.monitor.RemoteExecutionLogProcessor;
 import io.cdap.cdap.internal.app.store.DefaultStore;
@@ -226,6 +227,9 @@ public class DefaultPreviewManager extends AbstractIdleService implements Previe
     accessEnforcer.enforce(previewApp, authenticationContext.getPrincipal(),
         ApplicationPermission.PREVIEW);
     ProgramId programId = getProgramIdFromRequest(previewApp, appRequest);
+    if (appRequest.getPreview() != null) {
+      SystemArguments.validateJvmOpts(previewCConf, appRequest.getPreview().getRuntimeArgs());
+    }
     Principal principal = encryptCredential();
     PreviewRequest previewRequest = new PreviewRequest(programId, appRequest, principal);
 

@@ -117,7 +117,7 @@ public class LocalApplicationManager<I, O> implements Manager<I, O> {
     pipeline.addLast(
         new LocalArtifactLoaderStage(cConf, store, accessEnforcer, authenticationContext,
             capabilityReader, configuratorFactory));
-    pipeline.addLast(new ApplicationVerificationStage(store, datasetFramework, ownerAdmin,
+    pipeline.addLast(new ApplicationVerificationStage(cConf, store, datasetFramework, ownerAdmin,
         authenticationContext, runtimeImpersonationAuthorizer));
     pipeline.addLast(new CreateSystemTablesStage(structuredTableAdmin));
     pipeline.addLast(new ValidateDatasetTypesStage(inMemoryDatasetFramework, datasetFramework));
@@ -128,7 +128,7 @@ public class LocalApplicationManager<I, O> implements Manager<I, O> {
     pipeline.addLast(new ProgramGenerationStage());
     pipeline.addLast(new ApplicationRegistrationStage(store, usageRegistry, ownerAdmin,
         metricsCollectionService));
-    pipeline.addLast(new DeleteAndCreateSchedulesStage(scheduleManager,
+    pipeline.addLast(new DeleteAndCreateSchedulesStage(cConf, scheduleManager,
         runtimeImpersonationAuthorizer));
     pipeline.addLast(new MetadataWriterStage(metadataServiceClient));
     pipeline.setFinally(new DeploymentCleanupStage());

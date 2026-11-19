@@ -32,6 +32,7 @@ import io.cdap.cdap.common.io.Locations;
 import io.cdap.cdap.common.logging.LoggingContext;
 import io.cdap.cdap.common.logging.LoggingContextAccessor;
 import io.cdap.cdap.common.utils.DirUtils;
+import io.cdap.cdap.common.utils.JvmOptionsValidator;
 import io.cdap.cdap.common.utils.ProjectInfo;
 import io.cdap.cdap.logging.context.LoggingContextHelper;
 import io.cdap.cdap.proto.id.ProgramRunId;
@@ -253,6 +254,7 @@ abstract class AbstractRuntimeTwillPreparer implements TwillPreparer {
   @Override
   public TwillPreparer setJVMOptions(String options) {
     Preconditions.checkArgument(options != null, "JVM options cannot be null.");
+    JvmOptionsValidator.validateLauncherJvmOptions(options);
     this.extraOptions = options;
     return this;
   }
@@ -261,6 +263,7 @@ abstract class AbstractRuntimeTwillPreparer implements TwillPreparer {
   public TwillPreparer setJVMOptions(String runnableName, String options) {
     confirmRunnableName(runnableName);
     Preconditions.checkArgument(options != null, "JVM options cannot be null.");
+    JvmOptionsValidator.validateLauncherJvmOptions(options);
     runnableExtraOptions.put(runnableName, options);
     return this;
   }
@@ -268,6 +271,7 @@ abstract class AbstractRuntimeTwillPreparer implements TwillPreparer {
   @Override
   public TwillPreparer addJVMOptions(String options) {
     Preconditions.checkArgument(options != null, "JVM options cannot be null.");
+    JvmOptionsValidator.validateLauncherJvmOptions(options);
     this.extraOptions = extraOptions.isEmpty() ? options : extraOptions + " " + options;
     return this;
   }

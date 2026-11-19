@@ -245,6 +245,10 @@ public final class Constants {
     public static final String REST_PORT = "app.rest.port";
     public static final String PROGRAM_JVM_OPTS = "app.program.jvm.opts";
     public static final String PROGRAM_JVM_OPTS_PREFIX = "app.program.jvm.opts.";
+    public static final String PROGRAM_USER_JVM_OPTS_ALLOWED_PROPERTIES =
+        "app.program.user.jvm.opts.allowed.properties";
+    public static final String PROGRAM_USER_JVM_OPTS_ALLOWED_FLAGS =
+        "app.program.user.jvm.opts.allowed.flags";
     public static final String BACKLOG_CONNECTIONS = "app.connection.backlog";
     public static final String STREAMING_BATCH_SIZE = "app.streaming.batch.size";
     public static final String APPS_SCAN_BATCH_SIZE = "app.scan.batch.size";
