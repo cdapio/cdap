@@ -503,20 +503,36 @@ class KubeTwillPreparer implements DependentTwillPreparer, StatefulTwillPreparer
 
   @Override
   public TwillPreparer setJVMOptions(String options) {
+    validateJvmOptions(options);
     globalJvmOptions = new StringBuilder(options);
     return this;
   }
 
   @Override
   public TwillPreparer setJVMOptions(String runnableName, String options) {
+    validateJvmOptions(options);
     runnableJvmOptions.put(runnableName, new StringBuilder(options));
     return this;
   }
 
   @Override
   public TwillPreparer addJVMOptions(String options) {
+    validateJvmOptions(options);
     globalJvmOptions.append(JAVA_OPTS_DELIM).append(options);
     return this;
+  }
+
+  private static void validateJvmOptions(String options) {
+    if (options == null) {
+      throw new IllegalArgumentException("JVM options cannot be null.");
+    }
+    for (int i = 0; i < options.length(); i++) {
+      char c = options.charAt(i);
+      if ((c < 0x20 && c != '\t') || c == 0x7F) {
+        throw new IllegalArgumentException(
+            "JVM options must not contain control characters such as newlines or NUL bytes.");
+      }
+    }
   }
 
   @Override

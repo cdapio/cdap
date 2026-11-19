@@ -53,12 +53,14 @@ import java.util.Set;
  */
 public class PreferencesService {
 
+  private final CConfiguration cConf;
   private final AdminEventPublisher adminEventPublisher;
   private final TransactionRunner transactionRunner;
 
   @Inject
   public PreferencesService(MessagingService messagingService,
       CConfiguration cConf, TransactionRunner transactionRunner) {
+    this.cConf = cConf;
     MultiThreadMessagingContext messagingContext = new MultiThreadMessagingContext(
         messagingService);
     this.adminEventPublisher = new AdminEventPublisher(cConf, messagingContext);
@@ -91,6 +93,7 @@ public class PreferencesService {
   private void setConfig(EntityId entityId,
       Map<String, String> propertyMap)
       throws NotFoundException, ProfileConflictException, BadRequestException {
+    SystemArguments.validateJvmOpts(cConf, propertyMap);
     TransactionRunners.run(transactionRunner, context -> {
       ProfileStore profileStore = ProfileStore.get(context);
       PreferencesTable preferencesTable = new PreferencesTable(context);
@@ -105,6 +108,7 @@ public class PreferencesService {
       EntityId entityId,
       Map<String, String> propertyMap)
       throws NotFoundException, ProfileConflictException, BadRequestException, IOException {
+    SystemArguments.validateJvmOpts(cConf, propertyMap);
 
     boolean isInstanceLevel = entityId.getEntityType().equals(EntityType.INSTANCE);
     NamespaceId namespaceId = isInstanceLevel
@@ -290,6 +294,7 @@ public class PreferencesService {
    */
   public Set<String> addProperties(Map<String, String> properties)
       throws NotFoundException, ProfileConflictException, BadRequestException {
+    SystemArguments.validateJvmOpts(cConf, properties);
     InstanceId instanceId = new InstanceId("");
 
     Set<String> added = new HashSet<>();

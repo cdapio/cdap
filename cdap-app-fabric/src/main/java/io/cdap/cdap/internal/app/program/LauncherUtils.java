@@ -18,6 +18,7 @@ package io.cdap.cdap.internal.app.program;
 
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.utils.JvmOptionsValidator;
 import java.util.Map;
 import java.util.Set;
 import org.apache.twill.api.TwillPreparer;
@@ -41,7 +42,9 @@ public class LauncherUtils {
     for (Map.Entry<String, String> jvmOverrideEntry : jvmOverrideConfig.entrySet()) {
       String jvmOverrideKey = jvmOverrideEntry.getKey();
       if (runnables.contains(jvmOverrideKey)) {
-        twillPreparer.setJVMOptions(jvmOverrideKey, jvmOverrideEntry.getValue());
+        String jvmOpts = jvmOverrideEntry.getValue();
+        JvmOptionsValidator.validateLauncherJvmOptions(jvmOpts);
+        twillPreparer.setJVMOptions(jvmOverrideKey, jvmOpts);
       }
     }
   }
