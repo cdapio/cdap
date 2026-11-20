@@ -16,6 +16,7 @@
 
 package io.cdap.cdap.internal.app.runtime.monitor;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.inject.AbstractModule;
 import com.google.inject.Guice;
 import com.google.inject.Injector;
@@ -29,6 +30,7 @@ import io.cdap.cdap.common.internal.remote.GceRemoteAuthenticator;
 import io.cdap.cdap.common.internal.remote.NoOpRemoteAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.internal.app.runtime.BasicArguments;
+import io.cdap.cdap.internal.app.runtime.ProgramOptionConstants;
 import io.cdap.cdap.internal.app.runtime.SimpleProgramOptions;
 import io.cdap.cdap.internal.app.runtime.SystemArguments;
 import io.cdap.cdap.proto.id.NamespaceId;
@@ -37,6 +39,7 @@ import io.cdap.cdap.proto.id.ProgramRunId;
 import io.cdap.cdap.security.spi.authenticator.RemoteAuthenticator;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Map;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -157,6 +160,36 @@ public class RuntimeMonitorsTest {
         .getInstance(RemoteAuthenticator.class);
     Assert.assertEquals(NoOpRemoteAuthenticator.NO_OP_REMOTE_AUTHENTICATOR_NAME,
         noProvisioner.getName());
+  }
+
+  @Test
+  public void testTrimSystemArgsKeepsRuntimeScopes() {
+    String scopesJson = "{\"connections\":[\"c1\"],\"oauth\":[],\"secrets\":[\"s1\"],"
+        + "\"hasExternalDynamicSecret\":false}";
+    Map<String, String> input = ImmutableMap.of(
+        SystemArguments.PROFILE_NAME, "system:dataproc",
+        ProgramOptionConstants.PRINCIPAL, "alice",
+        ProgramOptionConstants.RUNTIME_SCOPES, scopesJson,
+        "other.system.arg", "dropped");
+
+    Map<String, String> trimmed = RuntimeMonitors.trimSystemArgs(input);
+
+    Assert.assertEquals(ImmutableMap.of(
+        SystemArguments.PROFILE_NAME, "system:dataproc",
+        ProgramOptionConstants.PRINCIPAL, "alice",
+        ProgramOptionConstants.RUNTIME_SCOPES, scopesJson), trimmed);
+  }
+
+  @Test
+  public void testTrimSystemArgsOmitsAbsentRuntimeScopes() {
+    Map<String, String> input = ImmutableMap.of(
+        SystemArguments.PROFILE_NAME, "system:dataproc",
+        "other.system.arg", "dropped");
+
+    Map<String, String> trimmed = RuntimeMonitors.trimSystemArgs(input);
+
+    Assert.assertEquals(ImmutableMap.of(SystemArguments.PROFILE_NAME, "system:dataproc"), trimmed);
+    Assert.assertFalse(trimmed.containsKey(ProgramOptionConstants.RUNTIME_SCOPES));
   }
 
   private static Injector createInjector(CConfiguration cConf, ProgramRunId runId) {
