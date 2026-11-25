@@ -19,15 +19,24 @@ package io.cdap.cdap.internal.app.worker.sidecar;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.AbstractIdleService;
 import com.google.inject.Inject;
+import com.google.inject.Injector;
+import com.google.inject.Key;
+import com.google.inject.TypeLiteral;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
+import io.cdap.cdap.common.io.Codec;
+import io.cdap.cdap.security.auth.AccessToken;
+import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.spi.authenticator.RemoteAuthenticator;
+import io.cdap.http.HttpHandler;
 import io.cdap.http.NettyHttpService;
 import java.net.InetAddress;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -49,20 +58,40 @@ public class ArtifactLocalizerService extends AbstractIdleService {
   private final int cacheCleanupInterval;
   private ScheduledExecutorService scheduledExecutorService;
 
+  /**
+   * Constructs an {@link ArtifactLocalizerService}.
+   *
+   * @param cConf the CDAP configuration
+   * @param artifactLocalizer the artifact localizer
+   * @param commonNettyHttpServiceFactory factory for creating the HTTP service
+   * @param remoteClientFactory factory for creating remote clients
+   * @param remoteAuthenticator authenticator for remote requests
+   * @param injector Guice injector used to resolve security bindings when internal auth is enabled
+   */
   @Inject
-  ArtifactLocalizerService(CConfiguration cConf,
+  public ArtifactLocalizerService(CConfiguration cConf,
       ArtifactLocalizer artifactLocalizer,
       CommonNettyHttpServiceFactory commonNettyHttpServiceFactory,
-      RemoteClientFactory remoteClientFactory, RemoteAuthenticator remoteAuthenticator) {
+      RemoteClientFactory remoteClientFactory, RemoteAuthenticator remoteAuthenticator,
+      Injector injector) {
     this.cConf = cConf;
     this.artifactLocalizer = artifactLocalizer;
+    List<HttpHandler> handlers = new ArrayList<>();
+    handlers.add(new ArtifactLocalizerHttpHandlerInternal(artifactLocalizer));
+    handlers.add(new GcpMetadataHttpHandlerInternal(cConf, remoteClientFactory,
+        remoteAuthenticator));
+    if (cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED)) {
+      TokenManager tokenManager = injector.getInstance(TokenManager.class);
+      Codec<AccessToken> accessTokenCodec =
+          injector.getInstance(Key.get(new TypeLiteral<Codec<AccessToken>>() { }));
+      handlers.add(new TaskWorkerClientAuthHttpHandler(cConf, tokenManager, accessTokenCodec));
+    }
     this.httpService = commonNettyHttpServiceFactory.builder(Constants.Service.TASK_WORKER)
         .setHost(InetAddress.getLoopbackAddress().getHostName())
         .setPort(cConf.getInt(Constants.ArtifactLocalizer.PORT))
         .setBossThreadPoolSize(cConf.getInt(Constants.ArtifactLocalizer.BOSS_THREADS))
         .setWorkerThreadPoolSize(cConf.getInt(Constants.ArtifactLocalizer.WORKER_THREADS))
-        .setHttpHandlers(new ArtifactLocalizerHttpHandlerInternal(artifactLocalizer),
-            new GcpMetadataHttpHandlerInternal(cConf, remoteClientFactory, remoteAuthenticator))
+        .setHttpHandlers(handlers)
         .build();
 
     this.cacheCleanupInterval = cConf.getInt(

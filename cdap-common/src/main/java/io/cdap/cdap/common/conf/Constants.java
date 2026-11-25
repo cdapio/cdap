@@ -1879,6 +1879,10 @@ public final class Constants {
        * Response header indicating a terminal runtime token validation failure reason.
        */
       public static final String RUNTIME_TOKEN_FAILURE = "X-CDAP-Runtime-Token-Failure";
+      /**
+       * Internal token of the CDAP system service that sends a task to a task worker.
+       */
+      public static final String WORKER_CLIENT_TOKEN = "X-CDAP-Worker-Client-Token";
     }
 
     /**

@@ -93,6 +93,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   private final String metadataServiceEndpoint;
   private final MetricsCollectionService metricsCollectionService;
   private final CConfiguration cConf;
+  private final ClientValidator clientValidator;
 
   /**
    * If true, pod will restart once an operation finish its execution.
@@ -102,12 +103,18 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
 
   /**
    * Constructs the {@link TaskWorkerHttpHandlerInternal}.
+   *
+   * @param clientValidator returns {@link HttpResponseStatus#OK} if a task request may run,
+   *     {@link HttpResponseStatus#SERVICE_UNAVAILABLE} to respond with 503, or any other status
+   *     to respond with 403
    */
   public TaskWorkerHttpHandlerInternal(CConfiguration cConf,
       DiscoveryService discoveryService,
       DiscoveryServiceClient discoveryServiceClient, Consumer<String> stopper,
-      MetricsCollectionService metricsCollectionService) {
+      MetricsCollectionService metricsCollectionService,
+      ClientValidator clientValidator) {
     this.cConf = cConf;
+    this.clientValidator = clientValidator;
     final int killAfterRequestCount = cConf.getInt(
         Constants.TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 0);
     this.runnableTaskLauncher = new RunnableTaskLauncher(cConf,
@@ -211,6 +218,17 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   @POST
   @Path("/run")
   public void run(FullHttpRequest request, HttpResponder responder) {
+    HttpResponseStatus clientStatus = clientValidator.checkClient(request);
+    if (!HttpResponseStatus.OK.equals(clientStatus)) {
+      if (HttpResponseStatus.SERVICE_UNAVAILABLE.equals(clientStatus)) {
+        responder.sendString(HttpResponseStatus.SERVICE_UNAVAILABLE,
+            "Task worker client validation is unavailable");
+      } else {
+        responder.sendString(HttpResponseStatus.FORBIDDEN,
+            "Only CDAP system services can run tasks on task workers");
+      }
+      return;
+    }
     if (mustRestart.get()) {
       responder.sendStatus(HttpResponseStatus.TOO_MANY_REQUESTS);
       return;
