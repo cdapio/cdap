@@ -26,6 +26,7 @@ import io.cdap.cdap.api.metadata.MetadataScope;
 import io.cdap.cdap.api.metrics.MetricsCollectionService;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.data2.audit.AuditTestModule;
 import io.cdap.cdap.data2.audit.InMemoryAuditPublisher;
 import io.cdap.cdap.proto.audit.AuditMessage;
@@ -43,11 +44,13 @@ import io.cdap.cdap.spi.metadata.MutationOptions;
 import io.cdap.cdap.spi.metadata.ScopedNameOfKind;
 import io.cdap.cdap.spi.metadata.dataset.DatasetMetadataStorageTest;
 import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import org.junit.AfterClass;
 import org.junit.Assert;
@@ -155,6 +158,31 @@ public class AuditMetadataStorageTest extends MetadataStorageTest {
   @Override
   protected void validateCursor(String cursor, int expectedOffset, int expectedPageSize) {
     // no-op - this is tested in DatasetMetadataStorageTest
+  }
+
+  @Test
+  public void testRebuildMarkerIsDelegated() throws IOException {
+    AtomicBoolean rebuildRequired = new AtomicBoolean(true);
+    MetadataStorage flaggedStorage = (MetadataStorage) Proxy.newProxyInstance(
+      getClass().getClassLoader(), new Class<?>[]{MetadataStorage.class},
+      (proxy, method, args) -> {
+        switch (method.getName()) {
+          case "isRebuildRequired":
+            return rebuildRequired.get();
+          case "markRebuilt":
+            rebuildRequired.set(false);
+            return null;
+          default:
+            throw new UnsupportedOperationException(method.getName());
+        }
+      });
+    MetadataStorage auditStorage =
+      new AuditMetadataStorage(flaggedStorage, new NoOpMetricsCollectionService());
+
+    Assert.assertTrue(auditStorage.isRebuildRequired());
+    auditStorage.markRebuilt();
+    Assert.assertFalse(rebuildRequired.get());
+    Assert.assertFalse(auditStorage.isRebuildRequired());
   }
 
   @Test

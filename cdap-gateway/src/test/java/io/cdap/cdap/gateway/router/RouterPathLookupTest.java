@@ -361,6 +361,7 @@ public class RouterPathLookupTest {
   public void testMetadataInternalsPaths() {
     assertRouting("/v3/metadata-internals/create", RouterPathLookup.DONT_ROUTE);
     assertRouting("/v3/metadata-internals/drop", RouterPathLookup.DONT_ROUTE);
+    assertRouting("/v3/metadata-internals/rebuild", RouterPathLookup.DONT_ROUTE);
   }
 
   @Test
