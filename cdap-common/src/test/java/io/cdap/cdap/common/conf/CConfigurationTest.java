@@ -252,7 +252,7 @@ public class CConfigurationTest {
   @Test
   public void testDoctypeXxeRejectedFromInputStream() throws Exception {
     File secretFile = tmpFolder.newFile("secret.txt");
-    Files.writeString(secretFile.toPath(), "TOP_SECRET_VALUE", StandardCharsets.UTF_8);
+    writeUtf8(secretFile, "TOP_SECRET_VALUE");
 
     String xxeXml = "<?xml version=\"1.0\"?>"
         + "<!DOCTYPE configuration [<!ENTITY xxe SYSTEM \"" + secretFile.toURI() + "\">]>"
@@ -267,20 +267,21 @@ public class CConfigurationTest {
     } catch (RuntimeException e) {
       Assert.assertTrue("Expected SAXParseException cause, got: " + e.getCause(),
           e.getCause() instanceof SAXParseException);
+      Assert.assertFalse(String.valueOf(e.getMessage()).contains("TOP_SECRET_VALUE"));
     }
   }
 
   @Test
   public void testDoctypeXxeRejectedFromUrl() throws Exception {
     File secretFile = tmpFolder.newFile("secret-url.txt");
-    Files.writeString(secretFile.toPath(), "TOP_SECRET_URL_VALUE", StandardCharsets.UTF_8);
+    writeUtf8(secretFile, "TOP_SECRET_URL_VALUE");
 
     File xmlFile = tmpFolder.newFile("xxe-site.xml");
     String xxeXml = "<?xml version=\"1.0\"?>"
         + "<!DOCTYPE configuration [<!ENTITY xxe SYSTEM \"" + secretFile.toURI() + "\">]>"
         + "<configuration><property><name>xxe.url.prop</name><value>&xxe;</value></property>"
         + "</configuration>";
-    Files.writeString(xmlFile.toPath(), xxeXml, StandardCharsets.UTF_8);
+    writeUtf8(xmlFile, xxeXml);
 
     CConfiguration cConf = CConfiguration.create();
     cConf.addResource(xmlFile.toURI().toURL());
@@ -290,24 +291,56 @@ public class CConfigurationTest {
     } catch (RuntimeException e) {
       Assert.assertTrue("Expected SAXParseException cause, got: " + e.getCause(),
           e.getCause() instanceof SAXParseException);
+      Assert.assertFalse(String.valueOf(e.getMessage()).contains("TOP_SECRET_URL_VALUE"));
     }
   }
 
   @Test
-  public void testParameterEntityXxeRejected() throws Exception {
+  public void testParameterEntityAndExternalDtdRejected() throws Exception {
     File dtdFile = tmpFolder.newFile("external.dtd");
-    Files.writeString(dtdFile.toPath(), "<!ENTITY param 'LEAKED'>", StandardCharsets.UTF_8);
+    writeUtf8(dtdFile, "<!ENTITY param 'LEAKED'>");
 
-    String xml = "<?xml version=\"1.0\"?>"
+    String paramEntityXml = "<?xml version=\"1.0\"?>"
         + "<!DOCTYPE configuration [<!ENTITY % pe SYSTEM \"" + dtdFile.toURI() + "\"> %pe;]>"
         + "<configuration><property><name>pe.prop</name><value>v</value></property>"
         + "</configuration>";
 
     CConfiguration cConf = CConfiguration.create();
-    cConf.addResource(new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8)));
+    cConf.addResource(new ByteArrayInputStream(paramEntityXml.getBytes(StandardCharsets.UTF_8)));
     try {
       cConf.get("pe.prop");
       Assert.fail("Expected RuntimeException for external parameter entity DOCTYPE");
+    } catch (RuntimeException e) {
+      Assert.assertTrue("Expected SAXParseException cause, got: " + e.getCause(),
+          e.getCause() instanceof SAXParseException);
+      Assert.assertFalse(String.valueOf(e.getMessage()).contains("LEAKED"));
+    }
+
+    String externalDtdXml = "<?xml version=\"1.0\"?>"
+        + "<!DOCTYPE configuration SYSTEM \"" + dtdFile.toURI() + "\">"
+        + "<configuration><property><name>dtd.prop</name><value>&param;</value></property>"
+        + "</configuration>";
+    CConfiguration extConf = CConfiguration.create();
+    extConf.addResource(new ByteArrayInputStream(externalDtdXml.getBytes(StandardCharsets.UTF_8)));
+    try {
+      extConf.get("dtd.prop");
+      Assert.fail("Expected RuntimeException for external SYSTEM DTD");
+    } catch (RuntimeException e) {
+      Assert.assertTrue("Expected SAXParseException cause, got: " + e.getCause(),
+          e.getCause() instanceof SAXParseException);
+      Assert.assertFalse(String.valueOf(e.getMessage()).contains("LEAKED"));
+    }
+
+    String billionLaughsXml = "<?xml version=\"1.0\"?>"
+        + "<!DOCTYPE configuration [<!ENTITY lol \"lol\"><!ENTITY lol2 \"&lol;&lol;\">]>"
+        + "<configuration><property><name>lol.prop</name><value>&lol2;</value></property>"
+        + "</configuration>";
+    CConfiguration lolConf = CConfiguration.create();
+    lolConf.addResource(
+        new ByteArrayInputStream(billionLaughsXml.getBytes(StandardCharsets.UTF_8)));
+    try {
+      lolConf.get("lol.prop");
+      Assert.fail("Expected RuntimeException for internal DTD entity expansion");
     } catch (RuntimeException e) {
       Assert.assertTrue("Expected SAXParseException cause, got: " + e.getCause(),
           e.getCause() instanceof SAXParseException);
@@ -317,13 +350,12 @@ public class CConfigurationTest {
   @Test
   public void testXincludeDisabledFromInputStream() throws Exception {
     File secretFile = tmpFolder.newFile("xinclude-secret.txt");
-    Files.writeString(secretFile.toPath(), "XINCLUDE_SECRET_TEXT", StandardCharsets.UTF_8);
+    writeUtf8(secretFile, "XINCLUDE_SECRET_TEXT");
 
     File includedXml = tmpFolder.newFile("included-conf.xml");
-    Files.writeString(includedXml.toPath(),
+    writeUtf8(includedXml,
         "<configuration><property><name>included.key</name><value>INCLUDED_VAL</value></property>"
-            + "</configuration>",
-        StandardCharsets.UTF_8);
+            + "</configuration>");
 
     String xml = "<?xml version=\"1.0\"?>"
         + "<configuration xmlns:xi=\"http://www.w3.org/2001/XInclude\">"
@@ -331,12 +363,25 @@ public class CConfigurationTest {
         + "<property><name>xinclude.text</name><value>"
         + "<xi:include href=\"" + secretFile.toURI() + "\" parse=\"text\"/>"
         + "</value></property>"
+        + "<property><name>xinclude.indented</name><value>\n  "
+        + "<xi:include href=\"" + secretFile.toURI() + "\" parse=\"text\"/>\n"
+        + "</value></property>"
+        + "<property><name>\n  <xi:include href=\"" + secretFile.toURI() + "\" parse=\"text\"/>\n"
+        + "</name><value>should.not.load</value></property>"
+        + "<property><name>xinclude.final</name><value>v</value><final>"
+        + "<xi:include href=\"" + secretFile.toURI() + "\" parse=\"text\"/>"
+        + "</final></property>"
+        + "<property><name>xinclude.activation</name><value>v</value><activation><custom>"
+        + "<xi:include href=\"" + secretFile.toURI() + "\" parse=\"text\"/>"
+        + "</custom></activation></property>"
         + "<property><name>normal.key</name><value>normal.val</value></property>"
         + "</configuration>";
 
     CConfiguration cConf = CConfiguration.create();
     cConf.addResource(new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8)));
     Assert.assertNull(cConf.get("xinclude.text"));
+    Assert.assertNull(cConf.get("xinclude.indented"));
+    Assert.assertNull(cConf.get(""));
     Assert.assertNull(cConf.get("included.key"));
     Assert.assertEquals("normal.val", cConf.get("normal.key"));
   }
@@ -344,7 +389,7 @@ public class CConfigurationTest {
   @Test
   public void testXincludeDisabledFromUrl() throws Exception {
     File secretFile = tmpFolder.newFile("xinclude-url-secret.txt");
-    Files.writeString(secretFile.toPath(), "XINCLUDE_URL_SECRET", StandardCharsets.UTF_8);
+    writeUtf8(secretFile, "XINCLUDE_URL_SECRET");
 
     File xmlFile = tmpFolder.newFile("xinclude-site.xml");
     String xml = "<?xml version=\"1.0\"?>"
@@ -354,7 +399,7 @@ public class CConfigurationTest {
         + "<xi:include href=\"" + secretFile.toURI() + "\" parse=\"text\"/>"
         + "</value></property>"
         + "</configuration>";
-    Files.writeString(xmlFile.toPath(), xml, StandardCharsets.UTF_8);
+    writeUtf8(xmlFile, xml);
 
     CConfiguration cConf = CConfiguration.create();
     cConf.addResource(xmlFile.toURI().toURL());
@@ -363,26 +408,49 @@ public class CConfigurationTest {
   }
 
   @Test
-  public void testNormalXmlWithCdataCommentsAndWriteRoundTrip() throws Exception {
+  public void testNormalXmlWithCdataCommentsFinalAndWriteRoundTrip() throws Exception {
     String xml = "<?xml version=\"1.0\"?>"
         + "<configuration>"
         + "<!-- leading comment -->"
         + "<property><name>cdata.key</name><value><![CDATA[a < b & c > d]]></value></property>"
+        + "<property><name>mixed.cdata</name>"
+        + "<value>pre<![CDATA[a < b & c]]>post</value></property>"
+        + "<property><name>comment.key</name><value><!-- inline -->val</value></property>"
         + "<property><name>plain.key</name><value>plain &amp; simple</value></property>"
+        + "<property><name>empty.key</name><value/></property>"
+        + "<property><name>final.key</name><value>locked</value><final>true</final></property>"
+        + "</configuration>";
+    String overrideXml = "<?xml version=\"1.0\"?>"
+        + "<configuration>"
+        + "<property><name>final.key</name><value>overridden</value></property>"
         + "</configuration>";
 
     CConfiguration cConf = CConfiguration.create();
     cConf.addResource(new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8)));
+    cConf.addResource(new ByteArrayInputStream(overrideXml.getBytes(StandardCharsets.UTF_8)));
     Assert.assertEquals("a < b & c > d", cConf.get("cdata.key"));
+    Assert.assertEquals("prea < b & cpost", cConf.get("mixed.cdata"));
+    Assert.assertEquals("val", cConf.get("comment.key"));
     Assert.assertEquals("plain & simple", cConf.get("plain.key"));
+    Assert.assertNull(cConf.get("empty.key"));
+    Assert.assertEquals("locked", cConf.get("final.key"));
 
     StringWriter writer = new StringWriter();
     cConf.writeXml(writer);
     CConfiguration reloaded = CConfiguration.create(
         new ByteArrayInputStream(writer.toString().getBytes(StandardCharsets.UTF_8)));
     Assert.assertEquals("a < b & c > d", reloaded.get("cdata.key"));
+    Assert.assertEquals("prea < b & cpost", reloaded.get("mixed.cdata"));
+    Assert.assertEquals("val", reloaded.get("comment.key"));
     Assert.assertEquals("plain & simple", reloaded.get("plain.key"));
+    Assert.assertEquals("locked", reloaded.get("final.key"));
   }
 
-  private enum TestEnum {FIRST}
+  private static void writeUtf8(File file, String content) throws IOException {
+    Files.write(file.toPath(), content.getBytes(StandardCharsets.UTF_8));
+  }
+
+  private enum TestEnum {
+    FIRST
+  }
 }
