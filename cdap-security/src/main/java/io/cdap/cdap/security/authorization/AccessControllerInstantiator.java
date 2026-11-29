@@ -80,7 +80,7 @@ public class AccessControllerInstantiator implements Closeable, Supplier<AccessC
   // and CDAPSENTRY) while avoiding false positives on separate words like "AccessEntry" or
   // "MySEntry".
   private static final Pattern SENTRY_NAME_PATTERN =
-      Pattern.compile("(?i:s)(?:e|E(?![a-z]))(?i:ntry)");
+      Pattern.compile("[sS](?:e|E(?![a-z]))[nN][tT][rR][yY]");
 
   private final CConfiguration cConf;
   private final InstantiatorFactory instantiatorFactory;
@@ -156,22 +156,31 @@ public class AccessControllerInstantiator implements Closeable, Supplier<AccessC
                 Constants.Security.Authorization.EXTENSION_JAR_PATH));
       }
       try {
-        File accessControllerExtensionJar = new File(accessControllerExtensionJarPath);
-        ensureValidAuthExtensionJar(accessControllerExtensionJar);
-        AccessControllerClassLoader classLoader = createAccessControllerClassLoader(
-            accessControllerExtensionJar,
-            accessControllerExtraClasspath);
-        try {
-          accessController = createAccessController(classLoader);
-          this.accessControllerClassLoader = classLoader;
-          this.accessController = accessController;
-          return accessController;
-        } catch (Throwable t) {
-          Closeables.closeQuietly(classLoader);
-          throw t;
-        }
+        return createAndInitializeAccessController(
+            new File(accessControllerExtensionJarPath), accessControllerExtraClasspath);
       } catch (Exception e) {
         throw Throwables.propagate(e);
+      }
+    }
+  }
+
+  private AccessControllerSpi createAndInitializeAccessController(
+      File accessControllerExtensionJar, @Nullable String accessControllerExtraClasspath)
+      throws InvalidAccessControllerException {
+    ensureValidAuthExtensionJar(accessControllerExtensionJar);
+    AccessControllerClassLoader classLoader = createAccessControllerClassLoader(
+        accessControllerExtensionJar,
+        accessControllerExtraClasspath);
+    boolean initialized = false;
+    try {
+      AccessControllerSpi controller = createAccessController(classLoader);
+      this.accessControllerClassLoader = classLoader;
+      this.accessController = controller;
+      initialized = true;
+      return controller;
+    } finally {
+      if (!initialized) {
+        Closeables.closeQuietly(classLoader);
       }
     }
   }
