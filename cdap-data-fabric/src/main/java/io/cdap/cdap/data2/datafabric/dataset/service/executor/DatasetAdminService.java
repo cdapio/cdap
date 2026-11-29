@@ -16,7 +16,6 @@
 
 package io.cdap.cdap.data2.datafabric.dataset.service.executor;
 
-import com.google.common.base.Splitter;
 import com.google.inject.Inject;
 import io.cdap.cdap.api.dataset.Dataset;
 import io.cdap.cdap.api.dataset.DatasetAdmin;
@@ -49,11 +48,13 @@ import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.security.impersonation.ImpersonationUtils;
 import io.cdap.cdap.security.impersonation.Impersonator;
 import java.io.IOException;
-import java.util.Collections;
-import java.util.HashSet;
+import java.util.Arrays;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import javax.annotation.Nullable;
 import org.apache.hadoop.security.UserGroupInformation;
 import org.slf4j.Logger;
@@ -80,17 +81,16 @@ public class DatasetAdminService {
     this.datasetInstantiatorFactory = datasetInstantiatorFactory;
     this.impersonator = impersonator;
 
-    Set<String> moduleClassNames = new HashSet<>();
-    for (DatasetModule module : defaultModules.values()) {
-      moduleClassNames.add(module.getClass().getName());
-    }
-    String extensionModules = cConf.get(Constants.Dataset.Extensions.MODULES);
-    if (extensionModules != null) {
-      for (String moduleClassName : Splitter.on(',').omitEmptyStrings().split(extensionModules)) {
-        moduleClassNames.add(moduleClassName);
-      }
-    }
-    this.systemModuleClassNames = Collections.unmodifiableSet(moduleClassNames);
+    Stream<String> defaultClasses = defaultModules.values().stream()
+        .map(module -> module.getClass().getName());
+
+    Stream<String> extensionClasses = Optional.ofNullable(cConf.get(Constants.Dataset.Extensions.MODULES))
+        .stream()
+        .flatMap(ext -> Arrays.stream(ext.split(",")))
+        .filter(s -> !s.isEmpty());
+
+    this.systemModuleClassNames = Stream.concat(defaultClasses, extensionClasses)
+        .collect(Collectors.toUnmodifiableSet());
   }
 
   /**
