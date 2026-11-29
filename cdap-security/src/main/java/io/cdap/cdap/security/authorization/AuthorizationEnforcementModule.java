@@ -106,6 +106,21 @@ public class AuthorizationEnforcementModule extends RuntimeModule {
   }
 
   /**
+   * Returns an {@link AbstractModule} containing the binding for the internally-used
+   * {@link AccessEnforcer} ({@link DefaultAccessEnforcer#INTERNAL_ACCESS_ENFORCER}).
+   */
+  public AbstractModule getInternalAccessEnforcerModule() {
+    return new AbstractModule() {
+      @Override
+      protected void configure() {
+        bind(AccessEnforcer.class).annotatedWith(
+                Names.named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER))
+            .toProvider(InternalAccessEnforcerProvider.class).in(Scopes.SINGLETON);
+      }
+    };
+  }
+
+  /**
    * Returns an {@link AbstractModule} containing bindings for authorization enforcement to be used
    * in the Master.
    */
@@ -113,10 +128,8 @@ public class AuthorizationEnforcementModule extends RuntimeModule {
     return new AbstractModule() {
       @Override
       protected void configure() {
+        install(getInternalAccessEnforcerModule());
         bind(AccessEnforcer.class).to(DefaultAccessEnforcer.class).in(Scopes.SINGLETON);
-        bind(AccessEnforcer.class).annotatedWith(
-                Names.named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER))
-            .toProvider(InternalAccessEnforcerProvider.class).in(Scopes.SINGLETON);
         bind(ContextAccessEnforcer.class).to(DefaultContextAccessEnforcer.class)
             .in(Scopes.SINGLETON);
       }
