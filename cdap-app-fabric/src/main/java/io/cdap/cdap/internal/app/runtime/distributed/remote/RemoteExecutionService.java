@@ -48,14 +48,14 @@ class RemoteExecutionService extends AbstractRetryableScheduledService {
 
   private final ProgramRunId programRunId;
   private final ScheduledExecutorService scheduler;
-  private final RuntimeJobRemoteProcessController processController;
+  private final RemoteProcessController processController;
   private final ProgramStateWriter programStateWriter;
   private final long checkIntervalMillis;
   private int notRunningCount;
 
   RemoteExecutionService(CConfiguration cConf, ProgramRunId programRunId,
       ScheduledExecutorService scheduler,
-      RuntimeJobRemoteProcessController processController, ProgramStateWriter programStateWriter) {
+      RemoteProcessController processController, ProgramStateWriter programStateWriter) {
     super(RetryStrategies.fromConfiguration(cConf, Constants.Service.RUNTIME_MONITOR_RETRY_PREFIX));
     this.programRunId = programRunId;
     this.scheduler = scheduler;

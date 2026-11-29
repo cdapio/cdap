@@ -513,7 +513,7 @@ public class RemoteExecutionTwillRunnerService implements TwillRunnerService,
         }
 
         CompletableFuture<Void> startupTaskCompletion = new CompletableFuture<>();
-        RuntimeJobRemoteProcessController processController = createRemoteProcessController(
+        RemoteProcessController processController = createRemoteProcessController(
             programRunId, programOpts);
         controller = createController(programRunId, programOpts, processController,
             startupTaskCompletion);
@@ -596,16 +596,16 @@ public class RemoteExecutionTwillRunnerService implements TwillRunnerService,
      */
     private RemoteExecutionTwillController createController(ProgramRunId programRunId,
         ProgramOptions programOpts,
-        RuntimeJobRemoteProcessController processController,
+        RemoteProcessController processController,
         CompletableFuture<Void> startupTaskCompletion) {
       RemoteExecutionService remoteExecutionService = createRemoteExecutionService(programRunId,
           programOpts,
           processController);
 
       // TODO: (CDAP-19047) rework the contract here to be cleaner instead of implementation specific
-      // If this is a tethered run, the RuntimeJobRemoteProcessController needs to be used to gracefully stop the run
+      // If this is a tethered run, the RemoteProcessController needs to be used to gracefully stop the run
       // Otherwise, stopping is handled by the RuntimeClient to have the program shut itself down,
-      // so the RuntimeJobRemoteProcessController doesn't need to explicitly stop anything
+      // so the RemoteProcessController doesn't need to explicit stop anything
       Map<String, String> systemArguments = programOpts.getArguments().asMap();
       String provisionerName = SystemArguments.getProfileProvisioner(systemArguments);
       String peerName = systemArguments.get(ProgramOptionConstants.PEER_NAME);
@@ -623,7 +623,7 @@ public class RemoteExecutionTwillRunnerService implements TwillRunnerService,
       return controller;
     }
 
-    private RuntimeJobRemoteProcessController createRemoteProcessController(
+    private RemoteProcessController createRemoteProcessController(
         ProgramRunId programRunId, ProgramOptions programOpts) {
       LOG.debug("Creating controller for program run {} with runtime job manager", programRunId);
       return new RuntimeJobRemoteProcessController(
@@ -632,7 +632,7 @@ public class RemoteExecutionTwillRunnerService implements TwillRunnerService,
 
     private RemoteExecutionService createRemoteExecutionService(ProgramRunId programRunId,
         ProgramOptions programOpts,
-        RuntimeJobRemoteProcessController processController) {
+        RemoteProcessController processController) {
       RuntimeMonitors.requireMonitorUrl(cConf, programOpts);
       LOG.debug("Monitor program run {} with direct url", programRunId);
       return new RemoteExecutionService(cConf, programRunId, scheduler, processController,

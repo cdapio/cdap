@@ -52,8 +52,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Implementation of {@link TwillController} that uses {@link RuntimeJobRemoteProcessController} to
- * control a running program.
+ * Implementation of {@link TwillController} that uses {@link RemoteProcessController} to control a
+ * running program.
  */
 class RemoteExecutionTwillController implements TwillController {
 
@@ -64,7 +64,7 @@ class RemoteExecutionTwillController implements TwillController {
   private final CompletionStage<TwillController> started;
   private final CompletableFuture<TwillController> completion;
   private final ScheduledExecutorService scheduler;
-  private final RuntimeJobRemoteProcessController remoteProcessController;
+  private final RemoteProcessController remoteProcessController;
   private final RemoteExecutionService executionService;
   private final long pollCompletedMillis;
   private final long stopDelayMillis;
@@ -73,7 +73,7 @@ class RemoteExecutionTwillController implements TwillController {
 
   RemoteExecutionTwillController(CConfiguration cConf, ProgramRunId programRunId,
       CompletionStage<?> startupCompletionStage,
-      RuntimeJobRemoteProcessController remoteProcessController,
+      RemoteProcessController remoteProcessController,
       ScheduledExecutorService scheduler, RemoteExecutionService service,
       boolean terminateWithController) {
     this.programRunId = programRunId;

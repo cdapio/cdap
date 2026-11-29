@@ -17,6 +17,7 @@
 package io.cdap.cdap.internal.app.runtime;
 
 import ch.qos.logback.classic.Level;
+import com.google.common.base.Strings;
 import io.cdap.cdap.api.Resources;
 import io.cdap.cdap.api.common.RuntimeArguments;
 import io.cdap.cdap.app.runtime.Arguments;
@@ -515,20 +516,19 @@ public final class SystemArguments {
    */
   public static RuntimeMonitorType getRuntimeMonitorType(CConfiguration cConf,
       ProgramOptions programOptions) {
-    String type = programOptions.getUserArguments().getOption(RUNTIME_MONITOR_TYPE);
-    if (type != null) {
-      type = type.trim();
-    }
-    if (type == null || type.isEmpty()) {
+    String type = Strings.nullToEmpty(
+        programOptions.getUserArguments().getOption(RUNTIME_MONITOR_TYPE)).trim();
+    if (type.isEmpty()) {
       // If not in the arguments, read it from cConf based on the provisioner name
       String provisioner = getProfileProvisioner(programOptions.getArguments().asMap());
-      if (provisioner != null) {
-        type = cConf.getTrimmed(
-            String.format("%s%s", Constants.RuntimeMonitor.MONITOR_TYPE_PREFIX, provisioner));
+      if (provisioner == null) {
+        return RuntimeMonitorType.URL;
       }
-    }
-    if (type == null || type.isEmpty()) {
-      return RuntimeMonitorType.URL;
+      type = Strings.nullToEmpty(cConf.getTrimmed(
+          String.format("%s%s", Constants.RuntimeMonitor.MONITOR_TYPE_PREFIX, provisioner)));
+      if (type.isEmpty()) {
+        return RuntimeMonitorType.URL;
+      }
     }
 
     try {
