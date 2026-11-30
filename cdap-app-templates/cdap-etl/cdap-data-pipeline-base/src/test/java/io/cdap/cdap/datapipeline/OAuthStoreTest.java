@@ -274,7 +274,7 @@ public class OAuthStoreTest {
     }
 
     when(mockSecureStore.getMetadata("system", "oauthclientcreds-" + PROVIDER_NAME))
-        .thenThrow(new RuntimeException("not found"));
+        .thenThrow(new MockKeyNotFoundException("not found"));
     try {
       oauthStore.writeProvider(provider, true);
       fail("Expected IllegalArgumentException when credential lookup fails");
@@ -284,6 +284,50 @@ public class OAuthStoreTest {
 
     verify(mockTransactionRunner, never()).run(any(TxRunnable.class));
     verify(mockTable, never()).upsert(any());
+  }
+
+  @Test
+  public void testWriteProviderReuseTransientStoreErrorIsNotReportedAsMissing() throws Exception {
+    OAuthProvider provider = OAuthProvider.newBuilder()
+        .withName(PROVIDER_NAME)
+        .withLoginURL(LOGIN_URL)
+        .withTokenRefreshURL(TOKEN_REFRESH_URL)
+        .withUserAgent(USER_AGENT)
+        .build();
+    when(mockSecureStore.getMetadata("system", "oauthclientcreds-" + PROVIDER_NAME))
+        .thenThrow(new RuntimeException("secure store unavailable"));
+    try {
+      oauthStore.writeProvider(provider, true);
+      fail("Expected OAuthStoreException when secure store is unavailable");
+    } catch (OAuthStoreException expected) {
+      assertEquals("Failed to check existence of client credential in secure storage", expected.getMessage());
+    }
+    verify(mockTransactionRunner, never()).run(any(TxRunnable.class));
+  }
+
+  @Test
+  public void testWriteProviderTransientReadErrorDoesNotPutOrDeleteSecret() throws Exception {
+    String secretKey = "oauthclientcreds-" + PROVIDER_NAME;
+    when(mockSecureStore.getData("system", secretKey)).thenThrow(new RuntimeException("secure store unavailable"));
+
+    OAuthProvider provider = OAuthProvider.newBuilder()
+        .withName(PROVIDER_NAME)
+        .withLoginURL(LOGIN_URL)
+        .withTokenRefreshURL(TOKEN_REFRESH_URL)
+        .withClientCredentials(OAuthClientCredentials.newBuilder()
+            .withClientId("cid").withClientSecret("csecret").build())
+        .withUserAgent(USER_AGENT)
+        .build();
+
+    try {
+      oauthStore.writeProvider(provider, false);
+      fail("Expected OAuthStoreException when reading existing credentials fails");
+    } catch (OAuthStoreException expected) {
+      assertEquals("Failed to read existing OAuth provider client credentials", expected.getMessage());
+    }
+    verify(mockSecureStoreManager, never()).put(anyString(), anyString(), anyString(), anyString(), any());
+    verify(mockSecureStoreManager, never()).delete(anyString(), anyString());
+    verify(mockTransactionRunner, never()).run(any(TxRunnable.class));
   }
 
   @Test
@@ -307,7 +351,7 @@ public class OAuthStoreTest {
   @Test
   public void testWriteProviderRollsBackNewSecretOnTableFailure() throws Exception {
     String secretKey = "oauthclientcreds-" + PROVIDER_NAME;
-    when(mockSecureStore.getData("system", secretKey)).thenThrow(new RuntimeException("not found"));
+    when(mockSecureStore.getData("system", secretKey)).thenThrow(new MockKeyNotFoundException("not found"));
     doThrow(new TransactionException("table missing", new TableNotFoundException(OAuthStore.TABLE_ID)))
         .when(mockTransactionRunner).run(any(TxRunnable.class));
 
@@ -443,5 +487,14 @@ public class OAuthStoreTest {
     InOrder reuseOrder = inOrder(mockSecureStore, mockTable);
     reuseOrder.verify(mockSecureStore).getMetadata("system", "oauthclientcreds-" + PROVIDER_NAME);
     reuseOrder.verify(mockTable).upsert(any());
+  }
+
+  /**
+   * Stands in for the secure store's key-not-found exceptions, which OAuthStore matches by class name.
+   */
+  private static final class MockKeyNotFoundException extends Exception {
+    MockKeyNotFoundException(String message) {
+      super(message);
+    }
   }
 }
