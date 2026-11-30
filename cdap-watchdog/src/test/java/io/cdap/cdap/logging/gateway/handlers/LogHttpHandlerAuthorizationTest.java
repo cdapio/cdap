@@ -16,7 +16,11 @@
 
 package io.cdap.cdap.logging.gateway.handlers;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.logging.read.LogReader;
@@ -60,6 +64,7 @@ public class LogHttpHandlerAuthorizationTest {
   private static final ProgramId NS1_PIPELINE = new NamespaceId("ns1").app("p1")
       .program(ProgramType.WORKFLOW, "DataPipelineWorkflow");
 
+  private static final LogReader LOG_READER = mock(LogReader.class);
   private static LogHttpHandler handler;
 
   @BeforeClass
@@ -77,7 +82,7 @@ public class LogHttpHandlerAuthorizationTest {
         Collections.singleton(StandardPermission.GET));
 
     handler = new LogHttpHandler(accessController, new AuthenticationTestContext(),
-        mock(LogReader.class), mock(ProgramRunRecordFetcher.class), CConfiguration.create());
+        LOG_READER, mock(ProgramRunRecordFetcher.class), CConfiguration.create());
   }
 
   @Test
@@ -108,8 +113,11 @@ public class LogHttpHandlerAuthorizationTest {
 
   @Test
   public void testUserNamespaceLogsUnchanged() throws Exception {
+    clearInvocations(LOG_READER);
     AuthenticationTestContext.actAsPrincipal(NS_USER);
     getProgramLogs(NS1_PIPELINE);
+    // Authorized with the per-program check only, so the logs are read.
+    verify(LOG_READER).getLog(any(), anyLong(), anyLong(), any());
   }
 
   private static void getSystemServiceLogs() throws Exception {

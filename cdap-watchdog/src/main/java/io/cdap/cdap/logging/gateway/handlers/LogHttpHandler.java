@@ -218,7 +218,7 @@ public class LogHttpHandler extends AbstractLogHttpHandler {
       @QueryParam("suppress") List<String> suppress) throws Exception {
     accessEnforcer.enforce(NamespaceId.SYSTEM, authenticationContext.getPrincipal(),
         StandardPermission.GET);
-    ensureInstanceLevelRead();
+    enforceListNamespacesPermission();
     LoggingContext loggingContext = LoggingContextHelper.getLoggingContext(
         Id.Namespace.SYSTEM.getId(), componentId,
         serviceId);
@@ -239,7 +239,7 @@ public class LogHttpHandler extends AbstractLogHttpHandler {
       @QueryParam("suppress") List<String> suppress) throws Exception {
     accessEnforcer.enforce(NamespaceId.SYSTEM, authenticationContext.getPrincipal(),
         StandardPermission.GET);
-    ensureInstanceLevelRead();
+    enforceListNamespacesPermission();
     LoggingContext loggingContext = LoggingContextHelper.getLoggingContext(
         Id.Namespace.SYSTEM.getId(), componentId,
         serviceId);
@@ -260,7 +260,7 @@ public class LogHttpHandler extends AbstractLogHttpHandler {
       @QueryParam("suppress") List<String> suppress) throws Exception {
     accessEnforcer.enforce(NamespaceId.SYSTEM, authenticationContext.getPrincipal(),
         StandardPermission.GET);
-    ensureInstanceLevelRead();
+    enforceListNamespacesPermission();
     LoggingContext loggingContext = LoggingContextHelper.getLoggingContext(
         Id.Namespace.SYSTEM.getId(), componentId,
         serviceId);
@@ -286,7 +286,7 @@ public class LogHttpHandler extends AbstractLogHttpHandler {
         program);
     accessEnforcer.enforce(programId, authenticationContext.getPrincipal(), StandardPermission.GET);
     if (NamespaceId.SYSTEM.equals(appId.getNamespaceId())) {
-      ensureInstanceLevelRead();
+      enforceListNamespacesPermission();
     }
   }
 
@@ -295,7 +295,7 @@ public class LogHttpHandler extends AbstractLogHttpHandler {
    * Also require LIST on the instance's namespaces, which instance-level readers and admins hold
    * but callers that may only reach the instance do not.
    */
-  private void ensureInstanceLevelRead() {
+  private void enforceListNamespacesPermission() {
     accessEnforcer.enforceOnParent(EntityType.NAMESPACE, InstanceId.SELF,
         authenticationContext.getPrincipal(), StandardPermission.LIST);
   }
