@@ -116,7 +116,7 @@ public class LocalApplicationManager<I, O> implements Manager<I, O> {
     pipeline.addLast(new ApplicationVerificationStage(store, datasetFramework, ownerAdmin,
         authenticationContext));
     pipeline.addLast(new CreateSystemTablesStage(structuredTableAdmin));
-    pipeline.addLast(new ValidateDatasetTypesStage(inMemoryDatasetFramework));
+    pipeline.addLast(new ValidateDatasetTypesStage(inMemoryDatasetFramework, datasetFramework));
     pipeline.addLast(new CreateDatasetInstancesStage(cConf, datasetFramework, ownerAdmin,
         authenticationContext));
     pipeline.addLast(new DeletedProgramHandlerStage(store, programTerminator,

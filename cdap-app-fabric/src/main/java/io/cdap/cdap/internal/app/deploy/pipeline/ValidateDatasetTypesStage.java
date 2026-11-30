@@ -30,12 +30,16 @@ import java.util.Map;
  */
 public class ValidateDatasetTypesStage extends AbstractStage<ApplicationDeployable> {
 
-  // An instance of InMemoryDatasetFramework is used to check if a dataset type is a system type
+  // An instance of InMemoryDatasetFramework is used as a fast path for default system types,
+  // falling back to datasetFramework to include operator-configured extension modules.
   private final DatasetFramework systemDatasetFramework;
+  private final DatasetFramework datasetFramework;
 
-  public ValidateDatasetTypesStage(DatasetFramework inMemoryDatasetFramework) {
+  public ValidateDatasetTypesStage(DatasetFramework inMemoryDatasetFramework,
+      DatasetFramework datasetFramework) {
     super(TypeToken.of(ApplicationDeployable.class));
     this.systemDatasetFramework = inMemoryDatasetFramework;
+    this.datasetFramework = datasetFramework;
   }
 
   /**
@@ -65,7 +69,7 @@ public class ValidateDatasetTypesStage extends AbstractStage<ApplicationDeployab
   private boolean hasNonSystemDatasetModules(Map<String, String> modules)
       throws DatasetManagementException {
     for (String type : modules.values()) {
-      if (!systemDatasetFramework.hasSystemType(type)) {
+      if (!systemDatasetFramework.hasSystemType(type) && !datasetFramework.hasSystemType(type)) {
         return true;
       }
     }

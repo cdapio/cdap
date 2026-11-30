@@ -146,6 +146,49 @@ public class DatasetTypeHandlerTest extends DatasetServiceTestBase {
     }
   }
 
+  /**
+   * Tests that if a user-namespace custom module depended on a custom module in the system namespace that is
+   * removed on startup, listing types, deleting datasets of the user type, and deleting the user module still
+   * succeed.
+   */
+  @Test
+  public void testCleanupUserModuleWithRemovedSystemDependency() throws Exception {
+    Location sysJar = createModuleJar("sysCustom");
+    Location userJar = createModuleJar("userDependent");
+    writeModule(NamespaceId.SYSTEM,
+                new DatasetModuleMeta("sysCustom", "io.cdap.cdap.test.NotInClasspathModule",
+                                      sysJar.toURI(), ImmutableList.of("sysCustomType"),
+                                      Collections.emptyList(), ImmutableList.of("userDependent")));
+    writeModule(NamespaceId.DEFAULT,
+                new DatasetModuleMeta("userDependent", "io.cdap.cdap.test.NotInClasspathModule",
+                                      userJar.toURI(), ImmutableList.of("userDependentType"),
+                                      ImmutableList.of("sysCustom")));
+    writeInstance(NamespaceId.DEFAULT,
+                  DatasetSpecification.builder("userDependentInstance", "userDependentType").build());
+
+    // Restarting the type service removes the non-classpath module from the system namespace.
+    DefaultDatasetTypeService typeService = createTypeService();
+    typeService.startAsync().awaitRunning();
+    try {
+      Assert.assertEquals(HttpStatus.SC_NOT_FOUND,
+                          makeTypeInfoRequest(NamespaceId.SYSTEM.datasetType("sysCustomType")).getResponseCode());
+
+      // Listing types and reading the user type still succeed despite the removed system dependency.
+      ObjectResponse<List<DatasetTypeMeta>> typesResponse = getTypes(NamespaceId.DEFAULT);
+      Assert.assertEquals(HttpStatus.SC_OK, typesResponse.getResponseCode());
+      Assert.assertEquals(1, typesResponse.getResponseObject().size());
+      Assert.assertEquals("userDependentType", typesResponse.getResponseObject().get(0).getName());
+
+      // Dropping the dataset and deleting the user module succeed without throwing IllegalStateException.
+      instanceService.drop(NamespaceId.DEFAULT.dataset("userDependentInstance"));
+      Assert.assertEquals(HttpStatus.SC_OK, deleteModule("userDependent").getResponseCode());
+      Assert.assertFalse(userJar.exists());
+      verifyAll(NO_MODULES, NO_DEPENDENCIES);
+    } finally {
+      typeService.stopAsync().awaitTerminated();
+    }
+  }
+
   @Test
   public void testAddModuleNotSupported() throws Exception {
     // there is no endpoint to add a dataset module
