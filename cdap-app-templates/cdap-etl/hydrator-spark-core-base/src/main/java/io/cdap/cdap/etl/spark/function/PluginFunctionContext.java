@@ -140,7 +140,8 @@ public class PluginFunctionContext implements Serializable {
                                                           arguments, metrics, pluginContext,
                                                           serviceDiscoverer, secureStore,
                                                           null, null,
-                                                          getPluginContext());
+                                                          getPluginContext(),
+                                                          dataTracer != null && dataTracer.isEnabled());
     return new SparkBatchRuntimeContext(pipelineRuntime, stageSpec);
   }
 

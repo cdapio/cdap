@@ -16,6 +16,7 @@
 
 package io.cdap.cdap.etl.common;
 
+import io.cdap.cdap.api.RuntimeContext;
 import io.cdap.cdap.api.ServiceDiscoverer;
 import io.cdap.cdap.api.customaction.CustomActionContext;
 import io.cdap.cdap.api.feature.FeatureFlagsProvider;
@@ -25,12 +26,14 @@ import io.cdap.cdap.api.metadata.MetadataReader;
 import io.cdap.cdap.api.metadata.MetadataWriter;
 import io.cdap.cdap.api.metrics.Metrics;
 import io.cdap.cdap.api.plugin.PluginContext;
+import io.cdap.cdap.api.preview.DataTracer;
 import io.cdap.cdap.api.security.store.SecureStore;
 import io.cdap.cdap.api.spark.SparkClientContext;
 import io.cdap.cdap.api.workflow.WorkflowContext;
 import io.cdap.cdap.etl.api.StageContext;
 import java.io.Serializable;
 import java.util.Optional;
+import javax.annotation.Nullable;
 
 /**
  * Holds common information, services, and contexts required at runtime by plugins. This exists
@@ -50,30 +53,34 @@ public class PipelineRuntime implements Serializable {
   private final MetadataWriter metadataWriter;
   private final SecureStore secureStore;
   private final FeatureFlagsProvider featureFlagProvider;
+  private final boolean isPreviewEnabled;
 
   public PipelineRuntime(SparkClientContext context) {
     this(context.getNamespace(), context.getApplicationSpecification().getName(),
         context.getLogicalStartTime(),
         new BasicArguments(context), context.getMetrics(), context, context, context, context,
-        context, context);
+        context, context, isPreviewEnabled(context));
   }
 
   public PipelineRuntime(CustomActionContext context, Metrics metrics) {
     this(context.getNamespace(), context.getApplicationSpecification().getName(),
         context.getLogicalStartTime(),
-        new BasicArguments(context), metrics, context, context, context, context, context, context);
+        new BasicArguments(context), metrics, context, context, context, context, context, context,
+        isPreviewEnabled(context));
   }
 
   public PipelineRuntime(MapReduceTaskContext context, Metrics metrics, BasicArguments arguments) {
     this(context.getNamespace(), context.getApplicationSpecification().getName(),
         context.getLogicalStartTime(),
-        arguments, metrics, context, context, context, null, null, context);
+        arguments, metrics, context, context, context, null, null, context,
+        isPreviewEnabled(context));
   }
 
   public PipelineRuntime(MapReduceContext context, Metrics metrics) {
     this(context.getNamespace(), context.getApplicationSpecification().getName(),
         context.getLogicalStartTime(),
-        new BasicArguments(context), metrics, context, context, context, context, context, context);
+        new BasicArguments(context), metrics, context, context, context, context, context, context,
+        isPreviewEnabled(context));
   }
 
   public PipelineRuntime(WorkflowContext context, Metrics metrics) {
@@ -81,14 +88,14 @@ public class PipelineRuntime implements Serializable {
         context.getLogicalStartTime(),
         new BasicArguments(context.getToken(), context.getRuntimeArguments()), metrics, context,
         context, context,
-        context, context, context);
+        context, context, context, isPreviewEnabled(context));
   }
 
   public PipelineRuntime(String namespace, String pipelineName, long logicalStartTime,
       BasicArguments arguments,
       Metrics metrics, PluginContext pluginContext, ServiceDiscoverer serviceDiscoverer,
       SecureStore secureStore, MetadataReader metadataReader, MetadataWriter metadataWriter,
-      FeatureFlagsProvider featureFlagsProvider) {
+      FeatureFlagsProvider featureFlagsProvider, boolean isPreviewEnabled) {
     this.namespace = namespace;
     this.pipelineName = pipelineName;
     this.logicalStartTime = logicalStartTime;
@@ -100,6 +107,7 @@ public class PipelineRuntime implements Serializable {
     this.metadataWriter = metadataWriter;
     this.secureStore = secureStore;
     this.featureFlagProvider = featureFlagsProvider;
+    this.isPreviewEnabled = isPreviewEnabled;
   }
 
   public String getNamespace() {
@@ -136,6 +144,24 @@ public class PipelineRuntime implements Serializable {
 
   public boolean isFeatureEnabled(String name) {
     return featureFlagProvider.isFeatureEnabled(name);
+  }
+
+  public boolean isPreviewEnabled() {
+    return isPreviewEnabled;
+  }
+
+  /**
+   * Determines whether the current run is executing in preview mode.
+   *
+   * @param context the CDAP runtime context for the current run
+   * @return {@code true} if preview mode is enabled, {@code false} otherwise
+   */
+  public static boolean isPreviewEnabled(@Nullable RuntimeContext context) {
+    if (context == null || context.getApplicationSpecification() == null) {
+      return false;
+    }
+    DataTracer dataTracer = context.getDataTracer(context.getApplicationSpecification().getName());
+    return dataTracer != null && dataTracer.isEnabled();
   }
 
   /**
