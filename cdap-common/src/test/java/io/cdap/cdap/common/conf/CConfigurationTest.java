@@ -374,6 +374,9 @@ public class CConfigurationTest {
         + "<property><name>xinclude.activation</name><value>v</value><activation><custom>"
         + "<xi:include href=\"" + secretFile.toURI() + "\" parse=\"text\"/>"
         + "</custom></activation></property>"
+        + "<property><name>xinclude.activation.direct</name><value>v</value><activation>"
+        + "<xi:include href=\"" + secretFile.toURI() + "\" parse=\"text\"/>"
+        + "</activation></property>"
         + "<property><name>normal.key</name><value>normal.val</value></property>"
         + "</configuration>";
 
@@ -383,7 +386,25 @@ public class CConfigurationTest {
     Assert.assertNull(cConf.get("xinclude.indented"));
     Assert.assertNull(cConf.get(""));
     Assert.assertNull(cConf.get("included.key"));
+    Assert.assertNull(cConf.get("xinclude.activation"));
+    Assert.assertNull(cConf.get("xinclude.activation.direct"));
+    Assert.assertEquals("v", cConf.get("xinclude.final"));
     Assert.assertEquals("normal.val", cConf.get("normal.key"));
+
+    StringWriter writer = new StringWriter();
+    cConf.writeXml(writer);
+    Assert.assertFalse(writer.toString().contains("xinclude.activation"));
+
+    // Verify xinclude.final was not marked final and can be overridden by a subsequent resource
+    String overrideXml = "<?xml version=\"1.0\"?>"
+        + "<configuration>"
+        + "<property><name>xinclude.final</name><value>overridden</value></property>"
+        + "</configuration>";
+    CConfiguration overrideConf = CConfiguration.create();
+    overrideConf.addResource(new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8)));
+    overrideConf.addResource(
+        new ByteArrayInputStream(overrideXml.getBytes(StandardCharsets.UTF_8)));
+    Assert.assertEquals("overridden", overrideConf.get("xinclude.final"));
   }
 
   @Test

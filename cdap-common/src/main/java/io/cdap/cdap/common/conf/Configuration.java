@@ -1793,6 +1793,7 @@ public class Configuration implements Iterable<Map.Entry<String, String>> {
         String value = null;
         boolean finalParameter = false;
         Activation activation = null;
+        boolean invalidActivation = false;
 
         for (int j = 0; j < fields.getLength(); j++) {
           Node fieldNode = fields.item(j);
@@ -1823,9 +1824,16 @@ public class Configuration implements Iterable<Map.Entry<String, String>> {
               String activationText = getTextContent(element);
               if (activationText != null) {
                 activation = new Activation(element.getTagName(), activationText.trim());
+              } else {
+                invalidActivation = true;
               }
             }
           }
+        }
+
+        if (invalidActivation) {
+          LOG.warn("Ignoring property '{}' in {} due to invalid <activation> element", attr, name);
+          continue;
         }
 
         // Ignore this parameter if it has already been marked as 'final'
