@@ -21,6 +21,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import com.google.common.base.Throwables;
 import com.google.common.collect.Lists;
 import com.google.common.util.concurrent.Service;
 import com.google.inject.Guice;
@@ -48,7 +49,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
+import javax.crypto.KeyGenerator;
 import org.apache.curator.test.TestingCluster;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.twill.zookeeper.ZKClient;
@@ -203,16 +206,15 @@ DistributedKeyManagerTest extends TestTokenManager {
       TestingTokenManager followerTokens =
           new TestingTokenManager(follower, injector2.getInstance(UserIdentityCodec.class));
       Services.startAndWait(leaderTokens);
-      Services.startAndWait(followerTokens);
       services.add(leaderTokens);
+      Services.startAndWait(followerTokens);
       services.add(followerTokens);
 
       long now = System.currentTimeMillis();
       UserIdentity identity = new UserIdentity("testuser", UserIdentity.IdentifierType.EXTERNAL,
           Lists.newArrayList("users"), now, now + TimeUnit.HOURS.toMillis(1));
       AccessToken token = leaderTokens.signIdentifier(identity);
-      followerTokens.waitForKey(leader.getCurrentKey().getKeyId(), TIMEOUT_SECONDS,
-          TimeUnit.SECONDS);
+      followerTokens.waitForKey(token.getKeyId(), TIMEOUT_SECONDS, TimeUnit.SECONDS);
       followerTokens.validateSecret(token);
 
       // A participant without credentials, such as a program container, starts without error
@@ -248,6 +250,9 @@ DistributedKeyManagerTest extends TestTokenManager {
       assertEquals(Service.State.RUNNING, anonymous.state());
       // As the only participant it becomes leader and tries to write the first key.
       assertTrue(anonymous.awaitAddKeyAttempt(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+      Throwable addKeyFailure = anonymous.getAddKeyFailure();
+      assertTrue("Unexpected failure: " + addKeyFailure, addKeyFailure != null
+          && Throwables.getRootCause(addKeyFailure) instanceof KeeperException.InvalidACLException);
       assertNull(anonymous.getCurrentKey());
       assertNull(ownerClient.exists(namespace + "/keys").get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
 
@@ -280,17 +285,36 @@ DistributedKeyManagerTest extends TestTokenManager {
           .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
       assertEquals(ZooDefs.Ids.OPEN_ACL_UNSAFE, ownerClient1.getACL(namespace + "/keys")
           .get(TIMEOUT_SECONDS, TimeUnit.SECONDS).getACL());
+      // A key written before the upgrade, which must be kept and still be usable afterwards.
+      CConfiguration cConf = injector1.getInstance(CConfiguration.class);
+      KeyIdentifier existingKey = new KeyIdentifier(
+          KeyGenerator.getInstance(cConf.get(Constants.Security.TOKEN_DIGEST_ALGO)).generateKey(),
+          1, System.currentTimeMillis() + TimeUnit.HOURS.toMillis(1));
+      Codec<KeyIdentifier> keyCodec = injector1.getInstance(
+          Key.get(new TypeLiteral<Codec<KeyIdentifier>>() {
+          }));
+      byte[] existingKeyData = keyCodec.encode(existingKey);
+      String existingKeyPath = namespace + "/keys/" + existingKey.getKeyId();
+      ownerClient1.create(existingKeyPath, existingKeyData, CreateMode.PERSISTENT)
+          .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
 
       WaitableDistributedKeyManager leader = startRestrictedKeyManager(ownerClient1, namespace);
       services.add(leader);
-      Tasks.waitFor(true, () -> leader.getCurrentKey() != null, TIMEOUT_SECONDS, TimeUnit.SECONDS);
+      Tasks.waitFor(true, () -> leader.hasKey(existingKey.getKeyId()), TIMEOUT_SECONDS,
+          TimeUnit.SECONDS);
       assertEquals(digestAcl(OWNER_AUTH), ownerClient1.getACL(namespace + "/keys")
           .get(TIMEOUT_SECONDS, TimeUnit.SECONDS).getACL());
+      // The leader skips its first rotation if it loaded the existing key first, so write a new
+      // key explicitly to check that keys can still be added under the restricted parent.
+      KeyIdentifier newKey = leader.generateKey();
 
       WaitableDistributedKeyManager follower = startRestrictedKeyManager(ownerClient2, namespace);
       services.add(follower);
-      int keyId = leader.getCurrentKey().getKeyId();
-      Tasks.waitFor(true, () -> follower.hasKey(keyId), TIMEOUT_SECONDS, TimeUnit.SECONDS);
+      Tasks.waitFor(true,
+          () -> follower.hasKey(newKey.getKeyId()) && follower.hasKey(existingKey.getKeyId()),
+          TIMEOUT_SECONDS, TimeUnit.SECONDS);
+      Assert.assertArrayEquals(existingKeyData, ownerClient1.getData(existingKeyPath)
+          .get(TIMEOUT_SECONDS, TimeUnit.SECONDS).getData());
 
       assertCannotAddKey(anonymousClient, namespace);
     } finally {
@@ -390,6 +414,7 @@ DistributedKeyManagerTest extends TestTokenManager {
   private static class WaitableDistributedKeyManager extends DistributedKeyManager {
 
     private final CountDownLatch addKeyAttempted = new CountDownLatch(1);
+    private final AtomicReference<Throwable> addKeyFailure = new AtomicReference<>();
 
     WaitableDistributedKeyManager(CConfiguration conf, Codec<KeyIdentifier> codec, ZKClient zk) {
       this(conf, codec, zk, Lists.newArrayList(ZooDefs.Ids.OPEN_ACL_UNSAFE));
@@ -412,6 +437,9 @@ DistributedKeyManagerTest extends TestTokenManager {
     protected void addKey(KeyIdentifier key) {
       try {
         super.addKey(key);
+      } catch (RuntimeException e) {
+        addKeyFailure.set(e);
+        throw e;
       } finally {
         addKeyAttempted.countDown();
       }
@@ -419,6 +447,11 @@ DistributedKeyManagerTest extends TestTokenManager {
 
     boolean awaitAddKeyAttempt(long timeout, TimeUnit unit) throws InterruptedException {
       return addKeyAttempted.await(timeout, unit);
+    }
+
+    @Nullable
+    Throwable getAddKeyFailure() {
+      return addKeyFailure.get();
     }
   }
 

@@ -42,6 +42,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 import org.apache.curator.test.TestingCluster;
@@ -296,9 +297,16 @@ public class SharedResourceCacheTest {
       anonymous = startClient(null);
       // Older versions created the parent writable by any client.
       owner.create(parent, null, CreateMode.PERSISTENT).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
-      initCache(owner, parent, ZooDefs.Ids.CREATOR_ALL_ACL);
+      owner.create(parent + "/existing", Bytes.toBytes("kept"), CreateMode.PERSISTENT)
+          .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+      SharedResourceCache<String> cache = initCache(owner, parent, ZooDefs.Ids.CREATOR_ALL_ACL);
       assertEquals(digestAcl(OWNER_AUTH),
           aclOf(owner, parent));
+      // Entries added before the restriction are kept as they were and still load.
+      waitForEntry(cache, "existing", "kept", 10000);
+      assertEquals("kept", Bytes.toString(owner.getData(parent + "/existing")
+          .get(TIMEOUT_SECONDS, TimeUnit.SECONDS).getData()));
+      assertEquals(ZooDefs.Ids.OPEN_ACL_UNSAFE, aclOf(owner, parent + "/existing"));
       assertNoAuth(anonymous.create(parent + "/injected", Bytes.toBytes("forged"),
           CreateMode.PERSISTENT));
     } finally {
@@ -352,16 +360,22 @@ public class SharedResourceCacheTest {
       other = startClient(null);
       owner.create(parent, null, CreateMode.PERSISTENT).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
       final ZKClientService concurrentWriter = other;
-      // Another instance changes the ACL version right after this cache reads the ACL, so the
-      // cache's version-checked setACL fails and must be ignored.
+      // Still grants the owner ADMIN, so an unversioned setACL by the cache would overwrite it.
+      List<ACL> concurrentAcl = Arrays.asList(
+          new ACL(ZooDefs.Perms.ALL, new Id("digest",
+              DigestAuthenticationProvider.generateDigest(OWNER_AUTH))),
+          new ACL(ZooDefs.Perms.READ, ZooDefs.Ids.ANYONE_ID_UNSAFE));
+      // Another instance changes the ACL right after this cache reads it, so the cache's
+      // version-checked setACL fails and must be ignored.
       ZKClient racingClient = runAfterGetAcl(owner,
-          path -> concurrentWriter.setACL(path, ZooDefs.Ids.OPEN_ACL_UNSAFE)
+          path -> concurrentWriter.setACL(path, concurrentAcl)
               .get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
       SharedResourceCache<String> cache =
           new SharedResourceCache<>(racingClient, new StringCodec(), parent,
               ZooDefs.Ids.CREATOR_ALL_ACL);
       cache.init();
-      assertEquals(ZooDefs.Ids.OPEN_ACL_UNSAFE, aclOf(owner, parent));
+      assertEquals(concurrentAcl, aclOf(owner, parent));
+      assertEquals(1, owner.exists(parent).get(TIMEOUT_SECONDS, TimeUnit.SECONDS).getAversion());
     } finally {
       stopAll(owner, other);
     }
@@ -449,44 +463,22 @@ public class SharedResourceCacheTest {
       owner.create(restrictedRoot, null, CreateMode.PERSISTENT, ZooDefs.Ids.CREATOR_ALL_ACL)
           .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
 
-      try {
-        initCache(otherUser, restrictedRoot + "/cache", ZooDefs.Ids.OPEN_ACL_UNSAFE);
-        fail("Expected NoAuthException when ancestor znode denies CREATE");
-      } catch (RuntimeException expected) {
-        assertTrue("Unexpected cause: " + expected.getCause(),
-            expected.getCause() instanceof KeeperException.NoAuthException);
-      }
-
+      // The ancestor denies CREATE to otherUser.
+      assertInitFails(otherUser, restrictedRoot + "/cache", ZooDefs.Ids.OPEN_ACL_UNSAFE,
+          KeeperException.NoAuthException.class);
       // Auth-scheme ACLs only tolerate InvalidACL; other errors such as NoAuth still propagate.
-      try {
-        initCache(otherUser, restrictedRoot + "/authAclCache", ZooDefs.Ids.CREATOR_ALL_ACL);
-        fail("Expected NoAuthException when ancestor znode denies CREATE");
-      } catch (RuntimeException expected) {
-        assertTrue("Unexpected cause: " + expected.getCause(),
-            expected.getCause() instanceof KeeperException.NoAuthException);
-      }
-
-      try {
-        initCache(owner, ZK_NAMESPACE + "/emptyAclParent", Collections.emptyList());
-        fail("Expected InvalidACLException when ACL list is empty");
-      } catch (RuntimeException expected) {
-        assertTrue("Unexpected cause: " + expected.getCause(),
-            expected.getCause() instanceof KeeperException.InvalidACLException);
-      }
+      assertInitFails(otherUser, restrictedRoot + "/authAclCache", ZooDefs.Ids.CREATOR_ALL_ACL,
+          KeeperException.NoAuthException.class);
+      assertInitFails(owner, ZK_NAMESPACE + "/emptyAclParent", Collections.emptyList(),
+          KeeperException.InvalidACLException.class);
 
       List<ACL> malformedAcls = Arrays.asList(
           new ACL(ZooDefs.Perms.ALL, new Id("unknown", "id")),
           new ACL(ZooDefs.Perms.ALL, new Id("digest", "missing-colon")));
       for (int i = 0; i < malformedAcls.size(); i++) {
-        ACL malformedAcl = malformedAcls.get(i);
-        try {
-          initCache(owner, ZK_NAMESPACE + "/malformedAclParent" + i,
-              Collections.singletonList(malformedAcl));
-          fail("Expected InvalidACLException for malformed ACL: " + malformedAcl);
-        } catch (RuntimeException expected) {
-          assertTrue("Unexpected cause for " + malformedAcl + ": " + expected.getCause(),
-              expected.getCause() instanceof KeeperException.InvalidACLException);
-        }
+        assertInitFails(owner, ZK_NAMESPACE + "/malformedAclParent" + i,
+            Collections.singletonList(malformedAcls.get(i)),
+            KeeperException.InvalidACLException.class);
       }
     } finally {
       stopAll(owner, otherUser);
@@ -546,10 +538,8 @@ public class SharedResourceCacheTest {
   public void testUnauthenticatedPutOnMissingParentDoesNotCreateOpenParent() throws Exception {
     String parent = ZK_NAMESPACE + "/unauthenticatedPut";
     ZKClientService anonymous = null;
-    ZKClientService owner = null;
     try {
       anonymous = startClient(null);
-      owner = startClient(OWNER_AUTH);
       SharedResourceCache<String> unauthenticatedCache =
           initCache(anonymous, parent, ZooDefs.Ids.CREATOR_ALL_ACL);
 
@@ -565,20 +555,26 @@ public class SharedResourceCacheTest {
 
       assertNull(unauthenticatedCache.get("key1"));
       assertNull(anonymous.exists(parent).get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
-
-      // An authenticated writer on a missing parent creates the parent with the configured ACL.
-      SharedResourceCache<String> ownerCache =
-          initCache(owner, parent, ZooDefs.Ids.CREATOR_ALL_ACL);
-      owner.delete(parent).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
-      assertNull(owner.exists(parent).get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
-      ownerCache.put("key1", "value1");
-      assertEquals(digestAcl(OWNER_AUTH),
-          aclOf(owner, parent));
-      assertEquals(digestAcl(OWNER_AUTH),
-          aclOf(owner, parent + "/key1"));
-      assertEquals("value1", ownerCache.get("key1"));
     } finally {
-      stopAll(anonymous, owner);
+      stopAll(anonymous);
+    }
+  }
+
+  @Test
+  public void testPutRecreatesMissingParentWithConfiguredAcl() throws Exception {
+    String parent = ZK_NAMESPACE + "/recreatedParent";
+    ZKClientService owner = null;
+    try {
+      owner = startClient(OWNER_AUTH);
+      SharedResourceCache<String> cache = initCache(owner, parent, ZooDefs.Ids.CREATOR_ALL_ACL);
+      // The parent is deleted after init, so put() must recreate it, and not with open ACLs.
+      owner.delete(parent).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+      cache.put("key1", "value1");
+      assertEquals(digestAcl(OWNER_AUTH), aclOf(owner, parent));
+      assertEquals(digestAcl(OWNER_AUTH), aclOf(owner, parent + "/key1"));
+      assertEquals("value1", cache.get("key1"));
+    } finally {
+      stopAll(owner);
     }
   }
 
@@ -600,19 +596,36 @@ public class SharedResourceCacheTest {
     return cache;
   }
 
+  private static void assertInitFails(ZKClientService client, String parent, List<ACL> acl,
+      Class<? extends KeeperException> expectedCause) throws InterruptedException {
+    try {
+      initCache(client, parent, acl);
+      fail("Expected " + expectedCause.getSimpleName() + " initializing " + parent + " with ACL "
+          + acl);
+    } catch (RuntimeException expected) {
+      assertTrue("Expected " + expectedCause.getSimpleName() + " initializing " + parent
+              + " with ACL " + acl + ", got: " + expected.getCause(),
+          expectedCause.isInstance(expected.getCause()));
+    }
+  }
+
   private static List<ACL> aclOf(ZKClient client, String path) throws Exception {
     return client.getACL(path).get(TIMEOUT_SECONDS, TimeUnit.SECONDS).getACL();
   }
 
   /**
-   * Returns a client that runs {@code action} on a path right after reading that path's ACL, to
-   * simulate another instance acting between this cache's getACL and setACL calls.
+   * Returns a client that runs {@code action} once, right after the first ACL read, to simulate
+   * another instance acting between this cache's getACL and setACL calls.
    */
   private static ZKClient runAfterGetAcl(ZKClient delegate, PathAction action) {
+    AtomicBoolean pending = new AtomicBoolean(true);
     return new ForwardingZKClient(delegate) {
       @Override
       public OperationFuture<ACLData> getACL(String path) {
         OperationFuture<ACLData> result = super.getACL(path);
+        if (!pending.compareAndSet(true, false)) {
+          return result;
+        }
         try {
           result.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
           action.run(path);

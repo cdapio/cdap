@@ -95,7 +95,7 @@ public class SharedResourceCache<T> extends AbstractLoadingCache<String, T> {
     } catch (ExecutionException ee) {
       // Sessions without ZooKeeper credentials (e.g. YARN program containers) get InvalidACL for
       // "auth"-scheme ACLs. Tolerate only that so they can still start; rethrow anything else.
-      if (!(ee.getCause() instanceof KeeperException.InvalidACLException) || !hasAuthSchemeAcl()) {
+      if (!isUnauthenticatedAuthAcl(ee.getCause())) {
         throw Throwables.propagate(ee.getCause());
       }
       // Never fall back to an open parent: that is the vulnerability this ACL closes.
@@ -130,23 +130,19 @@ public class SharedResourceCache<T> extends AbstractLoadingCache<String, T> {
     if (!ZooDefs.Ids.OPEN_ACL_UNSAFE.equals(aclData.getACL())) {
       return;
     }
+    Stat stat;
     try {
       // The ACL version guards against overwriting a concurrent change by another instance.
-      Stat stat = ZKOperations.ignoreError(
+      stat = ZKOperations.ignoreError(
           zookeeper.setACL(parentZnode, znodeACL, aclData.getStat().getAversion()),
           KeeperException.BadVersionException.class, null).get();
-      if (stat == null) {
-        LOG.debug("ACLs of parent znode {} were changed concurrently; not changing them",
-            parentZnode);
+    } catch (ExecutionException ee) {
+      if (ee.getCause() instanceof KeeperException.NoNodeException) {
+        LOG.debug("Parent znode {} was deleted concurrently; not changing its ACLs", parentZnode);
         return;
       }
-      LOG.warn("Restricted ACLs of parent znode {} from {} to {}. Older versions created it "
-          + "writable by any ZooKeeper client. Its {} existing entries were kept; review them, as "
-          + "they may have been added while it was writable.", parentZnode,
-          ZooDefs.Ids.OPEN_ACL_UNSAFE, describeParentAcl(), aclData.getStat().getNumChildren());
-    } catch (ExecutionException ee) {
-      if (ee.getCause() instanceof KeeperException.InvalidACLException && hasAuthSchemeAcl()) {
-        LOG.info("Parent znode {} is writable by any ZooKeeper client. This session is not "
+      if (isUnauthenticatedAuthAcl(ee.getCause())) {
+        LOG.warn("Parent znode {} is writable by any ZooKeeper client. This session is not "
             + "authenticated, so an authenticated CDAP service must restrict its ACLs to {}.",
             parentZnode, znodeACL);
         return;
@@ -154,6 +150,19 @@ public class SharedResourceCache<T> extends AbstractLoadingCache<String, T> {
       LOG.warn("Parent znode {} is writable by any ZooKeeper client and its ACLs could not be "
           + "restricted to {}. Restrict them manually, for example with zkCli.sh setAcl.",
           parentZnode, znodeACL, ee.getCause());
+      return;
+    }
+    if (stat == null) {
+      LOG.debug("ACLs of parent znode {} were changed concurrently; not changing them",
+          parentZnode);
+      return;
+    }
+    // describeParentAcl() makes a ZooKeeper call, so only make it when the message is logged.
+    if (LOG.isWarnEnabled()) {
+      LOG.warn("Restricted ACLs of parent znode {} from {} to {}. Older versions created it "
+          + "writable by any ZooKeeper client. Its {} existing entries were kept; review them, as "
+          + "they may have been added while it was writable.", parentZnode,
+          ZooDefs.Ids.OPEN_ACL_UNSAFE, describeParentAcl(), stat.getNumChildren());
     }
   }
 
@@ -183,14 +192,19 @@ public class SharedResourceCache<T> extends AbstractLoadingCache<String, T> {
   }
 
   /**
+   * Returns whether {@code cause} means this session is unauthenticated: InvalidACLException for
+   * auth-scheme ACLs, as opposed to malformed ACLs.
+   */
+  private boolean isUnauthenticatedAuthAcl(Throwable cause) {
+    return cause instanceof KeeperException.InvalidACLException && hasAuthSchemeAcl();
+  }
+
+  /**
    * Returns whether znodeACL has an "auth" entry (as in CREATOR_ALL_ACL), which ZooKeeper replaces
    * with the session's identity. For such ACLs, InvalidACLException means the session is not
    * authenticated rather than that the ACLs are malformed.
    */
   private boolean hasAuthSchemeAcl() {
-    if (znodeACL == null) {
-      return false;
-    }
     for (ACL acl : znodeACL) {
       if (acl != null && acl.getId() != null && "auth".equals(acl.getId().getScheme())) {
         return true;
@@ -275,10 +289,6 @@ public class SharedResourceCache<T> extends AbstractLoadingCache<String, T> {
     final String znode = joinZNode(parentZnode, name);
     try {
       LOG.debug("Setting value for node {}", znode);
-      // Ensure parentZnode exists with znodeACL before ZKExtOperations.createOrSet runs;
-      // otherwise ZKExtOperations would recreate a missing parent with OPEN_ACL_UNSAFE.
-      createParentIfAbsent();
-
       final SettableFuture<T> completion = SettableFuture.create();
       Futures.addCallback(
           ZKExtOperations.createOrSet(zookeeper, znode, Suppliers.ofInstance(instance), codec,
