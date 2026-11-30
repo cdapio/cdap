@@ -36,6 +36,7 @@ import io.cdap.cdap.common.discovery.EndpointStrategy;
 import io.cdap.cdap.common.discovery.RandomEndpointStrategy;
 import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.guice.ConfigModule;
+import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.guice.NamespaceAdminTestModule;
 import io.cdap.cdap.common.guice.NonCustomLocationUnitTestModule;
@@ -70,9 +71,11 @@ import io.cdap.cdap.proto.DatasetModuleMeta;
 import io.cdap.cdap.proto.NamespaceMeta;
 import io.cdap.cdap.proto.id.DatasetModuleId;
 import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.security.auth.AccessTokenCodec;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.authorization.AuthorizationTestModule;
+import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
 import io.cdap.cdap.security.impersonation.DefaultImpersonator;
 import io.cdap.cdap.security.impersonation.DefaultOwnerAdmin;
 import io.cdap.cdap.security.impersonation.Impersonator;
@@ -159,6 +162,7 @@ public abstract class DatasetServiceTestBase {
     // TODO: this whole method is a mess. Streamline it!
     injector = Guice.createInjector(
       new ConfigModule(cConf),
+      new IOModule(),
       RemoteAuthenticatorModules.getNoOpModule(),
       new InMemoryDiscoveryModule(),
       new NonCustomLocationUnitTestModule(),
@@ -198,8 +202,16 @@ public abstract class DatasetServiceTestBase {
     Impersonator impersonator = new DefaultImpersonator(cConf, null);
     DatasetAdminService datasetAdminService =
       new DatasetAdminService(dsFramework, cConf, locationFactory, datasetInstantiatorFactory, impersonator);
+    AuthenticationContext authenticationContext = injector.getInstance(AuthenticationContext.class);
+    AccessEnforcer internalAccessEnforcer = injector.getInstance(
+      Key.get(AccessEnforcer.class,
+              com.google.inject.name.Names.named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER)));
+    AccessTokenCodec accessTokenCodec = injector.getInstance(AccessTokenCodec.class);
     ImmutableSet<HttpHandler> handlers =
-      ImmutableSet.<HttpHandler>of(new DatasetAdminOpHTTPHandler(datasetAdminService));
+      ImmutableSet.<HttpHandler>of(new DatasetAdminOpHTTPHandler(datasetAdminService,
+                                                                 authenticationContext,
+                                                                 internalAccessEnforcer,
+                                                                 accessTokenCodec));
     CommonNettyHttpServiceFactory commonNettyHttpServiceFactory =
       injector.getInstance(CommonNettyHttpServiceFactory.class);
     DiscoveryService discoveryService = injector.getInstance(DiscoveryService.class);
@@ -229,7 +241,6 @@ public abstract class DatasetServiceTestBase {
       new DatasetInstanceManager(transactionRunner);
 
     AccessEnforcer authEnforcer = injector.getInstance(AccessEnforcer.class);
-    AuthenticationContext authenticationContext = injector.getInstance(AuthenticationContext.class);
     NamespacePathLocator namespacePathLocator = injector.getInstance(NamespacePathLocator.class);
     TransactionSystemClient txSystemClient = injector.getInstance(TransactionSystemClient.class);
     TransactionSystemClientService txSystemClientService =

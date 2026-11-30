@@ -32,6 +32,7 @@ import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.discovery.EndpointStrategy;
 import io.cdap.cdap.common.discovery.RandomEndpointStrategy;
 import io.cdap.cdap.common.guice.ConfigModule;
+import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.guice.RemoteAuthenticatorModules;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
@@ -60,9 +61,11 @@ import io.cdap.cdap.data2.metadata.writer.NoOpMetadataServiceClient;
 import io.cdap.cdap.data2.transaction.DelegatingTransactionSystemClientService;
 import io.cdap.cdap.data2.transaction.TransactionSystemClientService;
 import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.security.auth.AccessTokenCodec;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.authorization.AuthorizationTestModule;
+import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
 import io.cdap.cdap.security.impersonation.DefaultImpersonator;
 import io.cdap.cdap.security.impersonation.Impersonator;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
@@ -109,6 +112,7 @@ public class RemoteDatasetFrameworkTest extends AbstractDatasetFrameworkTest {
     // TODO: Refactor to use injector for everything
     Injector injector = Guice.createInjector(
       new ConfigModule(cConf, txConf),
+      new IOModule(),
       RemoteAuthenticatorModules.getNoOpModule(),
       new InMemoryDiscoveryModule(),
       new AuthorizationTestModule(),
@@ -151,8 +155,16 @@ public class RemoteDatasetFrameworkTest extends AbstractDatasetFrameworkTest {
 
     DatasetAdminService datasetAdminService =
       new DatasetAdminService(framework, cConf, locationFactory, datasetInstantiatorFactory, impersonator);
+    AccessEnforcer internalAccessEnforcer = injector.getInstance(
+      com.google.inject.Key.get(
+        AccessEnforcer.class,
+        com.google.inject.name.Names.named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER)));
+    AccessTokenCodec accessTokenCodec = injector.getInstance(AccessTokenCodec.class);
     ImmutableSet<HttpHandler> handlers =
-      ImmutableSet.of(new DatasetAdminOpHTTPHandler(datasetAdminService));
+      ImmutableSet.of(new DatasetAdminOpHTTPHandler(datasetAdminService,
+                                                    authenticationContext,
+                                                    internalAccessEnforcer,
+                                                    accessTokenCodec));
     opExecutorService = new DatasetOpExecutorService(cConf, SConfiguration.create(),
                                                      discoveryService, commonNettyHttpServiceFactory, handlers);
     opExecutorService.startAsync().awaitRunning();
@@ -169,7 +181,7 @@ public class RemoteDatasetFrameworkTest extends AbstractDatasetFrameworkTest {
                                                                          authenticationContext);
 
 
-    DatasetOpExecutor opExecutor = new RemoteDatasetOpExecutor(authenticationContext, remoteClientFactory);
+    DatasetOpExecutor opExecutor = new RemoteDatasetOpExecutor(cConf, authenticationContext, remoteClientFactory);
     DatasetInstanceService instanceService = new DatasetInstanceService(typeService, noAuthTypeService,
                                                                         instanceManager, opExecutor,
                                                                         namespaceQueryAdmin, ownerAdmin,
