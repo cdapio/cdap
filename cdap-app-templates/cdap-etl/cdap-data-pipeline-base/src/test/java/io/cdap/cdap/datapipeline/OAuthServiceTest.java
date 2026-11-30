@@ -21,6 +21,7 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
 import io.cdap.cdap.datapipeline.oauth.AuthType;
 import io.cdap.cdap.datapipeline.oauth.OAuthAccessToken;
+import io.cdap.cdap.datapipeline.oauth.OAuthClientCredentials;
 import io.cdap.cdap.datapipeline.oauth.OAuthProvider;
 import io.cdap.cdap.datapipeline.oauth.OAuthRefreshToken;
 import io.cdap.cdap.datapipeline.oauth.PutOAuthCredentialRequest;
@@ -99,6 +100,19 @@ public class OAuthServiceTest extends DataPipelineServiceTest {
     @Path("/token-null")
     public void nullToken(FullHttpRequest request, HttpResponder responder) {
       responder.sendString(HttpResponseStatus.OK, "null");
+    }
+
+    @POST
+    @Path("/token-forbidden")
+    public void forbiddenToken(FullHttpRequest request, HttpResponder responder) {
+      responder.sendString(HttpResponseStatus.FORBIDDEN,
+          "{\"error\":\"non_standard_leak\",\"error_description\":\"INTERNAL_FORBIDDEN_LEAK\"}");
+    }
+
+    @POST
+    @Path("/token-truncated")
+    public void truncatedToken(FullHttpRequest request, HttpResponder responder) {
+      responder.sendString(HttpResponseStatus.OK, "{\"access_token\":}");
     }
   }
 
@@ -229,12 +243,12 @@ public class OAuthServiceTest extends DataPipelineServiceTest {
   @Test
   public void testCreateProviderWithReuseClientCredentialsTrue() throws IOException {
     // Attempt to create provider with no client credentials and 'reuse_client_credentials' query
-    // param 'true' should succeed with 200 status code.
+    // param 'true' when no credential exists should fail with 400 status code.
     String loginURL = "http://www.example.com/login";
     String tokenRefreshURL = "http://www.example.com/token";
     PutOAuthProviderRequest request = createPutRequest(loginURL, tokenRefreshURL, null, null);
     HttpResponse createResponse = makePutCall("provider/testprovider10?reuse_client_credentials=true", request);
-    Assert.assertEquals(500, createResponse.getResponseCode());
+    Assert.assertEquals(400, createResponse.getResponseCode());
   }
 
   @Test
@@ -672,23 +686,40 @@ public class OAuthServiceTest extends DataPipelineServiceTest {
   }
 
   @Test
-  public void testReuseMissingCredentialDoesNotMutateProviderTable() throws IOException {
+  public void testReuseMissingCredentialDoesNotMutateProviderTable() throws Exception {
     String provider = "missingCredsReuseProvider";
     String base = "http://127.0.0.1:" + mockTokenPort;
     HttpResponse response = makePutCall("provider/" + provider + "?reuse_client_credentials=true",
         createPutRequest(base + "/login", base + "/token", null, null));
-    Assert.assertEquals(HttpURLConnection.HTTP_INTERNAL_ERROR, response.getResponseCode());
+    Assert.assertEquals(HttpURLConnection.HTTP_BAD_REQUEST, response.getResponseCode());
+
+    // Seed the secret after the failed PUT so getProvider() reaches the oauth table lookup;
+    // a 404 proves the failed PUT never inserted a provider row.
+    OAuthClientCredentials seededCreds = OAuthClientCredentials.newBuilder()
+        .withClientId("cid")
+        .withClientSecret("csecret")
+        .build();
+    getSecureStoreManager().put("system", "oauthclientcreds-" + provider.toLowerCase(),
+        GSON.toJson(seededCreds), "Test", Collections.emptyMap());
     Assert.assertEquals(HttpURLConnection.HTTP_NOT_FOUND,
         makeGetCall("provider/" + provider + "/authurl").getResponseCode());
   }
 
-  @Test
+  @Test(timeout = 30000)
   public void testTokenExchangeAndUpstreamResponseSanitization() throws Exception {
     assertUpstreamFailureSanitized("sanitizeHttpErr", "/token-invalid",
         HttpURLConnection.HTTP_BAD_REQUEST,
-        "Request for refresh token did not return 200. Response code: 400",
-        "Request for access token did not return 200. Response code: 400");
+        "Request for refresh token did not return 200. Response code: 400, error: invalid_grant",
+        "Request for access token did not return 200. Response code: 400, error: invalid_grant");
+    assertUpstreamFailureSanitized("sanitizeForbidden", "/token-forbidden",
+        HttpURLConnection.HTTP_BAD_REQUEST,
+        "Request for refresh token did not return 200. Response code: 403",
+        "Request for access token did not return 200. Response code: 403");
     assertUpstreamFailureSanitized("sanitizeMalformed", "/token-malformed",
+        HttpURLConnection.HTTP_BAD_REQUEST,
+        "Refresh token response is missing the required access token or refresh token",
+        "Access token response body does not have access token");
+    assertUpstreamFailureSanitized("sanitizeTruncated", "/token-truncated",
         HttpURLConnection.HTTP_BAD_REQUEST,
         "Refresh token response is missing the required access token or refresh token",
         "Access token response body does not have access token");
@@ -728,8 +759,9 @@ public class OAuthServiceTest extends DataPipelineServiceTest {
   }
 
   private static void assertNoUpstreamBodyLeak(String body) {
-    Assert.assertFalse(body.contains("invalid_grant"));
     Assert.assertFalse(body.contains("expired access/refresh token"));
+    Assert.assertFalse(body.contains("non_standard_leak"));
+    Assert.assertFalse(body.contains("INTERNAL_FORBIDDEN_LEAK"));
     Assert.assertFalse(body.contains("INTERNAL_HTML_LEAK"));
     Assert.assertFalse(body.contains("LEAKED_INTERNAL_DATA"));
   }

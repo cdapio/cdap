@@ -18,6 +18,7 @@ package io.cdap.cdap.datapipeline.service;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonSyntaxException;
 import io.cdap.cdap.datapipeline.oauth.RefreshTokenResponse;
 
 import org.junit.Assert;
@@ -43,5 +44,26 @@ public class ErrorHandlingGsonTypeAdapterFactoryTest {
 
     Assert.assertEquals(refreshTokenResponse.getAccessToken(), "asdf1234");
     Assert.assertNull(refreshTokenResponse.getScope());
+  }
+
+  @Test
+  public void skipSingleBadPrimitiveFieldTest() {
+    String json = "{\"expires_in\":\"abc\",\"access_token\":\"t\"}";
+    RefreshTokenResponse response = GSON.fromJson(json, RefreshTokenResponse.class);
+    Assert.assertEquals("t", response.getAccessToken());
+    Assert.assertEquals(0L, response.getExpiresIn());
+  }
+
+  @Test(timeout = 5000)
+  public void malformedJsonThrowsWithoutHangingTest() {
+    String[] malformedInputs = {"{\"access_token\":}", "{", "[1,2", "{\"a\":\"b\",}"};
+    for (String input : malformedInputs) {
+      try {
+        GSON.fromJson(input, RefreshTokenResponse.class);
+        Assert.fail("Expected JsonSyntaxException for malformed JSON: " + input);
+      } catch (JsonSyntaxException expected) {
+        // Expected
+      }
+    }
   }
 }
