@@ -46,10 +46,13 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import javax.ws.rs.DELETE;
+import javax.ws.rs.GET;
 import javax.ws.rs.PUT;
 import javax.ws.rs.Path;
 import org.junit.Assert;
@@ -67,6 +70,7 @@ public class TaskWorkerFailureHandlingTest {
   private static final Gson GSON = new Gson();
   private static final String SET_CONTEXT = "set-context";
   private static final String CLEAR_CONTEXT = "clear-context";
+  private static final String TOKEN = "token";
 
   private static CConfiguration newCConf(boolean userCodeIsolationEnabled) {
     CConfiguration cConf = CConfiguration.create();
@@ -690,6 +694,158 @@ public class TaskWorkerFailureHandlingTest {
     }
   }
 
+  @Test
+  public void testWarmRefreshBySameUserSkipsAccessCheck() throws Exception {
+    RecordingSidecarHandler sidecarHandler = new RecordingSidecarHandler();
+    NettyHttpService sidecar = startSidecar(sidecarHandler);
+    try {
+      AtomicInteger launches = new AtomicInteger();
+      TaskWorkerHttpHandlerInternal handler =
+          newHandler(leasedSidecarCConf(sidecar), launches::incrementAndGet, className -> { });
+
+      BodyProducer alice = admitAs(handler, "alice", "alice-token-1");
+      admitAs(handler, "alice", "alice-token-2");
+
+      Assert.assertEquals("A new credential for the same user needs no access check",
+          Arrays.asList(CLEAR_CONTEXT, SET_CONTEXT, SET_CONTEXT), sidecarHandler.calls);
+      Assert.assertEquals("alice-token-2", sidecarHandler.contexts.get(1)
+          .getUserCredential().getValue());
+      Assert.assertEquals(2, launches.get());
+      alice.finished();
+    } finally {
+      stopQuietly(sidecar);
+    }
+  }
+
+  @Test
+  public void testWarmRefreshByDifferentUserChecksAccessBeforeSwitching() throws Exception {
+    RecordingSidecarHandler sidecarHandler = new RecordingSidecarHandler();
+    NettyHttpService sidecar = startSidecar(sidecarHandler);
+    try {
+      AtomicInteger launches = new AtomicInteger();
+      TaskWorkerHttpHandlerInternal handler =
+          newHandler(leasedSidecarCConf(sidecar), launches::incrementAndGet, className -> { });
+
+      BodyProducer alice = admitAs(handler, "alice", "alice-token");
+      BodyProducer bob = admitAs(handler, "bob", "bob-token");
+
+      Assert.assertEquals("Bob's access is checked under his context before tasks share it",
+          Arrays.asList(CLEAR_CONTEXT, SET_CONTEXT, SET_CONTEXT, TOKEN), sidecarHandler.calls);
+      Assert.assertEquals("bob", sidecarHandler.lastContextUser());
+      Assert.assertEquals(2, launches.get());
+
+      // The sidecar now holds Bob, so Alice joining again is a switch and is checked again.
+      admitAs(handler, "alice", "alice-token");
+      Assert.assertEquals(
+          Arrays.asList(CLEAR_CONTEXT, SET_CONTEXT, SET_CONTEXT, TOKEN, SET_CONTEXT, TOKEN),
+          sidecarHandler.calls);
+      Assert.assertEquals(3, launches.get());
+      alice.finished();
+      bob.finished();
+    } finally {
+      stopQuietly(sidecar);
+    }
+  }
+
+  @Test
+  public void testWarmRefreshByRefusedUserKeepsPreviousContext() throws Exception {
+    RecordingSidecarHandler sidecarHandler = new RecordingSidecarHandler();
+    NettyHttpService sidecar = startSidecar(sidecarHandler);
+    try {
+      AtomicInteger launches = new AtomicInteger();
+      TaskWorkerHttpHandlerInternal handler =
+          newHandler(leasedSidecarCConf(sidecar), launches::incrementAndGet, className -> { });
+
+      BodyProducer alice = admitAs(handler, "alice", "alice-token");
+
+      // App Fabric refuses Bob, so the sidecar answers his token request with an error.
+      sidecarHandler.tokenStatus = HttpResponseStatus.INTERNAL_SERVER_ERROR;
+      HttpResponder bob = runAs(handler, "bob", "bob-token");
+      Mockito.verify(bob).sendString(Mockito.eq(HttpResponseStatus.INTERNAL_SERVER_ERROR),
+          Mockito.anyString(), Mockito.any(HttpHeaders.class));
+
+      Assert.assertEquals("Bob's task must not launch", 1, launches.get());
+      Assert.assertEquals("Alice's context is put back for her running task",
+          Arrays.asList(CLEAR_CONTEXT, SET_CONTEXT, SET_CONTEXT, TOKEN, SET_CONTEXT),
+          sidecarHandler.calls);
+      Assert.assertEquals("alice", sidecarHandler.lastContextUser());
+
+      // The lease survives: Alice can still join without a switch or an access check.
+      sidecarHandler.tokenStatus = HttpResponseStatus.OK;
+      admitAs(handler, "alice", "alice-token");
+      Assert.assertEquals(
+          Arrays.asList(CLEAR_CONTEXT, SET_CONTEXT, SET_CONTEXT, TOKEN, SET_CONTEXT, SET_CONTEXT),
+          sidecarHandler.calls);
+      Assert.assertEquals(2, launches.get());
+
+      alice.finished();
+    } finally {
+      stopQuietly(sidecar);
+    }
+  }
+
+  @Test
+  public void testFailedRestoreAfterRefusedUserRestartsPod() throws Exception {
+    RecordingSidecarHandler sidecarHandler = new RecordingSidecarHandler();
+    NettyHttpService sidecar = startSidecar(sidecarHandler);
+    try {
+      AtomicInteger launches = new AtomicInteger();
+      AtomicInteger stops = new AtomicInteger();
+      TaskWorkerHttpHandlerInternal handler = newHandler(leasedSidecarCConf(sidecar),
+          launches::incrementAndGet, className -> stops.incrementAndGet());
+
+      BodyProducer alice = admitAs(handler, "alice", "alice-token");
+
+      // Bob's context is set, his access check fails, and putting Alice's context back fails.
+      sidecarHandler.tokenStatus = HttpResponseStatus.INTERNAL_SERVER_ERROR;
+      sidecarHandler.nextSetContextStatuses.add(HttpResponseStatus.OK);
+      sidecarHandler.nextSetContextStatuses.add(HttpResponseStatus.SERVICE_UNAVAILABLE);
+      HttpResponder bob = runAs(handler, "bob", "bob-token");
+      Mockito.verify(bob).sendString(Mockito.eq(HttpResponseStatus.INTERNAL_SERVER_ERROR),
+          Mockito.anyString(), Mockito.any(HttpHeaders.class));
+      Assert.assertEquals(1, launches.get());
+
+      // The sidecar may still hold Bob, so the pod takes no more work.
+      HttpResponder next = runAs(handler, "alice", "alice-token");
+      ArgumentCaptor<HttpHeaders> headers = ArgumentCaptor.forClass(HttpHeaders.class);
+      Mockito.verify(next).sendStatus(Mockito.eq(HttpResponseStatus.TOO_MANY_REQUESTS),
+          headers.capture());
+      Assert.assertEquals(TaskWorkerState.TERMINATING.name(),
+          headers.getValue().get(Constants.TaskWorkerManager.HEADER_TASK_WORKER_STATUS));
+      Assert.assertEquals("Alice's task is still running", 0, stops.get());
+
+      alice.finished();
+      Assert.assertEquals("The pod stops once Alice's task finishes", 1, stops.get());
+    } finally {
+      stopQuietly(sidecar);
+    }
+  }
+
+  /** Runs a task for {@code ns1} as the given user and returns the task's body producer. */
+  private static BodyProducer admitAs(TaskWorkerHttpHandlerInternal handler, String userId,
+      String token) {
+    HttpResponder responder = runAs(handler, userId, token);
+    ArgumentCaptor<BodyProducer> producer = ArgumentCaptor.forClass(BodyProducer.class);
+    Mockito.verify(responder).sendContent(Mockito.eq(HttpResponseStatus.OK), producer.capture(),
+        Mockito.any(HttpHeaders.class));
+    return producer.getValue();
+  }
+
+  /** Sends a task for {@code ns1} as the given user and returns the mocked responder. */
+  private static HttpResponder runAs(TaskWorkerHttpHandlerInternal handler, String userId,
+      String token) {
+    SecurityRequestContext.setUserId(userId);
+    SecurityRequestContext.setUserCredential(
+        new Credential(token, Credential.CredentialType.EXTERNAL_BEARER));
+    try {
+      HttpResponder responder = Mockito.mock(HttpResponder.class);
+      handler.run(runRequest("ns1"), responder);
+      return responder;
+    } finally {
+      SecurityRequestContext.reset();
+    }
+  }
+
   static NettyHttpService startSidecar() throws Exception {
     return startSidecar(new StubSidecarHandler());
   }
@@ -759,13 +915,16 @@ public class TaskWorkerFailureHandlingTest {
     }
   }
 
-  /** Records the metadata sidecar's set and clear context calls in order. */
+  /** Records the metadata sidecar's set and clear context and token calls in order. */
   @Path("/")
   public static final class RecordingSidecarHandler extends AbstractHttpHandler {
 
     private final List<String> calls = Collections.synchronizedList(new ArrayList<>());
     private volatile HttpResponseStatus setContextStatus = HttpResponseStatus.OK;
     private volatile HttpResponseStatus clearContextStatus = HttpResponseStatus.OK;
+    private volatile HttpResponseStatus tokenStatus = HttpResponseStatus.OK;
+    // Statuses for upcoming /set-context calls, used in order before setContextStatus.
+    private final Queue<HttpResponseStatus> nextSetContextStatuses = new ConcurrentLinkedQueue<>();
 
     private final List<GcpMetadataTaskContext> contexts =
         Collections.synchronizedList(new ArrayList<>());
@@ -776,7 +935,8 @@ public class TaskWorkerFailureHandlingTest {
       calls.add(SET_CONTEXT);
       contexts.add(GSON.fromJson(request.content().toString(StandardCharsets.UTF_8),
           GcpMetadataTaskContext.class));
-      responder.sendStatus(setContextStatus);
+      HttpResponseStatus next = nextSetContextStatuses.poll();
+      responder.sendStatus(next == null ? setContextStatus : next);
     }
 
     @DELETE
@@ -784,6 +944,17 @@ public class TaskWorkerFailureHandlingTest {
     public void clearContext(FullHttpRequest request, HttpResponder responder) {
       calls.add(CLEAR_CONTEXT);
       responder.sendStatus(clearContextStatus);
+    }
+
+    @GET
+    @Path("/computeMetadata/v1/instance/service-accounts/default/token")
+    public void token(FullHttpRequest request, HttpResponder responder) {
+      calls.add(TOKEN);
+      responder.sendStatus(tokenStatus);
+    }
+
+    private String lastContextUser() {
+      return contexts.get(contexts.size() - 1).getUserId();
     }
   }
 }
