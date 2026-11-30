@@ -16,6 +16,7 @@
 
 package io.cdap.cdap.data2.datafabric.dataset.service.executor;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.gson.Gson;
 import com.google.inject.Guice;
@@ -24,6 +25,8 @@ import com.google.inject.Key;
 import com.google.inject.name.Names;
 import io.cdap.cdap.api.dataset.DatasetProperties;
 import io.cdap.cdap.api.dataset.DatasetSpecification;
+import io.cdap.cdap.api.metrics.MetricsCollectionService;
+import io.cdap.cdap.common.ServiceException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
@@ -87,7 +90,8 @@ public class DatasetAdminOpHTTPHandlerAuthTest {
   private static final Gson GSON = new Gson();
   private static final NamespaceId NAMESPACE = new NamespaceId("testns");
   private static final DatasetId DATASET_ID = NAMESPACE.dataset("testds");
-  private static final String[] ALL_OPS = {"exists", "create", "update", "drop", "truncate", "upgrade"};
+  private static final ImmutableList<String> ALL_OPS =
+      ImmutableList.of("exists", "create", "update", "drop", "truncate", "upgrade");
 
   private CConfiguration cConf;
   private TokenManager tokenManager;
@@ -110,17 +114,7 @@ public class DatasetAdminOpHTTPHandlerAuthTest {
     cConf.set(Constants.Dataset.Executor.ADDRESS, "localhost");
     cConf.setInt(Constants.Dataset.Executor.PORT, Networks.getRandomPort());
 
-    Injector injector = Guice.createInjector(
-        new ConfigModule(cConf),
-        new IOModule(),
-        new InMemoryDiscoveryModule(),
-        RemoteAuthenticatorModules.getNoOpModule(),
-        new CoreSecurityRuntimeModule().getInMemoryModules(),
-        new AuthenticationContextModules().getMasterModule(),
-        new AuthorizationTestModule(),
-        new AuthorizationEnforcementModule().getMasterModule(),
-        binder -> binder.bind(io.cdap.cdap.api.metrics.MetricsCollectionService.class)
-            .to(NoOpMetricsCollectionService.class));
+    Injector injector = createInjector(cConf);
 
     tokenManager = injector.getInstance(TokenManager.class);
     Services.startAndWait(tokenManager);
@@ -130,10 +124,6 @@ public class DatasetAdminOpHTTPHandlerAuthTest {
     remoteClientFactory = injector.getInstance(RemoteClientFactory.class);
     httpServiceFactory = injector.getInstance(CommonNettyHttpServiceFactory.class);
     discoveryService = injector.getInstance(DiscoveryService.class);
-    DiscoveryServiceClient discoveryClient = injector.getInstance(DiscoveryServiceClient.class);
-
-    AccessEnforcer internalAccessEnforcer = injector.getInstance(
-        Key.get(AccessEnforcer.class, Names.named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER)));
 
     datasetAdminService = Mockito.mock(DatasetAdminService.class);
     DatasetSpecification spec = DatasetSpecification.builder(DATASET_ID.getDataset(), "table").build();
@@ -144,6 +134,8 @@ public class DatasetAdminOpHTTPHandlerAuthTest {
         Mockito.any(DatasetProperties.class), Mockito.any()))
         .thenReturn(creationResponse);
 
+    AccessEnforcer internalAccessEnforcer = injector.getInstance(
+        Key.get(AccessEnforcer.class, Names.named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER)));
     Set<HttpHandler> handlers = ImmutableSet.of(
         new DatasetAdminOpHTTPHandler(datasetAdminService, authenticationContext,
             internalAccessEnforcer, accessTokenCodec));
@@ -151,6 +143,7 @@ public class DatasetAdminOpHTTPHandlerAuthTest {
         cConf, SConfiguration.create(), discoveryService, httpServiceFactory, handlers);
     Services.startAndWait(opExecutorService);
 
+    DiscoveryServiceClient discoveryClient = injector.getInstance(DiscoveryServiceClient.class);
     endpointStrategy = new RandomEndpointStrategy(
         () -> discoveryClient.discover(Constants.Service.DATASET_EXECUTOR));
   }
@@ -178,53 +171,41 @@ public class DatasetAdminOpHTTPHandlerAuthTest {
 
   @Test
   public void testSpoofedUserIdWithoutTokenRejectedOnAllOps() throws Exception {
-    for (String op : ALL_OPS) {
-      HttpResponse response = callOp(op, "admin", null);
-      Assert.assertEquals("Expected 403 for spoofed CDAP-UserId without token on " + op,
-          403, response.getResponseCode());
-    }
-    Mockito.verifyNoInteractions(datasetAdminService);
+    assertAllOpsRejected("admin", null, "spoofed CDAP-UserId without token");
   }
 
   @Test
   public void testExternalTokenRejectedOnAllOps() throws Exception {
-    for (String op : ALL_OPS) {
-      HttpResponse response = callOp(op, "alice",
-          Credential.CredentialType.EXTERNAL.getQualifiedName() + " fake-oauth-jwt");
-      Assert.assertEquals("Expected 403 for external token on " + op,
-          403, response.getResponseCode());
-    }
-    Mockito.verifyNoInteractions(datasetAdminService);
+    assertAllOpsRejected("alice",
+        Credential.CredentialType.EXTERNAL.getQualifiedName() + " fake-oauth-jwt",
+        "external token");
   }
 
   @Test
   public void testProgramRunRuntimeIdentityTokenRejectedOnAllOps() throws Exception {
     String runtimeToken = mintInternalToken(Constants.Security.Authentication.RUNTIME_IDENTITY);
-    for (String op : ALL_OPS) {
-      HttpResponse response = callOp(op, Constants.Security.Authentication.RUNTIME_IDENTITY,
-          Credential.CredentialType.INTERNAL.getQualifiedName() + " " + runtimeToken);
-      Assert.assertEquals("Expected 403 for RUNTIME_IDENTITY token on " + op,
-          403, response.getResponseCode());
-    }
-    Mockito.verifyNoInteractions(datasetAdminService);
+    assertAllOpsRejected(Constants.Security.Authentication.RUNTIME_IDENTITY,
+        Credential.CredentialType.INTERNAL.getQualifiedName() + " " + runtimeToken,
+        "RUNTIME_IDENTITY token");
+  }
+
+  @Test
+  public void testProgramRunRuntimeIdentityTokenWithSpoofedSystemUserIdRejectedOnAllOps() throws Exception {
+    String runtimeToken = mintInternalToken(Constants.Security.Authentication.RUNTIME_IDENTITY);
+    assertAllOpsRejected("cdap",
+        Credential.CredentialType.INTERNAL.getQualifiedName() + " " + runtimeToken,
+        "RUNTIME_IDENTITY token with spoofed CDAP-UserId");
   }
 
   @Test
   public void testTamperedInternalTokenRejectedOnAllOps() throws Exception {
-    for (String op : ALL_OPS) {
-      HttpResponse response = callOp(op, "cdap",
-          Credential.CredentialType.INTERNAL.getQualifiedName() + " dGFtcGVyZWQ=");
-      Assert.assertEquals("Expected 403 for tampered internal token on " + op,
-          403, response.getResponseCode());
-    }
-    Mockito.verifyNoInteractions(datasetAdminService);
+    assertAllOpsRejected("cdap",
+        Credential.CredentialType.INTERNAL.getQualifiedName() + " dGFtcGVyZWQ=",
+        "tampered internal token");
   }
 
   @Test
   public void testRemoteDatasetOpExecutorSwitchesToSystemIdentityAndRestoresContext() throws Exception {
-    RemoteDatasetOpExecutor executor = new RemoteDatasetOpExecutor(
-        cConf, authenticationContext, remoteClientFactory);
-
     Credential endUserCred = new Credential("end-user-oauth-token", Credential.CredentialType.EXTERNAL_BEARER);
     AuditLogContext auditCtx = Mockito.mock(AuditLogContext.class);
     Mockito.when(auditCtx.isAuditLoggingRequired()).thenReturn(true);
@@ -234,6 +215,8 @@ public class DatasetAdminOpHTTPHandlerAuthTest {
     SecurityRequestContext.setUserIp("10.0.0.42");
     SecurityRequestContext.enqueueAuditLogContext(auditCtx);
 
+    RemoteDatasetOpExecutor executor = new RemoteDatasetOpExecutor(
+        cConf, authenticationContext, remoteClientFactory);
     Assert.assertTrue(executor.exists(DATASET_ID));
 
     Assert.assertEquals("alice@example.com", SecurityRequestContext.getUserId());
@@ -241,13 +224,14 @@ public class DatasetAdminOpHTTPHandlerAuthTest {
     Assert.assertEquals("10.0.0.42", SecurityRequestContext.getUserIp());
     Assert.assertEquals(1, SecurityRequestContext.getAuditLogQueue().size());
 
-    // Also verify context is restored on failure
+    // Verify context is restored even when the server returns an error
     Mockito.when(datasetAdminService.exists(DATASET_ID)).thenThrow(new RuntimeException("boom"));
     try {
       executor.exists(DATASET_ID);
-      Assert.fail("Expected exception from failing DatasetAdminService");
-    } catch (Exception expected) {
-      // expected
+      Assert.fail("Expected ServiceException from failing DatasetAdminService");
+    } catch (ServiceException expected) {
+      Assert.assertTrue("Expected HTTP 500 error, got: " + expected.getMessage(),
+          expected.getMessage().contains("500"));
     }
     Assert.assertEquals("alice@example.com", SecurityRequestContext.getUserId());
     Assert.assertEquals(endUserCred, SecurityRequestContext.getUserCredential());
@@ -256,7 +240,7 @@ public class DatasetAdminOpHTTPHandlerAuthTest {
   }
 
   @Test
-  public void testInternalAuthDisabledAllowsExternalCredentialWithoutDecodingError() throws Exception {
+  public void testInternalAuthDisabledAllowsExternalAndNullCredentials() throws Exception {
     Services.stopAndWait(opExecutorService);
     opExecutorService = null;
 
@@ -266,16 +250,74 @@ public class DatasetAdminOpHTTPHandlerAuthTest {
     noInternalAuthConf.set(Constants.Dataset.Executor.ADDRESS, "localhost");
     noInternalAuthConf.setInt(Constants.Dataset.Executor.PORT, Networks.getRandomPort());
 
+    Injector noInternalAuthInjector = createInjector(noInternalAuthConf);
+    AuthenticationContext noInternalAuthContext =
+        noInternalAuthInjector.getInstance(AuthenticationContext.class);
+    AccessEnforcer noInternalEnforcer = noInternalAuthInjector.getInstance(
+        Key.get(AccessEnforcer.class, Names.named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER)));
+    CommonNettyHttpServiceFactory noInternalHttpFactory =
+        noInternalAuthInjector.getInstance(CommonNettyHttpServiceFactory.class);
+    DiscoveryService noInternalDiscovery = noInternalAuthInjector.getInstance(DiscoveryService.class);
+    DiscoveryServiceClient noInternalDiscoveryClient =
+        noInternalAuthInjector.getInstance(DiscoveryServiceClient.class);
+
+    Set<HttpHandler> handlers = ImmutableSet.of(
+        new DatasetAdminOpHTTPHandler(datasetAdminService, noInternalAuthContext,
+            noInternalEnforcer, accessTokenCodec));
+    opExecutorService = new DatasetOpExecutorService(
+        noInternalAuthConf, SConfiguration.create(), noInternalDiscovery, noInternalHttpFactory, handlers);
+    Services.startAndWait(opExecutorService);
+    endpointStrategy = new RandomEndpointStrategy(
+        () -> noInternalDiscoveryClient.discover(Constants.Service.DATASET_EXECUTOR));
+
+    HttpResponse externalCredResponse = callOp("exists", "alice",
+        Credential.CredentialType.EXTERNAL.getQualifiedName() + " non-base64.jwt.token");
+    Assert.assertEquals(200, externalCredResponse.getResponseCode());
+
+    HttpResponse nullCredResponse = callOp("exists", "alice", null);
+    Assert.assertEquals(200, nullCredResponse.getResponseCode());
+  }
+
+  @Test
+  public void testNoOpEnforcerAllowsPlaceholderInternalCredentialInPreviewRunner() throws Exception {
+    Services.stopAndWait(opExecutorService);
+    opExecutorService = null;
+
     Set<HttpHandler> handlers = ImmutableSet.of(
         new DatasetAdminOpHTTPHandler(datasetAdminService, authenticationContext,
             new NoOpAccessController(), accessTokenCodec));
     opExecutorService = new DatasetOpExecutorService(
-        noInternalAuthConf, SConfiguration.create(), discoveryService, httpServiceFactory, handlers);
+        cConf, SConfiguration.create(), discoveryService, httpServiceFactory, handlers);
     Services.startAndWait(opExecutorService);
 
-    HttpResponse response = callOp("exists", "alice",
-        Credential.CredentialType.EXTERNAL.getQualifiedName() + " non-base64.jwt.token");
+    // Simulates WorkerAuthenticationContext.EMPTY_PRINCIPAL in DefaultPreviewRunner when internal auth is enabled.
+    HttpResponse response = callOp("exists", "empty-worker-user-id",
+        Credential.CredentialType.INTERNAL.getQualifiedName() + " empty-worker-user-credential");
     Assert.assertEquals(200, response.getResponseCode());
+  }
+
+  private Injector createInjector(CConfiguration conf) {
+    return Guice.createInjector(
+        new ConfigModule(conf),
+        new IOModule(),
+        new InMemoryDiscoveryModule(),
+        RemoteAuthenticatorModules.getNoOpModule(),
+        new CoreSecurityRuntimeModule().getInMemoryModules(),
+        new AuthenticationContextModules().getMasterModule(),
+        new AuthorizationTestModule(),
+        new AuthorizationEnforcementModule().getMasterModule(),
+        binder -> binder.bind(MetricsCollectionService.class)
+            .to(NoOpMetricsCollectionService.class));
+  }
+
+  private void assertAllOpsRejected(@Nullable String userId, @Nullable String runtimeToken,
+      String scenario) throws IOException {
+    for (String op : ALL_OPS) {
+      HttpResponse response = callOp(op, userId, runtimeToken);
+      Assert.assertEquals("Expected 403 for " + scenario + " on " + op,
+          403, response.getResponseCode());
+    }
+    Mockito.verifyNoInteractions(datasetAdminService);
   }
 
   private String mintInternalToken(String username) throws IOException {

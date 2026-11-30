@@ -25,6 +25,7 @@ import io.cdap.cdap.api.dataset.DatasetAdmin;
 import io.cdap.cdap.api.dataset.DatasetProperties;
 import io.cdap.cdap.api.dataset.DatasetSpecification;
 import io.cdap.cdap.api.dataset.IncompatibleUpdateException;
+import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.ConflictException;
 import io.cdap.cdap.common.conf.Constants;
@@ -40,6 +41,7 @@ import io.cdap.cdap.security.auth.AccessTokenCodec;
 import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
+import io.cdap.cdap.security.spi.authorization.NoOpAccessController;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HttpResponder;
@@ -193,18 +195,19 @@ public class DatasetAdminOpHTTPHandler extends AbstractHttpHandler {
   }
 
   private void ensureSystemService() throws UnauthorizedException {
-    if (!isSystemService(authenticationContext.getPrincipal())) {
-      throw new UnauthorizedException(
-          "Only CDAP system services can invoke dataset admin operations");
+    if (internalAccessEnforcer instanceof NoOpAccessController) {
+      return;
     }
-  }
-
-  private boolean isSystemService(Principal caller) {
+    Principal caller = authenticationContext.getPrincipal();
     try {
       internalAccessEnforcer.enforce(InstanceId.SELF, caller, StandardPermission.GET);
-      return !isProgramRunToken(caller.getFullCredential());
-    } catch (IOException | RuntimeException e) {
-      return false;
+      if (isProgramRunToken(caller.getFullCredential())) {
+        throw new UnauthorizedException(
+            "Only CDAP system services can invoke dataset admin operations");
+      }
+    } catch (AccessException | IllegalStateException | IllegalArgumentException | IOException e) {
+      throw new UnauthorizedException(
+          "Only CDAP system services can invoke dataset admin operations", e);
     }
   }
 

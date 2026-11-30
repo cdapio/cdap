@@ -128,34 +128,38 @@ public class RemoteDatasetOpExecutor implements DatasetOpExecutor {
       if (body != null) {
         builder.withBody(body);
       }
-      HttpResponse httpResponse;
-      if (internalAuthEnabled) {
-        String savedUserId = SecurityRequestContext.getUserId();
-        Credential savedUserCredential = SecurityRequestContext.getUserCredential();
-        String savedUserIp = SecurityRequestContext.getUserIp();
-        try {
-          // Clear user details so SystemAuthenticationContext mints a signed system INTERNAL token
-          // while preserving audit log context on this thread.
-          SecurityRequestContext.resetUserDetails();
-          httpResponse = remoteClient.execute(builder.build());
-        } finally {
-          SecurityRequestContext.setUserId(savedUserId);
-          SecurityRequestContext.setUserCredential(savedUserCredential);
-          SecurityRequestContext.setUserIp(savedUserIp);
-        }
-      } else {
-        String userId = authenticationContext.getPrincipal().getName();
-        if (userId != null) {
-          builder.addHeader(Constants.Security.Headers.USER_ID, userId);
-        }
-        httpResponse = remoteClient.execute(builder.build());
-      }
+      HttpResponse httpResponse = executeRequest(builder);
       LOG.trace("executed POST on {} with body {}: {}", path, body, httpResponse.getResponseCode());
       verifyResponse(httpResponse);
       return httpResponse;
     } catch (Exception e) {
       LOG.trace("Caught exception for POST on {} with body {}", path, body, e);
       throw e;
+    }
+  }
+
+  private HttpResponse executeRequest(HttpRequest.Builder builder)
+      throws IOException, UnauthorizedException {
+    if (!internalAuthEnabled) {
+      String userId = authenticationContext.getPrincipal().getName();
+      if (userId != null) {
+        builder.addHeader(Constants.Security.Headers.USER_ID, userId);
+      }
+      return remoteClient.execute(builder.build());
+    }
+
+    String savedUserId = SecurityRequestContext.getUserId();
+    Credential savedUserCredential = SecurityRequestContext.getUserCredential();
+    String savedUserIp = SecurityRequestContext.getUserIp();
+    try {
+      // Clear user details so SystemAuthenticationContext mints a signed system INTERNAL token
+      // while preserving audit log context on this thread.
+      SecurityRequestContext.resetUserDetails();
+      return remoteClient.execute(builder.build());
+    } finally {
+      SecurityRequestContext.setUserId(savedUserId);
+      SecurityRequestContext.setUserCredential(savedUserCredential);
+      SecurityRequestContext.setUserIp(savedUserIp);
     }
   }
 

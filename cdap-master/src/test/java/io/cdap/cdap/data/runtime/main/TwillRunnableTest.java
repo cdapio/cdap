@@ -17,10 +17,18 @@
 package io.cdap.cdap.data.runtime.main;
 
 import com.google.inject.Injector;
+import com.google.inject.Key;
+import com.google.inject.name.Names;
 import io.cdap.cdap.app.store.Store;
 import io.cdap.cdap.common.conf.CConfiguration;
+import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
 import io.cdap.cdap.common.test.MockTwillContext;
+import io.cdap.cdap.data2.datafabric.dataset.service.executor.DatasetOpExecutorService;
+import io.cdap.cdap.security.auth.TokenManager;
+import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
+import io.cdap.cdap.security.authorization.InternalAccessEnforcer;
+import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 import org.apache.hadoop.conf.Configuration;
 import org.junit.Assert;
 import org.junit.Test;
@@ -38,6 +46,19 @@ public class TwillRunnableTest {
     Assert.assertNotNull(store);
     NamespaceQueryAdmin namespaceQueryAdmin = injector.getInstance(NamespaceQueryAdmin.class);
     Assert.assertNotNull(namespaceQueryAdmin);
+  }
+
+  @Test
+  public void testDatasetOpExecutorTwillRunnableInjectorWithInternalAuth() {
+    CConfiguration cConf = CConfiguration.create();
+    cConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
+    Injector injector = DatasetOpExecutorServerTwillRunnable.createInjector(
+        cConf, new Configuration(), "");
+    Assert.assertNotNull(injector.getInstance(TokenManager.class));
+    Assert.assertNotNull(injector.getInstance(DatasetOpExecutorService.class));
+    AccessEnforcer internalEnforcer = injector.getInstance(
+        Key.get(AccessEnforcer.class, Names.named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER)));
+    Assert.assertTrue(internalEnforcer instanceof InternalAccessEnforcer);
   }
 
   @Test
