@@ -5702,11 +5702,60 @@
   </property>
 
   <property>
+    <name>task.worker.manager.twill.config.k8s.deployment.strategy</name>
+    <value>Recreate</value>
+    <description>
+      Deployment strategy for the singleton task worker manager so the previous instance stops
+      before the replacement starts.
+    </description>
+  </property>
+
+  <property>
     <name>task.worker.manager.probe.enabled</name>
     <value>true</value>
     <description>
-      Whether the task worker manager pod gets the Kubernetes probes configured
-      under task.worker.manager.probe.k8s.
+      Whether to configure probes for the task worker manager under task.worker.manager.probe.*.
+    </description>
+  </property>
+
+  <property>
+    <name>task.worker.manager.probe.k8s.names</name>
+    <value>readiness</value>
+    <description>
+      Comma-separated probe names for the task worker manager. Readiness only, because a liveness
+      restart would cut in-flight tasks.
+    </description>
+  </property>
+
+  <property>
+    <name>task.worker.manager.probe.k8s.readiness.type</name>
+    <value>httpget</value>
+    <description>
+      Probe type for the task worker manager readiness probe.
+    </description>
+  </property>
+
+  <property>
+    <name>task.worker.manager.probe.k8s.readiness.http.port</name>
+    <value>${task.worker.manager.bind.port}</value>
+    <description>
+      Port on the task worker manager container for the readiness probe.
+    </description>
+  </property>
+
+  <property>
+    <name>task.worker.manager.probe.k8s.readiness.http.path</name>
+    <value>/ping</value>
+    <description>
+      URL path on the task worker manager container for the readiness probe.
+    </description>
+  </property>
+
+  <property>
+    <name>task.worker.manager.probe.k8s.readiness.http.scheme</name>
+    <value>HTTPS</value>
+    <description>
+      Protocol scheme used by the task worker manager readiness probe.
     </description>
   </property>
 
@@ -5714,7 +5763,7 @@
     <name>task.worker.manager.probe.k8s.readiness.period.seconds</name>
     <value>2</value>
     <description>
-      How often, in seconds, Kubernetes runs the manager readiness probe.
+      How often, in seconds, the task worker manager readiness probe runs.
     </description>
   </property>
 
@@ -5722,7 +5771,7 @@
     <name>task.worker.manager.probe.k8s.readiness.timeout.seconds</name>
     <value>2</value>
     <description>
-      Seconds after which a manager readiness probe attempt counts as failed.
+      Seconds after which a task worker manager readiness probe attempt counts as failed.
     </description>
   </property>
 
@@ -5730,7 +5779,7 @@
     <name>task.worker.manager.probe.k8s.readiness.failure.threshold</name>
     <value>3</value>
     <description>
-      Consecutive failures before the manager pod is taken out of the service. Above 1 so a
+      Consecutive failures before the task worker manager is marked not ready. Above 1 so a
       single slow answer under load doesn't stop routing to a healthy manager.
     </description>
   </property>

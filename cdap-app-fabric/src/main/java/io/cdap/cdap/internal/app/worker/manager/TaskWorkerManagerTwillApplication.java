@@ -39,10 +39,6 @@ public class TaskWorkerManagerTwillApplication implements TwillApplication {
     this.resourceSpec = resourceSpec;
   }
 
-  URI getCConfFileUri() {
-    return cConfFileUri;
-  }
-
   @Override
   public TwillSpecification configure() {
     return TwillSpecification.Builder.with()

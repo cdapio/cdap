@@ -56,9 +56,6 @@ import org.slf4j.LoggerFactory;
 public class TaskWorkerManagerServiceLauncher extends AbstractScheduledService {
 
   private static final Logger LOG = LoggerFactory.getLogger(TaskWorkerManagerServiceLauncher.class);
-  // Same key as KubeMasterEnvironment.K8S_DEPLOYMENT_STRATEGY. App Fabric doesn't depend on
-  // cdap-kubernetes, and non-Kubernetes preparers ignore the option.
-  private static final String K8S_DEPLOYMENT_STRATEGY = "k8s.deployment.strategy";
 
   private final CConfiguration cConf;
   private final Configuration hConf;
@@ -106,7 +103,7 @@ public class TaskWorkerManagerServiceLauncher extends AbstractScheduledService {
 
   @Override
   protected Scheduler scheduler() {
-    // No initial delay: App Fabric starts dispatching through the manager as soon as it's up.
+    // No initial delay so the manager is launched as soon as this launcher starts.
     return Scheduler.newFixedRateSchedule(0,
         cConf.getInt(Constants.TaskWorkerManager.POOL_CHECK_INTERVAL), TimeUnit.SECONDS);
   }
@@ -119,16 +116,16 @@ public class TaskWorkerManagerServiceLauncher extends AbstractScheduledService {
   }
 
   /**
-   * Ensures exactly one manager application is running. Package-private for tests.
+   * Ensures exactly one task worker manager application is running.
    */
-  void run() {
+  public void run() {
     List<TwillController> controllers = new ArrayList<>();
     twillRunner.lookup(TaskWorkerManagerTwillApplication.NAME).forEach(controllers::add);
 
-    // Prefer the controller this launcher already started: after an unclean App Fabric restart,
-    // tick 0 can launch a replacement before the K8s watcher lists the old Deployment, and the
-    // replacement takes ownership of the K8s Service. Keeping it prevents K8s GC from deleting the
-    // Service when the duplicate is terminated.
+    // Prefer the controller this launcher already started: after an unclean launcher restart,
+    // tick 0 can launch a replacement before discovery lists the previous controller, and the
+    // replacement takes ownership of the service endpoint. Keeping it avoids tearing down the
+    // active service when the duplicate is terminated.
     TwillController activeController = controllers.stream()
         .filter(c -> twillController != null && twillController.getRunId() != null
             && twillController.getRunId().equals(c.getRunId()))
@@ -149,7 +146,7 @@ public class TaskWorkerManagerServiceLauncher extends AbstractScheduledService {
         Path runDir = Files.createTempDirectory(tmpDir, "task.worker.manager.launcher");
         try {
           // Unset the internal certificate path since the certificate is stored in cdap-security,
-          // which is not mounted into the manager pod.
+          // which is not mounted into the manager container.
           CConfiguration cConfCopy = CConfiguration.copy(cConf);
           cConfCopy.unset(Constants.Security.SSL.INTERNAL_CERT_PATH);
 
@@ -173,13 +170,13 @@ public class TaskWorkerManagerServiceLauncher extends AbstractScheduledService {
           LOG.info("Starting task worker manager");
 
           TwillPreparer twillPreparer = twillRunner.prepare(
-              new TaskWorkerManagerTwillApplication(cConfPath.toUri(), hConfPath.toUri(), resourceSpec));
+              new TaskWorkerManagerTwillApplication(cConfPath.toUri(), hConfPath.toUri(),
+                  resourceSpec));
 
-          Map<String, String> configMap = new HashMap<>();
+          Map<String, String> configMap = new HashMap<>(
+              cConf.getPropsWithPrefix(Constants.TaskWorkerManager.TWILL_CONFIG_PREFIX));
           configMap.put(ProgramOptionConstants.RUNTIME_NAMESPACE,
               NamespaceId.SYSTEM.getNamespace());
-          // Recreate deletes the old manager pod before creating the new one on a rollout.
-          configMap.put(K8S_DEPLOYMENT_STRATEGY, "Recreate");
           twillPreparer.withConfiguration(Collections.unmodifiableMap(configMap));
 
           // Same priority class as the task workers, since every task goes through the manager.
@@ -188,25 +185,15 @@ public class TaskWorkerManagerServiceLauncher extends AbstractScheduledService {
             twillPreparer = twillPreparer.setSchedulerQueue(priorityClass);
           }
 
-          // Readiness only (a liveness restart would cut in-flight tasks). Fixed probe wiring
-          // lives here so cdap-default.xml only exposes the tunable timing/threshold knobs.
           if (cConf.getBoolean(Constants.TaskWorkerManager.PROBE_ENABLED)
               && twillPreparer instanceof ExtendedTwillPreparer) {
-            Map<String, String> probeProps = new HashMap<>(
-                cConf.getPropsWithPrefix(Constants.TaskWorkerManager.PROBE_PREFIX));
-            probeProps.put("k8s.names", "readiness");
-            probeProps.put("k8s.readiness.type", "httpget");
-            probeProps.put("k8s.readiness.http.path", TaskWorkerManagerFrontendHandler.PING_PATH);
-            probeProps.put("k8s.readiness.http.port", cConf.get(Constants.TaskWorkerManager.PORT));
-            probeProps.put("k8s.readiness.http.scheme",
-                cConf.getBoolean(Constants.Security.SSL.INTERNAL_ENABLED) ? "HTTPS" : "HTTP");
             twillPreparer = ((ExtendedTwillPreparer) twillPreparer).addProbes(
                 TaskWorkerManagerTwillRunnable.class.getSimpleName(),
-                Collections.unmodifiableMap(probeProps));
+                cConf.getPropsWithPrefix(Constants.TaskWorkerManager.PROBE_PREFIX));
           }
 
-          // No SecurityContext: the manager needs App Fabric's system service account to watch
-          // Kubernetes endpoints.
+          // No SecurityContext: the manager runs under the system service account so it can
+          // watch per-worker discovery endpoints.
 
           twillPreparer.setJVMOptions(TaskWorkerManagerTwillRunnable.class.getSimpleName(),
               cConf.get(Constants.TaskWorkerManager.CONTAINER_JVM_OPTS));

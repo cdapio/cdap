@@ -158,7 +158,7 @@ public class AppFabricProcessorServiceMain extends AbstractServiceMain<Environme
     services.add(new TwillRunnerServiceWrapper(injector.getInstance(TwillRunnerService.class)));
     services.add(new RetryOnStartFailureService(() -> injector.getInstance(DatasetService.class),
         RetryStrategies.exponentialDelay(200, 5000, TimeUnit.MILLISECONDS)));
-    // Started before AppFabricProcessorService so the manager pod is requested before tasks are
+    // Started before AppFabricProcessorService so the manager container is requested before tasks are
     // dispatched. Only launch when the task worker pool itself is enabled.
     if (cConf.getBoolean(Constants.TaskWorker.POOL_ENABLE)
         && TaskWorkerManagerUtil.isEnabled(cConf)) {

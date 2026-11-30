@@ -16,7 +16,6 @@
 
 package io.cdap.cdap.internal.app.worker.manager;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.Service;
@@ -77,14 +76,11 @@ public class TaskWorkerManagerTwillRunnable extends AbstractTwillRunnable {
    * Builds the injector for the manager container. The authentication modules are only there because
    * {@link RemoteLogAppenderModule} needs them to build its {@code RemoteClient}.
    */
-  @VisibleForTesting
-  static Injector createInjector(CConfiguration cConf, Configuration hConf) {
-    // No ZooKeeper fallback: the manager only runs on Kubernetes, where it watches V1Endpoints.
+  public static Injector createInjector(CConfiguration cConf, Configuration hConf) {
     MasterEnvironment masterEnv = MasterEnvironments.getMasterEnvironment();
     if (masterEnv == null) {
       throw new IllegalStateException(
-          "No MasterEnvironment available. The task worker manager is only supported in a "
-              + "Kubernetes master environment.");
+          "No MasterEnvironment available. The task worker manager requires a MasterEnvironment.");
     }
 
     List<Module> modules = new ArrayList<>();
@@ -94,8 +90,8 @@ public class TaskWorkerManagerTwillRunnable extends AbstractTwillRunnable {
       protected void configure() {
         bind(DiscoveryService.class)
             .toProvider(new SupplierProviderBridge<>(masterEnv.getDiscoveryServiceSupplier()));
-        // The manager leases single pods, so it discovers each pod's address. The unnamed
-        // ClusterIP client stays for RemoteLogAppenderModule.
+        // The manager leases individual workers, so it discovers each worker's address. The
+        // unnamed service discovery client stays for RemoteLogAppenderModule.
         bind(DiscoveryServiceClient.class)
             .annotatedWith(Names.named(TaskWorkerManagerService.WORKER_DISCOVERY))
             .toProvider(new SupplierProviderBridge<>(

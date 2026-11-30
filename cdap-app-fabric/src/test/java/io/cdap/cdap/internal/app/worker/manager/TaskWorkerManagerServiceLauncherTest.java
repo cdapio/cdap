@@ -33,11 +33,13 @@ import io.cdap.cdap.internal.app.runtime.ProgramOptionConstants;
 import io.cdap.cdap.master.spi.twill.ExtendedTwillPreparer;
 import io.cdap.cdap.proto.id.NamespaceId;
 import java.io.File;
+import java.net.URI;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.twill.api.LocalFile;
 import org.apache.twill.api.RunId;
 import org.apache.twill.api.TwillApplication;
 import org.apache.twill.api.TwillController;
@@ -90,12 +92,12 @@ public class TaskWorkerManagerServiceLauncherTest {
     Assert.assertEquals("Recreate", config.get("k8s.deployment.strategy"));
     Assert.assertEquals(NamespaceId.SYSTEM.getNamespace(),
         config.get(ProgramOptionConstants.RUNTIME_NAMESPACE));
-    // Nothing else, so the pod keeps the default termination grace period.
+    // Nothing else, so the container keeps the default termination grace period.
     Assert.assertEquals(2, config.size());
   }
 
   /**
-   * The default readiness probe targets the manager's own /ping on its bind port, over plain HTTP.
+   * The default readiness probe targets the manager's own /ping on its bind port.
    */
   @Test
   @SuppressWarnings("unchecked")
@@ -116,18 +118,19 @@ public class TaskWorkerManagerServiceLauncherTest {
     Assert.assertEquals("readiness", conf.get("k8s.names"));
     Assert.assertEquals("httpget", conf.get("k8s.readiness.type"));
     Assert.assertEquals("/ping", conf.get("k8s.readiness.http.path"));
-    Assert.assertEquals("HTTP", conf.get("k8s.readiness.http.scheme"));
+    Assert.assertEquals("HTTPS", conf.get("k8s.readiness.http.scheme"));
     Assert.assertEquals(cConf.get(Constants.TaskWorkerManager.PORT),
         conf.get("k8s.readiness.http.port"));
   }
 
   /**
-   * When internal TLS is enabled, the readiness probe must use HTTPS to match the manager server.
+   * Probe properties configured under {@link Constants.TaskWorkerManager#PROBE_PREFIX} are
+   * forwarded directly to the Twill preparer.
    */
   @Test
   @SuppressWarnings("unchecked")
-  public void testLaunchReadinessProbeUsesHttpsWhenInternalSslEnabled() {
-    cConf.setBoolean(Constants.Security.SSL.INTERNAL_ENABLED, true);
+  public void testLaunchForwardsConfiguredProbeScheme() {
+    cConf.set(Constants.TaskWorkerManager.PROBE_PREFIX + "k8s.readiness.http.scheme", "HTTP");
     ExtendedTwillPreparer preparer = mockPreparer(ExtendedTwillPreparer.class);
     TwillController controller = mock(TwillController.class);
     when(preparer.start(anyLong(), any(TimeUnit.class))).thenReturn(controller);
@@ -138,7 +141,7 @@ public class TaskWorkerManagerServiceLauncherTest {
     ArgumentCaptor<Map<String, String>> probeConf = ArgumentCaptor.forClass(Map.class);
     verify(preparer).addProbes(
         eq(TaskWorkerManagerTwillRunnable.class.getSimpleName()), probeConf.capture());
-    Assert.assertEquals("HTTPS", probeConf.getValue().get("k8s.readiness.http.scheme"));
+    Assert.assertEquals("HTTP", probeConf.getValue().get("k8s.readiness.http.scheme"));
   }
 
   @Test
@@ -268,7 +271,7 @@ public class TaskWorkerManagerServiceLauncherTest {
   }
 
   /**
-   * The manager's cConf drops the internal cert, which isn't mounted into the manager pod.
+   * The manager's cConf drops the internal cert, which isn't mounted into the manager container.
    */
   @Test
   public void testLaunchConfiguresCConfForManager() throws Exception {
@@ -281,9 +284,13 @@ public class TaskWorkerManagerServiceLauncherTest {
 
     new TaskWorkerManagerServiceLauncher(cConf, new Configuration(), twillRunner).run();
 
-    TaskWorkerManagerTwillApplication app =
-        (TaskWorkerManagerTwillApplication) appCaptor.getValue();
-    CConfiguration launchedCConf = CConfiguration.create(new File(app.getCConfFileUri()));
+    URI cConfFileUri = appCaptor.getValue().configure().getRunnables().values().stream()
+        .flatMap(runnable -> runnable.getLocalFiles().stream())
+        .filter(localFile -> "cConf.xml".equals(localFile.getName()))
+        .map(LocalFile::getURI)
+        .findFirst()
+        .orElseThrow(() -> new AssertionError("The manager is launched without cConf.xml"));
+    CConfiguration launchedCConf = CConfiguration.create(new File(cConfFileUri));
 
     Assert.assertNull(launchedCConf.get(Constants.Security.SSL.INTERNAL_CERT_PATH));
   }

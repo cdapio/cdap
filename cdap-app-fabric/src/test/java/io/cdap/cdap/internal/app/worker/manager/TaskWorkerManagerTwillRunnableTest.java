@@ -56,7 +56,7 @@ public class TaskWorkerManagerTwillRunnableTest {
   }
 
   /**
-   * Catches missing bindings in the manager's minimal module set before they fail a pod at startup.
+   * Catches missing bindings in the manager's minimal module set before they fail a container at startup.
    */
   @Test
   public void testInjector() {
@@ -66,14 +66,14 @@ public class TaskWorkerManagerTwillRunnableTest {
         new Configuration());
 
     Assert.assertNotNull(injector.getInstance(LogAppenderInitializer.class));
-    // One service per pod: it owns the lease table and the listening port.
+    // One service per container: it owns the lease table and the listening port.
     TaskWorkerManagerService service = injector.getInstance(TaskWorkerManagerService.class);
     Assert.assertNotNull(service);
     Assert.assertSame(service, injector.getInstance(TaskWorkerManagerService.class));
   }
 
   /**
-   * The manager gets the per-pod client, and everything else keeps the ClusterIP client.
+   * The manager gets the per-worker client, and everything else keeps the ClusterIP client.
    */
   @Test
   public void testInjectorBindsBothDiscoveryClients() {
