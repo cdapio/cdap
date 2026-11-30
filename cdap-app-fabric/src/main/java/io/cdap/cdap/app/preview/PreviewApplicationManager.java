@@ -89,7 +89,7 @@ public class PreviewApplicationManager<I, O> implements Manager<I, O> {
             capabilityReader, configuratorFactory));
     pipeline.addLast(new ApplicationVerificationStage(store, datasetFramework, ownerAdmin,
         authenticationContext));
-    pipeline.addLast(new ValidateDatasetTypesStage(inMemoryDatasetFramework));
+    pipeline.addLast(new ValidateDatasetTypesStage(inMemoryDatasetFramework, datasetFramework));
     pipeline.addLast(new CreateDatasetInstancesStage(cConf, datasetFramework, ownerAdmin,
         authenticationContext));
     pipeline.addLast(new ProgramGenerationStage());

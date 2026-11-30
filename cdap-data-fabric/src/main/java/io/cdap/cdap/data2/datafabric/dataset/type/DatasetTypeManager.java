@@ -280,9 +280,13 @@ public class DatasetTypeManager {
           if (usedModule == null) {
             usedModuleId = NamespaceId.SYSTEM.datasetModule(usedModuleName);
             usedModule = datasetTypeTable.getModule(usedModuleId);
-            Preconditions.checkState(usedModule != null,
-                "Could not find a module %s that the module %s uses.",
-                usedModuleName, datasetModuleId.getEntityName());
+            if (usedModule == null) {
+              // A custom module in the system namespace may have been removed on startup; skip
+              // updating its usedBy list so the dependent user module can still be deleted.
+              LOG.warn("Could not find module {} that module {} uses; skipping usedBy cleanup.",
+                  usedModuleName, datasetModuleId.getEntityName());
+              continue;
+            }
           }
           usedModule.removeUsedByModule(datasetModuleId.getEntityName());
           datasetTypeTable.writeModule(usedModuleId.getParent(), usedModule);
