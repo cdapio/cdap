@@ -61,7 +61,10 @@ import org.slf4j.LoggerFactory;
  * Routes AppFabric task requests to a task worker leased to the request's namespace and
  * streams the request to it.
  */
-class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapter {
+public class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapter {
+
+  /** Answered by the manager itself; the launcher uses it as the readiness probe. */
+  public static final String PING_PATH = "/ping";
 
   private static final Logger LOG = LoggerFactory.getLogger(TaskWorkerManagerFrontendHandler.class);
 
@@ -75,7 +78,7 @@ class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapter {
    * Sent by {@link TaskWorkerManagerBackendHandler} to the caller's pipeline when the worker's TLS
    * fails.
    */
-  enum WorkerUnreachableEvent {
+  public enum WorkerUnreachableEvent {
     INSTANCE
   }
 
@@ -84,11 +87,18 @@ class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapter {
   private final boolean internalSslEnabled;
   /** The connection to the task worker; this handler sits on the client pipeline. */
   private Channel workerChannel;
-  private boolean connecting = false;
-  private boolean rejecting = false;
-  private boolean requestComplete = false;
+  private boolean connecting;
+  private boolean rejecting;
+  private boolean requestComplete;
   private final Queue<Object> pendingMessages = new LinkedList<>();
 
+  /**
+   * Creates the handler for one caller connection.
+   *
+   * @param leaseManager the lease table to pick a worker from
+   * @param discoveryServiceClient resolves each task worker's own address
+   * @param internalSslEnabled whether to connect to workers over TLS
+   */
   public TaskWorkerManagerFrontendHandler(TaskWorkerLeaseManager leaseManager,
       DiscoveryServiceClient discoveryServiceClient, boolean internalSslEnabled) {
     this.leaseManager = leaseManager;
@@ -105,7 +115,7 @@ class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapter {
       LOG.warn("Malformed inbound HTTP message; closing connection.",
           ((HttpObject) msg).decoderResult().cause());
       if (workerChannel == null && !connecting && !rejecting) {
-        respondAndClose(ctx, msg, HttpResponseStatus.BAD_REQUEST);
+        rejectMalformedAndClose(ctx, msg);
       } else {
         ReferenceCountUtil.release(msg);
         // Close the caller channel first so worker close handlers see an inactive caller
@@ -131,7 +141,7 @@ class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapter {
 
       // STEP 0: Readiness probe. Checked before the namespace, since the probe sends none.
       if (HttpMethod.GET.equals(req.method())
-          && Constants.TaskWorkerManager.PING_PATH.equals(
+          && PING_PATH.equals(
               new QueryStringDecoder(req.uri()).path())) {
         respondAndClose(ctx, msg, HttpResponseStatus.OK);
         return;
@@ -229,7 +239,6 @@ class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapter {
             return;
           }
           // Flush everything queued while connecting.
-          LOG.debug("Connected to task worker {}", chosenWorker);
           Object pendingMsg = pendingMessages.poll();
           while (pendingMsg != null) {
             workerChannel.write(pendingMsg);
@@ -350,6 +359,18 @@ class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapter {
   }
 
   /**
+   * Answers 400 to a request that failed to decode and closes the connection once the response is
+   * written. Unlike {@link #respondAndClose}, it doesn't wait for the body: after a malformed head
+   * the decoder discards every later byte, so no {@link LastHttpContent} arrives to close it.
+   */
+  private void rejectMalformedAndClose(ChannelHandlerContext ctx, Object msg) {
+    rejecting = true;
+    ReferenceCountUtil.release(msg);
+    ctx.writeAndFlush(closingResponse(HttpResponseStatus.BAD_REQUEST, Unpooled.EMPTY_BUFFER))
+        .addListener(ChannelFutureListener.CLOSE);
+  }
+
+  /**
    * Answers 503 for a request that never reached the worker (connect or TLS failure), so the
    * caller knows the task didn't start and can retry it on another worker.
    */
@@ -404,7 +425,7 @@ class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapter {
   /**
    * Closes the channel gracefully after flushing any remaining in-flight buffers.
    */
-  static void closeOnFlush(Channel ch) {
+  public static void closeOnFlush(Channel ch) {
     if (ch.isActive()) {
       ch.writeAndFlush(Unpooled.EMPTY_BUFFER).addListener(ChannelFutureListener.CLOSE);
     }

@@ -22,12 +22,12 @@ import java.util.function.UnaryOperator;
 import javax.annotation.Nullable;
 
 /** Lease and routing status of one task worker, updated lock-free through CAS. */
-class TaskWorkerStatus {
+public class TaskWorkerStatus {
 
   private static final long BACKOFF_BASE_NANOS = TimeUnit.SECONDS.toNanos(10);
   private static final long BACKOFF_MAX_NANOS = TimeUnit.SECONDS.toNanos(30);
   // Skip a worker that answered 429 so immediate retries try other workers before re-probing it.
-  static final long REJECTION_SKIP_NANOS = TimeUnit.SECONDS.toNanos(5);
+  public static final long REJECTION_SKIP_NANOS = TimeUnit.SECONDS.toNanos(5);
 
   private final AtomicReference<TaskWorkerStatusSnapshot> stateRef;
   @Nullable
@@ -42,8 +42,8 @@ class TaskWorkerStatus {
    *     {@code null} if unknown
    * @param nowNanos initial activity timestamp in nanoseconds
    */
-  TaskWorkerStatus(@Nullable String leasedNamespace, int inflightRequests, @Nullable String nodeName,
-      long nowNanos) {
+  public TaskWorkerStatus(@Nullable String leasedNamespace, int inflightRequests,
+      @Nullable String nodeName, long nowNanos) {
     this.stateRef = new AtomicReference<>(
         TaskWorkerStatusSnapshot.initial(leasedNamespace, inflightRequests, nowNanos));
     this.nodeName = nodeName;
@@ -51,23 +51,23 @@ class TaskWorkerStatus {
 
   /** Returns the node (host) the worker runs on, or {@code null} if unknown. */
   @Nullable
-  String getNodeName() {
+  public String getNodeName() {
     return nodeName;
   }
 
   /** Returns an atomic point-in-time snapshot of the worker's status. */
-  TaskWorkerStatusSnapshot snapshot() {
+  public TaskWorkerStatusSnapshot snapshot() {
     return stateRef.get();
   }
 
   /** Returns the namespace the worker is leased to, or {@code null} if it has never been leased. */
   @Nullable
-  String getLeasedNamespace() {
+  public String getLeasedNamespace() {
     return stateRef.get().leasedNamespace;
   }
 
   /** Returns the number of requests this manager has routed to the worker and not yet released. */
-  int getInflightRequests() {
+  public int getInflightRequests() {
     return stateRef.get().inflightRequests;
   }
 
@@ -77,7 +77,7 @@ class TaskWorkerStatus {
    *
    * @return {@code true} if a slot was taken
    */
-  boolean tryAcquireWarmLease(String namespace, int maxConcurrency, long nowNanos) {
+  public boolean tryAcquireWarmLease(String namespace, int maxConcurrency, long nowNanos) {
     return update(current -> current.isAvailableFor(namespace, nowNanos)
         && namespace.equals(current.leasedNamespace)
         && current.inflightRequests < maxConcurrency
@@ -91,7 +91,7 @@ class TaskWorkerStatus {
    *
    * @return {@code true} if a slot was taken
    */
-  boolean tryClaimFreshLease(String namespace, int maxConcurrency, long nowNanos) {
+  public boolean tryClaimFreshLease(String namespace, int maxConcurrency, long nowNanos) {
     return update(current -> {
       boolean isUnleased = current.leasedNamespace == null || current.leasedNamespace.isEmpty();
       boolean isFresh = isUnleased && current.inflightRequests == 0;
@@ -108,7 +108,7 @@ class TaskWorkerStatus {
    *
    * @return {@code true} if a slot was taken
    */
-  boolean tryStealIdleLease(String namespace, int maxConcurrency, long nowNanos) {
+  public boolean tryStealIdleLease(String namespace, int maxConcurrency, long nowNanos) {
     return update(current -> current.isAvailableFor(namespace, nowNanos)
         && (current.inflightRequests == 0 || hasRoomFor(current, namespace, maxConcurrency))
         ? current.withLease(namespace, current.inflightRequests + 1, nowNanos)
@@ -116,7 +116,7 @@ class TaskWorkerStatus {
   }
 
   /** Releases one slot. The count never drops below zero, so late releases are harmless. */
-  void decrementInflightRequests(long nowNanos) {
+  public void decrementInflightRequests(long nowNanos) {
     update(current -> current.withLease(
         current.leasedNamespace, Math.max(0, current.inflightRequests - 1), nowNanos));
   }
@@ -130,8 +130,8 @@ class TaskWorkerStatus {
    * @param nowNanos current clock timestamp in nanoseconds
    * @return the updated {@link TaskWorkerStatusSnapshot} installed by the CAS
    */
-  TaskWorkerStatusSnapshot markRejected(@Nullable String leasedNamespace, String requestNamespace,
-      long nowNanos) {
+  public TaskWorkerStatusSnapshot markRejected(@Nullable String leasedNamespace,
+      String requestNamespace, long nowNanos) {
     // A worker that names the requester as its holder is full; any other holder may have room.
     boolean namesOtherHolder = leasedNamespace != null && !leasedNamespace.isEmpty()
         && !leasedNamespace.equals(requestNamespace);
@@ -163,7 +163,7 @@ class TaskWorkerStatus {
   }
 
   /** Marks the worker as recently used, so it is less likely to be stolen. */
-  void recordActivity(long nowNanos) {
+  public void recordActivity(long nowNanos) {
     update(current ->
         current.withLease(current.leasedNamespace, current.inflightRequests, nowNanos));
   }
@@ -174,7 +174,7 @@ class TaskWorkerStatus {
    *
    * @return the new backoff in nanoseconds, or 0 if the worker was already backing off
    */
-  long markUnavailable(long nowNanos) {
+  public long markUnavailable(long nowNanos) {
     while (true) {
       TaskWorkerStatusSnapshot current = stateRef.get();
       int inflight = Math.max(0, current.inflightRequests - 1);
@@ -197,7 +197,7 @@ class TaskWorkerStatus {
   }
 
   /** Clears the backoff once a connection to the worker succeeds. */
-  void markReachable() {
+  public void markReachable() {
     update(current -> current.failures == 0 ? null : current.withoutBackoff());
   }
 

@@ -22,22 +22,22 @@ import javax.annotation.Nullable;
  * Immutable snapshot of a task worker's lease and routing state. {@link TaskWorkerStatus} swaps in
  * a new instance through CAS on every change.
  */
-final class TaskWorkerStatusSnapshot {
+public final class TaskWorkerStatusSnapshot {
   @Nullable
-  final String leasedNamespace;
-  final int inflightRequests;
+  public final String leasedNamespace;
+  public final int inflightRequests;
   /** Clock timestamp in nanos of the last state change, used to pick idle workers to steal. */
-  final long lastActivityTime;
+  public final long lastActivityTime;
   /** Failed connects or TERMINATING responses since the last successful connect. */
-  final int failures;
+  public final int failures;
   /** Clock timestamp in nanos until which the worker is skipped, if {@code failures > 0}. */
-  final long unavailableUntil;
+  public final long unavailableUntil;
   /** Whether {@link #rejectedUntil} is set, since {@code 0L} is a valid nanoTime deadline. */
-  final boolean hasRejectionDeadline;
+  public final boolean hasRejectionDeadline;
   /** Clock timestamp in nanos until which the worker is skipped after a 429. */
-  final long rejectedUntil;
+  public final long rejectedUntil;
   /** Whether the cooldown lets {@link #leasedNamespace} through, as the worker is not full. */
-  final boolean cooldownExemptsHolder;
+  public final boolean cooldownExemptsHolder;
 
   private TaskWorkerStatusSnapshot(@Nullable String leasedNamespace, int inflightRequests,
       long lastActivityTime, int failures, long unavailableUntil, boolean hasRejectionDeadline,
@@ -52,42 +52,42 @@ final class TaskWorkerStatusSnapshot {
     this.cooldownExemptsHolder = cooldownExemptsHolder;
   }
 
-  static TaskWorkerStatusSnapshot initial(@Nullable String leasedNamespace, int inflightRequests,
+  public static TaskWorkerStatusSnapshot initial(@Nullable String leasedNamespace, int inflightRequests,
       long nowNanos) {
     return new TaskWorkerStatusSnapshot(leasedNamespace, inflightRequests, nowNanos, 0, 0L, false,
         0L, false);
   }
 
   /** Returns a copy with new lease fields and the same backoff and rejection cooldown. */
-  TaskWorkerStatusSnapshot withLease(@Nullable String leasedNamespace, int inflightRequests,
+  public TaskWorkerStatusSnapshot withLease(@Nullable String leasedNamespace, int inflightRequests,
       long lastActivityTime) {
     return new TaskWorkerStatusSnapshot(leasedNamespace, inflightRequests, lastActivityTime,
         failures, unavailableUntil, hasRejectionDeadline, rejectedUntil, cooldownExemptsHolder);
   }
 
-  TaskWorkerStatusSnapshot withBackoff(@Nullable String leasedNamespace, int inflightRequests,
+  public TaskWorkerStatusSnapshot withBackoff(@Nullable String leasedNamespace, int inflightRequests,
       long lastActivityTime, int failures, long unavailableUntil) {
     return new TaskWorkerStatusSnapshot(leasedNamespace, inflightRequests, lastActivityTime,
         failures, unavailableUntil, hasRejectionDeadline, rejectedUntil, cooldownExemptsHolder);
   }
 
-  TaskWorkerStatusSnapshot withoutBackoff() {
+  public TaskWorkerStatusSnapshot withoutBackoff() {
     return new TaskWorkerStatusSnapshot(leasedNamespace, inflightRequests, lastActivityTime, 0, 0L,
         hasRejectionDeadline, rejectedUntil, cooldownExemptsHolder);
   }
 
-  TaskWorkerStatusSnapshot withRejection(@Nullable String leasedNamespace, int inflightRequests,
+  public TaskWorkerStatusSnapshot withRejection(@Nullable String leasedNamespace, int inflightRequests,
       long lastActivityTime, long rejectedUntil, boolean cooldownExemptsHolder) {
     return new TaskWorkerStatusSnapshot(leasedNamespace, inflightRequests, lastActivityTime,
         failures, unavailableUntil, true, rejectedUntil, cooldownExemptsHolder);
   }
 
-  boolean isBackingOffAt(long nowNanos) {
+  public boolean isBackingOffAt(long nowNanos) {
     return failures > 0 && nowNanos - unavailableUntil < 0;
   }
 
   /** Returns whether the rejection cooldown hides the worker from {@code namespace}. */
-  boolean isCoolingDownFor(@Nullable String namespace, long nowNanos) {
+  public boolean isCoolingDownFor(@Nullable String namespace, long nowNanos) {
     if (!hasRejectionDeadline || nowNanos - rejectedUntil >= 0) {
       return false;
     }
@@ -98,7 +98,7 @@ final class TaskWorkerStatusSnapshot {
    * Returns whether {@code namespace} can be routed to the worker at {@code nowNanos}. A
    * {@code null} namespace asks whether any namespace can.
    */
-  boolean isAvailableFor(@Nullable String namespace, long nowNanos) {
+  public boolean isAvailableFor(@Nullable String namespace, long nowNanos) {
     return !isBackingOffAt(nowNanos) && !isCoolingDownFor(namespace, nowNanos);
   }
 }

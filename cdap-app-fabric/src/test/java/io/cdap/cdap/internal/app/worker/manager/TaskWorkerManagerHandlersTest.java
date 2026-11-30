@@ -56,6 +56,7 @@ import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
+import io.netty.handler.codec.http.HttpServerCodec;
 import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http.LastHttpContent;
@@ -476,7 +477,7 @@ public class TaskWorkerManagerHandlersTest {
             leaseManager, mockDiscovery, true));
     // The readiness probe sends no namespace header; a query string must not defeat the match.
     channel.writeInbound(new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET,
-        Constants.TaskWorkerManager.PING_PATH + "?probe=readiness"));
+        TaskWorkerManagerFrontendHandler.PING_PATH + "?probe=readiness"));
 
     FullHttpResponse response = channel.readOutbound();
     assertEquals(HttpResponseStatus.OK, response.status());
@@ -502,7 +503,7 @@ public class TaskWorkerManagerHandlersTest {
         new TaskWorkerManagerFrontendHandler(
             leaseManager, mockDiscovery, true));
     channel.writeInbound(new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST,
-        Constants.TaskWorkerManager.PING_PATH));
+        TaskWorkerManagerFrontendHandler.PING_PATH));
 
     // A task request to the same path still needs a namespace.
     FullHttpResponse response = channel.readOutbound();
@@ -519,7 +520,7 @@ public class TaskWorkerManagerHandlersTest {
     TaskWorkerLeaseManager leaseManager = new TaskWorkerLeaseManager(
         CConfiguration.create(), System::nanoTime) {
       @Override
-      String acquireSlot(String namespace) {
+      public String acquireSlot(String namespace) {
         getRegistry().put("malformed-no-port", new TaskWorkerStatus(namespace, 1, null, 0L));
         return "malformed-no-port";
       }
@@ -2278,6 +2279,122 @@ public class TaskWorkerManagerHandlersTest {
     assertNull(callerChannel.readOutbound());
     assertFalse(workerChannel.isActive());
     assertFalse(callerChannel.isActive());
+  }
+
+  @Test
+  public void testMalformedRequestHeaderAnswers400AndClosesConnection() {
+    // Netty fails the head, then discards every later byte, so no LastHttpContent ever arrives.
+    EmbeddedChannel channel = newCodecChannel();
+    channel.writeInbound(Unpooled.copiedBuffer(
+        "POST /worker/run HTTP/1.1\r\n"
+            + "Bad Header: value\r\n"
+            + "Content-Length: 1024\r\n\r\n",
+        StandardCharsets.US_ASCII));
+
+    assertEquals(HttpResponseStatus.BAD_REQUEST, readEncodedStatus(channel));
+    assertFalse(channel.isOpen());
+  }
+
+  @Test
+  public void testMalformedRequestLineAnswers400AndClosesConnection() {
+    EmbeddedChannel channel = newCodecChannel();
+    channel.writeInbound(Unpooled.copiedBuffer(
+        "GET /worker/run NOT-HTTP/1.1\r\n\r\n", StandardCharsets.US_ASCII));
+
+    assertEquals(HttpResponseStatus.BAD_REQUEST, readEncodedStatus(channel));
+    assertFalse(channel.isOpen());
+  }
+
+  @Test
+  public void testMalformedChunkAfterConnectClosesCallerAndWorker() throws Exception {
+    NioEventLoopGroup group = new NioEventLoopGroup(1);
+    try (ServerSocket worker = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+      // Fail rather than hang if the manager never routes the request or never closes the worker.
+      worker.setSoTimeout(10_000);
+      DiscoveryServiceClient mockDiscovery =
+          discoveryOf(discoverableAt("127.0.0.1", worker.getLocalPort()));
+      TaskWorkerLeaseManager leaseManager =
+          new TaskWorkerLeaseManager(CConfiguration.create(), System::nanoTime);
+      LocalAddress managerAddress = new LocalAddress("manager-malformed-chunk-test");
+      CompletableFuture<Channel> accepted = new CompletableFuture<>();
+      Channel server = new ServerBootstrap().group(group).channel(LocalServerChannel.class)
+          .childHandler(new ChannelInitializer<LocalChannel>() {
+            @Override
+            protected void initChannel(LocalChannel ch) {
+              ch.pipeline().addLast(new TaskWorkerManagerFrontendHandler(
+                  leaseManager, mockDiscovery, false));
+              accepted.complete(ch);
+            }
+          }).bind(managerAddress).sync().channel();
+      Channel client = new Bootstrap().group(group).channel(LocalChannel.class)
+          .handler(new ChannelInboundHandlerAdapter() {
+            @Override
+            public void channelRead(ChannelHandlerContext ctx, Object msg) {
+              ReferenceCountUtil.release(msg);
+            }
+          }).connect(managerAddress).sync().channel();
+      Channel clientChannel = accepted.get(10, TimeUnit.SECONDS);
+
+      HttpRequest req =
+          new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/worker/run");
+      req.headers().set(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, "namespace-A");
+      client.writeAndFlush(req).sync();
+
+      try (Socket workerSide = worker.accept()) {
+        workerSide.setSoTimeout(10_000);
+        BufferedReader reader = new BufferedReader(
+            new InputStreamReader(workerSide.getInputStream(), StandardCharsets.US_ASCII));
+        // The head reached the worker, so the worker connection is established.
+        assertEquals("POST /worker/run HTTP/1.1", reader.readLine());
+
+        DefaultHttpContent badChunk = new DefaultHttpContent(Unpooled.wrappedBuffer(new byte[8]));
+        badChunk.setDecoderResult(io.netty.handler.codec.DecoderResult.failure(
+            new IllegalArgumentException("bad chunk")));
+        clientChannel.eventLoop().submit(() -> clientChannel.pipeline().fireChannelRead(badChunk))
+            .sync();
+
+        assertEquals(0, badChunk.refCnt());
+        assertTrue("The caller's connection is closed",
+            clientChannel.closeFuture().await(10, TimeUnit.SECONDS));
+        // Reaching end of stream, rather than timing out, shows the worker connection was closed.
+        while (reader.readLine() != null) {
+          // Discard the rest of the forwarded head.
+        }
+      }
+
+      TaskWorkerStatus pod = leaseManager.getRegistry().get("127.0.0.1:" + worker.getLocalPort());
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+      while (pod.getInflightRequests() != 0 && System.nanoTime() < deadline) {
+        TimeUnit.MILLISECONDS.sleep(20);
+      }
+      assertEquals(0, pod.getInflightRequests());
+
+      client.close().sync();
+      server.close().sync();
+    } finally {
+      group.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
+    }
+  }
+
+  /** Returns a channel that decodes raw request bytes into the frontend, like the real pipeline. */
+  private static EmbeddedChannel newCodecChannel() {
+    TaskWorkerLeaseManager leaseManager =
+        new TaskWorkerLeaseManager(CConfiguration.create(), System::nanoTime);
+    return new EmbeddedChannel(new HttpServerCodec(),
+        new TaskWorkerManagerFrontendHandler(leaseManager, mock(DiscoveryServiceClient.class),
+            false));
+  }
+
+  /** Reads the status line of the encoded response written to {@code channel}. */
+  private static HttpResponseStatus readEncodedStatus(EmbeddedChannel channel) {
+    StringBuilder encoded = new StringBuilder();
+    for (ByteBuf buf = channel.readOutbound(); buf != null; buf = channel.readOutbound()) {
+      encoded.append(buf.toString(StandardCharsets.US_ASCII));
+      buf.release();
+    }
+    String statusLine = encoded.toString().split("\r\n", 2)[0];
+    assertTrue("Unexpected response: " + encoded, statusLine.startsWith("HTTP/1.1 "));
+    return HttpResponseStatus.valueOf(Integer.parseInt(statusLine.split(" ")[1]));
   }
 
   @Test

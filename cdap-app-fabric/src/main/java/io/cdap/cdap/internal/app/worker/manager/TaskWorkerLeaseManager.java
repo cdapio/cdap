@@ -39,7 +39,7 @@ import org.slf4j.LoggerFactory;
 /**
  * Lock-free table of task workers and the namespace each is leased to.
  */
-class TaskWorkerLeaseManager {
+public class TaskWorkerLeaseManager {
 
   private static final Logger LOG = LoggerFactory.getLogger(TaskWorkerLeaseManager.class);
 
@@ -64,7 +64,7 @@ class TaskWorkerLeaseManager {
    * Synchronizes the active discovered workers with the routing registry. Registers newly
    * discovered workers and prunes terminated workers.
    */
-  void syncDiscovery(Iterable<Discoverable> discoverables) {
+  public void syncDiscovery(Iterable<Discoverable> discoverables) {
     long now = nanoClock.getAsLong();
     Set<String> activeAddresses = new HashSet<>();
     boolean changed = false;
@@ -108,7 +108,7 @@ class TaskWorkerLeaseManager {
    *
    * @return the IP:Port address of the worker, or null if every worker is full or leased elsewhere
    */
-  String acquireSlot(String namespace) {
+  public String acquireSlot(String namespace) {
     long now = nanoClock.getAsLong();
     // Counts are snapshotted because concurrent requests change them mid-sort.
     List<Candidate> candidates = snapshotCandidates(namespace, now);
@@ -124,10 +124,7 @@ class TaskWorkerLeaseManager {
     warmWorkers.sort(Comparator.<Candidate>comparingInt(c -> c.workerInflight)
         .thenComparingInt(c -> c.nodeInflight));
     for (Candidate candidate : warmWorkers) {
-      if (candidate.state.tryAcquireWarmLease(namespace, maxConcurrentTasks, now)) {
-        LOG.debug("TaskWorkerLeaseManager: Found warm match for '{}' at {} on {}. Occupancy: {}",
-            namespace, candidate.address, candidate.state.getNodeName(),
-            candidate.state.getInflightRequests());
+      if (candidate.status.tryAcquireWarmLease(namespace, maxConcurrentTasks, now)) {
         return candidate.address;
       }
     }
@@ -141,11 +138,7 @@ class TaskWorkerLeaseManager {
     }
     freshWorkers.sort(Comparator.comparingInt(c -> c.nodeInflight));
     for (Candidate candidate : freshWorkers) {
-      if (candidate.state.tryClaimFreshLease(namespace, maxConcurrentTasks, now)) {
-        LOG.debug(
-            "TaskWorkerLeaseManager: Claimed fresh unleased worker for '{}' at {} on {} "
-                + "(node in-flight {})",
-            namespace, candidate.address, candidate.state.getNodeName(), candidate.nodeInflight);
+      if (candidate.status.tryClaimFreshLease(namespace, maxConcurrentTasks, now)) {
         return candidate.address;
       }
     }
@@ -160,10 +153,7 @@ class TaskWorkerLeaseManager {
     idleWorkers.sort(Comparator.<Candidate>comparingInt(c -> c.nodeInflight)
         .thenComparingLong(c -> c.lastActivityTime));
     for (Candidate candidate : idleWorkers) {
-      if (candidate.state.tryStealIdleLease(namespace, maxConcurrentTasks, now)) {
-        LOG.debug(
-            "TaskWorkerLeaseManager: Stealing idle lease for '{}' at {} on {} (node in-flight {})",
-            namespace, candidate.address, candidate.state.getNodeName(), candidate.nodeInflight);
+      if (candidate.status.tryStealIdleLease(namespace, maxConcurrentTasks, now)) {
         return candidate.address;
       }
     }
@@ -204,23 +194,23 @@ class TaskWorkerLeaseManager {
 
   /** Point-in-time view of one worker, so sorting never sees counts change. */
   private static final class Candidate {
-    final String address;
-    final TaskWorkerStatus state;
-    final String leasedNamespace;
-    final int workerInflight;
-    final long lastActivityTime;
+    private final String address;
+    private final TaskWorkerStatus status;
+    private final String leasedNamespace;
+    private final int workerInflight;
+    private final long lastActivityTime;
     // A worker on an unknown node counts as its own node.
-    final String nodeKey;
-    int nodeInflight;
+    private final String nodeKey;
+    private int nodeInflight;
 
-    Candidate(String address, TaskWorkerStatus state, TaskWorkerStatusSnapshot snapshot) {
+    private Candidate(String address, TaskWorkerStatus status, TaskWorkerStatusSnapshot snapshot) {
       this.address = address;
-      this.state = state;
+      this.status = status;
       String namespace = snapshot.leasedNamespace;
       this.leasedNamespace = namespace == null || namespace.isEmpty() ? null : namespace;
       this.workerInflight = snapshot.inflightRequests;
       this.lastActivityTime = snapshot.lastActivityTime;
-      this.nodeKey = state.getNodeName() == null ? address : state.getNodeName();
+      this.nodeKey = status.getNodeName() == null ? address : status.getNodeName();
     }
   }
 
@@ -228,10 +218,10 @@ class TaskWorkerLeaseManager {
    * Releases one slot on the given worker. The worker stays leased to its namespace; eviction is
    * left to {@link #syncDiscovery}.
    */
-  void releaseSlot(String workerAddress) {
-    TaskWorkerStatus state = workerRegistry.get(workerAddress);
-    if (state != null) {
-      state.decrementInflightRequests(nanoClock.getAsLong());
+  public void releaseSlot(String workerAddress) {
+    TaskWorkerStatus status = workerRegistry.get(workerAddress);
+    if (status != null) {
+      status.decrementInflightRequests(nanoClock.getAsLong());
     }
   }
 
@@ -239,14 +229,14 @@ class TaskWorkerLeaseManager {
    * Releases one slot after a worker's 429 to {@code requestNamespace}, adopts the namespace it
    * reports and skips the worker for {@link TaskWorkerStatus#REJECTION_SKIP_NANOS}.
    */
-  void markRejected(String workerAddress, @Nullable String leasedNamespace,
+  public void markRejected(String workerAddress, @Nullable String leasedNamespace,
       String requestNamespace) {
-    TaskWorkerStatus state = workerRegistry.get(workerAddress);
-    if (state == null) {
+    TaskWorkerStatus status = workerRegistry.get(workerAddress);
+    if (status == null) {
       return;
     }
     TaskWorkerStatusSnapshot updated =
-        state.markRejected(leasedNamespace, requestNamespace, nanoClock.getAsLong());
+        status.markRejected(leasedNamespace, requestNamespace, nanoClock.getAsLong());
     LOG.debug("Cooling down task worker {} for {}s after it rejected namespace {}. Lease "
             + "attributed to namespace {}, occupancy {}, open to the lease holder: {}.",
         workerAddress, TimeUnit.NANOSECONDS.toSeconds(TaskWorkerStatus.REJECTION_SKIP_NANOS),
@@ -255,10 +245,10 @@ class TaskWorkerLeaseManager {
   }
 
   /** Marks the worker as recently active when a non-rejection response arrives. */
-  void recordActivity(String workerAddress) {
-    TaskWorkerStatus state = workerRegistry.get(workerAddress);
-    if (state != null) {
-      state.recordActivity(nanoClock.getAsLong());
+  public void recordActivity(String workerAddress) {
+    TaskWorkerStatus status = workerRegistry.get(workerAddress);
+    if (status != null) {
+      status.recordActivity(nanoClock.getAsLong());
     }
   }
 
@@ -266,12 +256,12 @@ class TaskWorkerLeaseManager {
    * Releases one slot and skips the worker until its backoff expires, since discovery keeps listing
    * a worker that refuses connections, fails the TLS handshake or is terminating.
    */
-  void markUnavailable(String workerAddress, String reason) {
-    TaskWorkerStatus state = workerRegistry.get(workerAddress);
-    if (state == null) {
+  public void markUnavailable(String workerAddress, String reason) {
+    TaskWorkerStatus status = workerRegistry.get(workerAddress);
+    if (status == null) {
       return;
     }
-    long backoff = state.markUnavailable(nanoClock.getAsLong());
+    long backoff = status.markUnavailable(nanoClock.getAsLong());
     if (backoff == 0) {
       return;
     }
@@ -280,10 +270,10 @@ class TaskWorkerLeaseManager {
   }
 
   /** Clears any backoff on the worker, since a connection (and TLS handshake, if enabled) succeeded. */
-  void markReachable(String workerAddress) {
-    TaskWorkerStatus state = workerRegistry.get(workerAddress);
-    if (state != null) {
-      state.markReachable();
+  public void markReachable(String workerAddress) {
+    TaskWorkerStatus status = workerRegistry.get(workerAddress);
+    if (status != null) {
+      status.markReachable();
     }
   }
 

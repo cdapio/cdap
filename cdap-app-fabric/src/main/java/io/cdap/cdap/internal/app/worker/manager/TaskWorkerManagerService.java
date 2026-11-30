@@ -76,8 +76,16 @@ public class TaskWorkerManagerService extends AbstractIdleService {
   private EventLoopGroup workerGroup;
   private Cancellable cancelDiscovery;
 
+  /**
+   * Creates the service.
+   *
+   * @param cConf the configuration to read the bind address, threads and TLS setting from
+   * @param sConf the security configuration for the server's keystore when TLS is enabled
+   * @param discoveryService registers the manager so App Fabric can find it
+   * @param discoveryServiceClient resolves each task worker's own address
+   */
   @Inject
-  TaskWorkerManagerService(CConfiguration cConf, SConfiguration sConf,
+  public TaskWorkerManagerService(CConfiguration cConf, SConfiguration sConf,
       DiscoveryService discoveryService,
       @Named(WORKER_DISCOVERY) DiscoveryServiceClient discoveryServiceClient) {
     this.cConf = cConf;

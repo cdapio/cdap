@@ -112,7 +112,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       DiscoveryServiceClient discoveryServiceClient, Consumer<String> stopper,
       MetricsCollectionService metricsCollectionService) {
     this.cConf = cConf;
-    this.sendStatusHeader = TaskWorkerManagerUtil.isStickyLeaseEnabled(cConf);
+    this.sendStatusHeader = TaskWorkerManagerUtil.isLeaseEnabled(cConf);
     this.killAfterRequestCount = cConf.getInt(
         Constants.TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 0);
     this.runnableTaskLauncher = new RunnableTaskLauncher(cConf,
@@ -218,7 +218,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
     // may have reached the kill count.
     if (runningRequestCount.incrementAndGet() > concurrentRequestLimit || mustRestart.get()) {
       responder.sendStatus(HttpResponseStatus.TOO_MANY_REQUESTS,
-          withStatus(new DefaultHttpHeaders(), currentStatus()));
+          withStatus(new DefaultHttpHeaders(), currentState()));
       runningRequestCount.decrementAndGet();
       return;
     }
@@ -251,7 +251,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
             new RunnableTaskBodyProducer(runnableTaskContext,
                 taskCompletionConsumer, taskDetails),
             withStatus(new DefaultHttpHeaders().add(HttpHeaders.CONTENT_TYPE,
-                MediaType.APPLICATION_OCTET_STREAM), statusAfter(taskDetails)));
+                MediaType.APPLICATION_OCTET_STREAM), stateAfter(taskDetails)));
       } catch (ClassNotFoundException | ClassCastException ex) {
         // Since the user class is not even loaded, no user code ran, hence it's ok to not terminate the runner
         TaskDetails taskDetails = new TaskDetails(metricsCollectionService, startTime, false,
@@ -259,7 +259,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
         responder.sendString(HttpResponseStatus.BAD_REQUEST,
             exceptionToJson(ex),
             withStatus(new DefaultHttpHeaders().set(HttpHeaders.CONTENT_TYPE,
-                "application/json"), statusAfter(taskDetails)));
+                "application/json"), stateAfter(taskDetails)));
         taskCompletionConsumer.accept(false, taskDetails);
       } finally {
         // clear the GcpMetadataTaskContext after the task is completed.
@@ -273,7 +273,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       responder.sendString(HttpResponseStatus.INTERNAL_SERVER_ERROR,
           exceptionToJson(ex),
           withStatus(new DefaultHttpHeaders().set(HttpHeaders.CONTENT_TYPE,
-              "application/json"), statusAfter(taskDetails)));
+              "application/json"), stateAfter(taskDetails)));
       taskCompletionConsumer.accept(false, taskDetails);
     }
   }
@@ -292,27 +292,27 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
         && processedCount >= killAfterRequestCount;
   }
 
-  /** Returns the status for a response that admits no task. */
-  private TaskWorkerState currentStatus() {
+  /** Returns the worker state to report on a response that admits no task. */
+  private TaskWorkerState currentState() {
     return mustRestart.get() ? TaskWorkerState.TERMINATING : TaskWorkerState.RUNNING;
   }
 
   /**
-   * Returns the status for the response of a task that ran: TERMINATING if a restart is pending
+   * Returns the worker state to report on the response of a task that ran: TERMINATING if a restart is pending
    * or this task reaches the restart count.
    */
-  private TaskWorkerState statusAfter(TaskDetails taskDetails) {
+  private TaskWorkerState stateAfter(TaskDetails taskDetails) {
     if (reachesKillCount(taskDetails, requestProcessedCount.get() + 1)) {
       return TaskWorkerState.TERMINATING;
     }
-    return currentStatus();
+    return currentState();
   }
 
-  /** Adds the worker status to {@code headers} when the task worker manager reads it. */
+  /** Adds the worker state to {@code headers} when the task worker manager reads it. */
   private io.netty.handler.codec.http.HttpHeaders withStatus(
-      io.netty.handler.codec.http.HttpHeaders headers, TaskWorkerState status) {
+      io.netty.handler.codec.http.HttpHeaders headers, TaskWorkerState state) {
     if (sendStatusHeader) {
-      headers.set(Constants.TaskWorkerManager.HEADER_TASK_WORKER_STATUS, status.name());
+      headers.set(Constants.TaskWorkerManager.HEADER_TASK_WORKER_STATUS, state.name());
     }
     return headers;
   }

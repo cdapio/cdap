@@ -31,7 +31,7 @@ public class TaskWorkerManagerUtilTest {
   public void testMultipleWorkersUseTheManager() {
     CConfiguration cConf = newConf(true, true, 2);
 
-    Assert.assertTrue(TaskWorkerManagerUtil.isStickyLeaseEnabled(cConf));
+    Assert.assertTrue(TaskWorkerManagerUtil.isLeaseEnabled(cConf));
     Assert.assertTrue(TaskWorkerManagerUtil.isEnabled(cConf));
   }
 
@@ -39,7 +39,7 @@ public class TaskWorkerManagerUtilTest {
   public void testSingleWorkerKeepsLeasesWithoutTheManager() {
     CConfiguration cConf = newConf(true, true, 1);
 
-    Assert.assertTrue(TaskWorkerManagerUtil.isStickyLeaseEnabled(cConf));
+    Assert.assertTrue(TaskWorkerManagerUtil.isLeaseEnabled(cConf));
     Assert.assertFalse(TaskWorkerManagerUtil.isEnabled(cConf));
   }
 
@@ -47,7 +47,7 @@ public class TaskWorkerManagerUtilTest {
   public void testFeatureFlagOffDisablesBoth() {
     CConfiguration cConf = newConf(false, true, 2);
 
-    Assert.assertFalse(TaskWorkerManagerUtil.isStickyLeaseEnabled(cConf));
+    Assert.assertFalse(TaskWorkerManagerUtil.isLeaseEnabled(cConf));
     Assert.assertFalse(TaskWorkerManagerUtil.isEnabled(cConf));
   }
 
@@ -55,7 +55,7 @@ public class TaskWorkerManagerUtilTest {
   public void testRbacOffDisablesBoth() {
     CConfiguration cConf = newConf(true, false, 2);
 
-    Assert.assertFalse(TaskWorkerManagerUtil.isStickyLeaseEnabled(cConf));
+    Assert.assertFalse(TaskWorkerManagerUtil.isLeaseEnabled(cConf));
     Assert.assertFalse(TaskWorkerManagerUtil.isEnabled(cConf));
   }
 

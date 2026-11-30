@@ -35,7 +35,7 @@ import org.slf4j.LoggerFactory;
  * Relays task worker responses back to AppFabric and updates the worker's lease from each
  * response.
  */
-class TaskWorkerManagerBackendHandler extends ChannelInboundHandlerAdapter {
+public class TaskWorkerManagerBackendHandler extends ChannelInboundHandlerAdapter {
 
   private static final Logger LOG = LoggerFactory.getLogger(TaskWorkerManagerBackendHandler.class);
 
@@ -46,11 +46,19 @@ class TaskWorkerManagerBackendHandler extends ChannelInboundHandlerAdapter {
   /** The namespace of the request sent to the worker on this connection. */
   private final String requestNamespace;
 
-  private boolean decremented = false;
+  private boolean decremented;
   /** Set once the frontend owns the reply (a 503) and the caller connection's close. */
-  private boolean answeredByFrontend = false;
+  private boolean answeredByFrontend;
 
-  TaskWorkerManagerBackendHandler(Channel clientChannel, TaskWorkerLeaseManager leaseManager,
+  /**
+   * Creates the handler for one worker connection.
+   *
+   * @param clientChannel the caller's connection to relay responses to
+   * @param leaseManager the lease table to update from each response
+   * @param targetWorkerAddress the worker's host:port, as the lease table knows it
+   * @param requestNamespace the namespace of the request sent on this connection
+   */
+  public TaskWorkerManagerBackendHandler(Channel clientChannel, TaskWorkerLeaseManager leaseManager,
       String targetWorkerAddress, String requestNamespace) {
     this.clientChannel = clientChannel;
     this.leaseManager = leaseManager;

@@ -575,9 +575,6 @@ public final class Constants {
     public static final String BOSS_THREADS = "task.worker.manager.boss.threads";
     public static final String WORKER_THREADS = "task.worker.manager.worker.threads";
 
-    // Answered by the manager itself; the launcher uses it as the readiness probe.
-    public static final String PING_PATH = "/ping";
-
     // Internal HTTP headers exchanged between App Fabric, the manager, and task workers.
     public static final String HEADER_CDAP_NAMESPACE = "X-CDAP-Namespace";
     public static final String HEADER_LEASED_NAMESPACE = "X-CDAP-Leased-Namespace";
