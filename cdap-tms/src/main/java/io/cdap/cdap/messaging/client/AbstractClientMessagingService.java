@@ -529,21 +529,21 @@ public abstract class AbstractClientMessagingService implements MessagingService
    */
   private static <T> T executeWithoutUserDetails(Retries.Callable<T, IOException> callable)
       throws IOException {
-    String oldUserId = SecurityRequestContext.getUserId();
-    Credential oldUserCredential = SecurityRequestContext.getUserCredential();
-    String oldUserIp = SecurityRequestContext.getUserIp();
+    String userId = SecurityRequestContext.getUserId();
+    Credential userCredential = SecurityRequestContext.getUserCredential();
+    String userIp = SecurityRequestContext.getUserIp();
     SecurityRequestContext.resetUserDetails();
     try {
       return callable.call();
     } finally {
-      if (oldUserId != null) {
-        SecurityRequestContext.setUserId(oldUserId);
+      if (userId != null) {
+        SecurityRequestContext.setUserId(userId);
       }
-      if (oldUserCredential != null) {
-        SecurityRequestContext.setUserCredential(oldUserCredential);
+      if (userCredential != null) {
+        SecurityRequestContext.setUserCredential(userCredential);
       }
-      if (oldUserIp != null) {
-        SecurityRequestContext.setUserIp(oldUserIp);
+      if (userIp != null) {
+        SecurityRequestContext.setUserIp(userIp);
       }
     }
   }

@@ -37,9 +37,9 @@ import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.proto.security.Principal;
 import io.cdap.cdap.security.auth.context.WorkerAuthenticationContext;
 import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
+import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
-import io.cdap.cdap.security.spi.authorization.NoOpAccessController;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.BodyConsumer;
 import io.cdap.http.HttpResponder;
@@ -101,9 +101,10 @@ public final class StoreHandler extends AbstractHttpHandler {
     this.bufferSize =
         cConf.getInt(Constants.MessagingSystem.HTTP_SERVER_MAX_REQUEST_SIZE_MB) * 1024 * 1024;
     this.messagingService = messagingService;
-    this.internalAuthEnabled = cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED);
+    this.internalAuthEnabled = SecurityUtil.isInternalAuthEnabled(cConf);
     this.workerPublishTopics = MessagingServiceUtils
-        .getSystemTopics(cConf, Constants.MessagingSystem.WORKER_PUBLISH_TOPICS, true)
+        .getSystemTopics(
+            cConf.getTrimmedStringCollection(Constants.SystemWorker.MESSAGING_TOPICS), true)
         .stream()
         .map(TopicId::getTopic)
         .collect(ImmutableSet.toImmutableSet());
@@ -118,7 +119,7 @@ public final class StoreHandler extends AbstractHttpHandler {
   public BodyConsumer publish(HttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace,
       @PathParam("topic") String topic) throws Exception {
-    if (!isWorkerPlaceholderPublish(namespace, topic)) {
+    if (!isAllowedWorkerPublish(namespace, topic)) {
       MessagingServiceUtils.enforceInternalAuth(
           internalAuthEnabled, internalAccessEnforcer, authenticationContext);
     }
@@ -194,8 +195,8 @@ public final class StoreHandler extends AbstractHttpHandler {
     responder.sendStatus(HttpResponseStatus.OK);
   }
 
-  private boolean isWorkerPlaceholderPublish(String namespace, String topic) {
-    if (!internalAuthEnabled || internalAccessEnforcer instanceof NoOpAccessController) {
+  private boolean isAllowedWorkerPublish(String namespace, String topic) {
+    if (!internalAuthEnabled) {
       return false;
     }
     if (!NamespaceId.SYSTEM.getNamespace().equals(namespace)

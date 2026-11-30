@@ -36,6 +36,7 @@ import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -63,6 +64,8 @@ public final class MessagingServiceUtils {
   public static void enforceInternalAuth(boolean internalAuthEnabled,
       AccessEnforcer internalAccessEnforcer,
       AuthenticationContext authenticationContext) throws UnauthorizedException {
+    // Local/in-process TMS (e.g. Dataproc DefaultRuntimeJob, local preview) can inherit
+    // internalAuthEnabled=true in cConf while binding NoOpAccessController.
     if (!internalAuthEnabled || internalAccessEnforcer instanceof NoOpAccessController) {
       return;
     }
@@ -103,23 +106,24 @@ public final class MessagingServiceUtils {
    *     invalid topic being configured
    */
   public static Set<TopicId> getSystemTopics(CConfiguration cConf, boolean ignoreInvalidTopic) {
-    return getSystemTopics(cConf, Constants.MessagingSystem.SYSTEM_TOPICS, ignoreInvalidTopic);
+    return getSystemTopics(
+        cConf.getTrimmedStringCollection(Constants.MessagingSystem.SYSTEM_TOPICS),
+        ignoreInvalidTopic);
   }
 
   /**
-   * Returns a set of system {@link TopicId} as configured in the given {@code cConf} property.
+   * Returns a set of system {@link TopicId} parsed from the given topic specifications.
    *
-   * @param cConf the configuration to read from
-   * @param property the configuration key containing the comma-separated topic specs
+   * @param topics collection of topic names or {@code prefix:count} specs
    * @param ignoreInvalidTopic if {@code true}, invalid topics will be ignored; otherwise
    *     exception will be raised
    * @return a set of valid system {@link TopicId}
    */
-  public static Set<TopicId> getSystemTopics(CConfiguration cConf, String property,
+  public static Set<TopicId> getSystemTopics(Collection<String> topics,
       boolean ignoreInvalidTopic) {
     Set<TopicId> systemTopics = new LinkedHashSet<>();
 
-    for (String topic : cConf.getTrimmedStringCollection(property)) {
+    for (String topic : topics) {
       int idx = topic.lastIndexOf(':');
       if (idx < 0) {
         try {
@@ -152,12 +156,12 @@ public final class MessagingServiceUtils {
         }
 
         // Add it to a list first before adding to the result set to avoid any potential partial result.
-        List<TopicId> topics = new ArrayList<>(totalTopicCount);
+        List<TopicId> expandedTopics = new ArrayList<>(totalTopicCount);
         String topicPrefix = topic.substring(0, idx);
         for (int i = 0; i < totalTopicCount; i++) {
-          topics.add(NamespaceId.SYSTEM.topic(topicPrefix + i));
+          expandedTopics.add(NamespaceId.SYSTEM.topic(topicPrefix + i));
         }
-        systemTopics.addAll(topics);
+        systemTopics.addAll(expandedTopics);
       } catch (NumberFormatException e) {
         if (ignoreInvalidTopic) {
           LOG.warn(
