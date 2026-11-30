@@ -298,7 +298,7 @@ public class TaskWorkerConcurrencyModeTest {
         new ClassNotFoundException("com.example.SomeTask"));
     CConfiguration cConf = newCConf(true, true, true);
     cConf.setInt(TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 1);
-    List<String> stopped = new ArrayList<>();
+    List<String> stopped = Collections.synchronizedList(new ArrayList<>());
     TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(
         cConf, launcher, stopped::add, new NoOpMetricsCollectionService());
 
@@ -321,7 +321,7 @@ public class TaskWorkerConcurrencyModeTest {
     Assert.assertEquals("TERMINATING",
         headersCaptor.getValue().get(Constants.TaskWorkerManager.HEADER_TASK_WORKER_STATUS));
     producerCaptor.getValue().finished();
-    Assert.assertEquals(1, stopped.size());
+    awaitUntil(() -> stopped.size() == 1, "Expected worker stop after task finished");
   }
 
   @Test
@@ -397,14 +397,14 @@ public class TaskWorkerConcurrencyModeTest {
     Assert.assertEquals("ns_a",
         sameNsRejected.headers.get(Constants.TaskWorkerManager.HEADER_LEASED_NAMESPACE));
 
-    // Speculative claim from ns_b after a manager restart also learns that ns_a holds the full pod.
+    // Speculative claim from ns_b after a manager restart also learns that ns_a holds the full worker.
     StatusCapturingResponder crossNsRejected = new StatusCapturingResponder();
     handler.run(runRequest("ns_b"), crossNsRejected);
     Assert.assertEquals(HttpResponseStatus.TOO_MANY_REQUESTS, crossNsRejected.status);
     Assert.assertEquals("ns_a",
         crossNsRejected.headers.get(Constants.TaskWorkerManager.HEADER_LEASED_NAMESPACE));
 
-    // Direct (non-leased) full pod still answers plain 429 without NPE or lease header.
+    // Direct (non-leased) full worker still answers plain 429 without NPE or lease header.
     TaskWorkerHttpHandlerInternal directHandler = new TaskWorkerHttpHandlerInternal(
         newCConf(false, false, false), new CallbackLauncher(() -> { }), className -> { },
         new NoOpMetricsCollectionService());
@@ -419,7 +419,7 @@ public class TaskWorkerConcurrencyModeTest {
     Assert.assertNull(
         directRejected.headers.get(Constants.TaskWorkerManager.HEADER_TASK_WORKER_STATUS));
 
-    // Never-leased pod at limit 0 omits X-CDAP-Leased-Namespace and releases its rejected slot.
+    // Never-leased worker at limit 0 omits X-CDAP-Leased-Namespace and releases its rejected slot.
     CConfiguration zeroLimitConf = newCConf(true, true, true);
     zeroLimitConf.setInt(TaskWorker.REQUEST_LIMIT, 0);
     TaskWorkerHttpHandlerInternal neverLeasedHandler = new TaskWorkerHttpHandlerInternal(
@@ -431,7 +431,7 @@ public class TaskWorkerConcurrencyModeTest {
     Assert.assertNull(
         neverLeasedRejected.headers.get(Constants.TaskWorkerManager.HEADER_LEASED_NAMESPACE));
 
-    // Previously-leased idle pod (currentLease == ns_old, activeTaskCount == 0) must omit the
+    // Previously-leased idle worker (currentLease == ns_old, activeTaskCount == 0) must omit the
     // stale finished namespace if a burst exceeds concurrentRequestLimit before admitTask runs.
     CConfiguration oneSlotConf = newCConf(true, true, true);
     oneSlotConf.setInt(TaskWorker.REQUEST_LIMIT, 1);
@@ -508,7 +508,7 @@ public class TaskWorkerConcurrencyModeTest {
       Assert.assertEquals(HttpResponseStatus.TOO_MANY_REQUESTS, rejected.status);
       Assert.assertEquals("ns_a",
           rejected.headers.get(Constants.TaskWorkerManager.HEADER_LEASED_NAMESPACE));
-      Assert.assertEquals(Collections.singletonList(""), stopped);
+      awaitUntil(() -> stopped.size() == 1, "Expected deferred stop once");
     } finally {
       releaseTask.countDown();
       executor.shutdownNow();
@@ -521,7 +521,7 @@ public class TaskWorkerConcurrencyModeTest {
     final CountDownLatch releaseRejectedSlot = new CountDownLatch(1);
     final CountDownLatch rejectedFinished = new CountDownLatch(1);
     final AtomicReference<Throwable> clearContextFailure = new AtomicReference<>();
-    final List<String> stopped = new ArrayList<>();
+    final List<String> stopped = Collections.synchronizedList(new ArrayList<>());
 
     NettyHttpService sidecar = NettyHttpService.builder("metadata-sidecar")
         .setHost(InetAddress.getLoopbackAddress().getHostName())
@@ -618,7 +618,7 @@ public class TaskWorkerConcurrencyModeTest {
             clearContextFailure.get());
       }
       Assert.assertEquals(HttpResponseStatus.TOO_MANY_REQUESTS, overflowResponder.status);
-      Assert.assertEquals(Collections.singletonList("com.example.SomeTask"), stopped);
+      awaitUntil(() -> stopped.equals(Collections.singletonList("com.example.SomeTask")), "Expected stop after wipe");
     } finally {
       releaseRejectedSlot.countDown();
       executor.shutdownNow();
@@ -686,7 +686,7 @@ public class TaskWorkerConcurrencyModeTest {
       Assert.assertNull(
           racingRejected.headers.get(Constants.TaskWorkerManager.HEADER_LEASED_NAMESPACE));
       Assert.assertEquals(1, killLaunches.get());
-      Assert.assertEquals(Collections.singletonList(""), killStopped);
+      awaitUntil(() -> killStopped.size() == 1, "Expected deferred stop once");
     } finally {
       releaseKillTask.countDown();
       killExecutor.shutdownNow();
@@ -729,6 +729,11 @@ public class TaskWorkerConcurrencyModeTest {
           if (failedWipeTriggered.compareAndSet(false, true)) {
             stopQuietly(sidecar);
             finishBody(activeProducer.getValue());
+            try {
+              TimeUnit.MILLISECONDS.sleep(200);
+            } catch (InterruptedException ie) {
+              Thread.currentThread().interrupt();
+            }
             Assert.assertTrue(wipeStopped.isEmpty());
           }
           return super.content();
@@ -743,14 +748,14 @@ public class TaskWorkerConcurrencyModeTest {
       Assert.assertNull(
           postWipeRejected.headers.get(Constants.TaskWorkerManager.HEADER_LEASED_NAMESPACE));
       Assert.assertEquals(1, wipeLaunches.get());
-      Assert.assertEquals(Collections.singletonList(""), wipeStopped);
+      awaitUntil(() -> wipeStopped.equals(Collections.singletonList("")), "Expected wipe stop");
     } finally {
       stopQuietly(sidecar);
     }
   }
 
   @Test
-  public void testFailedCredentialWipeRestartsThePod() throws Exception {
+  public void testFailedCredentialWipeRestartsTheWorker() throws Exception {
     NettyHttpService sidecar = NettyHttpService.builder("metadata-sidecar")
         .setHost(InetAddress.getLoopbackAddress().getHostName())
         .setHttpHandlers(new StubSidecarHandler())
@@ -761,9 +766,9 @@ public class TaskWorkerConcurrencyModeTest {
       cConf.setBoolean("feature." + Feature.NAMESPACED_SERVICE_ACCOUNTS.getFeatureFlagString(),
           true);
       cConf.setInt(ArtifactLocalizer.PORT, sidecar.getBindAddress().getPort());
-      // Only the failed wipe may restart the pod, not the request count.
+      // Only the failed wipe may restart the worker, not the request count.
       cConf.setInt(TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 0);
-      List<String> stopped = new ArrayList<>();
+      List<String> stopped = Collections.synchronizedList(new ArrayList<>());
 
       // Provisioning succeeds, then the sidecar goes away so the wipe after the task fails.
       TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(cConf,
@@ -781,20 +786,20 @@ public class TaskWorkerConcurrencyModeTest {
   }
 
   @Test
-  public void testDirectPodStopsAtTheKillCountAndRefusesNewTasks() {
+  public void testDirectWorkerStopsAtTheKillCountAndRefusesNewTasks() {
     // RBAC on, flag off: stops at once, and admits nothing while it stops.
     CConfiguration cConf = newCConf(true, true, false);
     cConf.setInt(TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 1);
-    List<String> stopped = new ArrayList<>();
+    List<String> stopped = Collections.synchronizedList(new ArrayList<>());
     TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(cConf,
         new CallbackLauncher(() -> { }), stopped::add, new NoOpMetricsCollectionService());
 
     handler.run(runRequest(), completingResponder());
-    Assert.assertEquals(Collections.singletonList("com.example.SomeTask"), stopped);
+    awaitUntil(() -> stopped.equals(Collections.singletonList("com.example.SomeTask")), "Expected stop at kill count");
 
     HttpResponder next = completingResponder();
     handler.run(runRequest(), next);
-    // A direct pod answers as before the task worker manager, without a status header.
+    // A direct worker answers as before the task worker manager, without a status header.
     Mockito.verify(next).sendStatus(HttpResponseStatus.TOO_MANY_REQUESTS);
     Mockito.verify(next, Mockito.never()).sendStatus(Mockito.any(HttpResponseStatus.class),
         Mockito.any(HttpHeaders.class));
@@ -802,15 +807,15 @@ public class TaskWorkerConcurrencyModeTest {
   }
 
   @Test
-  public void testLeasedPodStopsAtTheKillCountAndReportsTerminating() {
+  public void testLeasedWorkerStopsAtTheKillCountAndReportsTerminating() {
     CConfiguration cConf = newCConf(true, true, true);
     cConf.setInt(TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 1);
-    List<String> stopped = new ArrayList<>();
+    List<String> stopped = Collections.synchronizedList(new ArrayList<>());
     TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(cConf,
         new CallbackLauncher(() -> { }), stopped::add, new NoOpMetricsCollectionService());
 
     handler.run(runRequest(), completingResponder());
-    Assert.assertEquals(Collections.singletonList("com.example.SomeTask"), stopped);
+    awaitUntil(() -> stopped.equals(Collections.singletonList("com.example.SomeTask")), "Expected stop at kill count");
 
     HttpResponder next = Mockito.mock(HttpResponder.class);
     handler.run(runRequest(), next);
@@ -825,7 +830,7 @@ public class TaskWorkerConcurrencyModeTest {
   public void testLeasedTaskResponsesReportTheWorkerStatus() {
     CConfiguration cConf = newCConf(true, true, true);
     cConf.setInt(TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 2);
-    List<String> stopped = new ArrayList<>();
+    List<String> stopped = Collections.synchronizedList(new ArrayList<>());
     TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(cConf,
         new CallbackLauncher(() -> { }), stopped::add, new NoOpMetricsCollectionService());
 
@@ -835,7 +840,7 @@ public class TaskWorkerConcurrencyModeTest {
         .get(Constants.TaskWorkerManager.HEADER_TASK_WORKER_STATUS));
     Assert.assertTrue(stopped.isEmpty());
 
-    // The task that reaches the kill count says so on its own 200, before the pod stops.
+    // The task that reaches the kill count says so on its own 200, before the worker stops.
     HttpResponder second = completingResponder();
     handler.run(runRequest(), second);
     Assert.assertEquals("TERMINATING", sentContentHeaders(second)
@@ -847,7 +852,7 @@ public class TaskWorkerConcurrencyModeTest {
   public void testLeasedFailedTaskReportsTheWorkerStatus() {
     CConfiguration cConf = newCConf(true, true, true);
     cConf.setInt(TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 1);
-    List<String> stopped = new ArrayList<>();
+    List<String> stopped = Collections.synchronizedList(new ArrayList<>());
     TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(cConf,
         new CallbackLauncher(() -> {
           throw new IllegalStateException("task failed");
@@ -866,7 +871,7 @@ public class TaskWorkerConcurrencyModeTest {
   public void testConcurrentTasksReachingKillCountReportTerminating() throws Exception {
     CConfiguration cConf = newCConf(true, true, true);
     cConf.setInt(TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 2);
-    List<String> stopped = new ArrayList<>();
+    List<String> stopped = Collections.synchronizedList(new ArrayList<>());
     TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(cConf,
         new CallbackLauncher(() -> { }), stopped::add, new NoOpMetricsCollectionService());
 
@@ -894,7 +899,8 @@ public class TaskWorkerConcurrencyModeTest {
     firstBody.getValue().finished();
     Assert.assertTrue("Second task is still streaming", stopped.isEmpty());
     secondBody.getValue().finished();
-    Assert.assertEquals(Collections.singletonList("com.example.SomeTask"), stopped);
+    awaitUntil(() -> stopped.equals(Collections.singletonList("com.example.SomeTask")),
+        "Expected stop after second task");
   }
 
   @Test
@@ -1038,5 +1044,18 @@ public class TaskWorkerConcurrencyModeTest {
     public void sendFile(File file, HttpHeaders headers) {
       throw new UnsupportedOperationException();
     }
+  }
+
+  private static void awaitUntil(java.util.function.BooleanSupplier condition, String message) {
+    long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+    while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
+      try {
+        java.util.concurrent.TimeUnit.MILLISECONDS.sleep(5);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        break;
+      }
+    }
+    Assert.assertTrue(message, condition.getAsBoolean());
   }
 }

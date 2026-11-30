@@ -163,7 +163,26 @@ public class TaskWorkerFailureHandlingTest {
   }
 
   @Test
-  public void testRepeatedErrorsDoNotWedgeThePod() {
+  public void testFailedCleanupDoesNotHideTheOriginalError() {
+    CConfiguration cConf = newCConf(true);
+    // One task reaches the kill count, so releasing its slot stops the worker.
+    cConf.setInt(TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 1);
+    TaskWorkerHttpHandlerInternal handler = newHandler(cConf,
+        TaskWorkerFailureHandlingTest::throwError, className -> {
+          throw new IllegalStateException("simulated stop failure");
+        });
+
+    try {
+      handler.run(runRequest(), Mockito.mock(HttpResponder.class));
+      Assert.fail("Expected the Error to propagate");
+    } catch (NoClassDefFoundError expected) {
+      Assert.assertEquals(1, expected.getSuppressed().length);
+      Assert.assertTrue(expected.getSuppressed()[0] instanceof IllegalStateException);
+    }
+  }
+
+  @Test
+  public void testRepeatedErrorsDoNotWedgeTheWorker() {
     AtomicBoolean shouldThrow = new AtomicBoolean(true);
     TaskWorkerHttpHandlerInternal handler = newHandler(() -> {
       if (shouldThrow.get()) {
@@ -236,7 +255,7 @@ public class TaskWorkerFailureHandlingTest {
     NettyHttpService sidecar = startSidecar();
     try {
       CConfiguration cConf = sidecarCConf(newCConf(false), sidecar);
-      List<String> stopped = new ArrayList<>();
+      List<String> stopped = Collections.synchronizedList(new ArrayList<>());
       // Provisioning succeeds, then the sidecar goes away so the wipe after the task fails.
       TaskWorkerHttpHandlerInternal handler = newHandler(cConf, () -> {
         stopQuietly(sidecar);
@@ -261,25 +280,25 @@ public class TaskWorkerFailureHandlingTest {
   public void testTaskThatThrowsCountsTowardTheRestart() {
     CConfiguration cConf = newCConf(true);
     cConf.setInt(TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 1);
-    List<String> stopped = new ArrayList<>();
+    List<String> stopped = Collections.synchronizedList(new ArrayList<>());
     TaskWorkerHttpHandlerInternal handler = newHandler(cConf, () -> {
       throw new IllegalStateException("simulated task failure");
     }, stopped::add);
 
     handler.run(runRequest(), Mockito.mock(HttpResponder.class));
 
-    Assert.assertEquals("User code may have run, so isolation must restart the pod",
+    Assert.assertEquals("User code may have run, so isolation must restart the worker",
         Collections.singletonList(TASK_CLASS), stopped);
   }
 
   @Test
-  public void testFailedCredentialWipeRestartsThePod() throws Exception {
+  public void testFailedCredentialWipeRestartsTheWorker() throws Exception {
     // The wipe runs after a failed task's completion, which has already checked the restart flag,
-    // so the wipe failure has to stop the pod itself.
+    // so the wipe failure has to stop the worker itself.
     NettyHttpService sidecar = startSidecar();
     try {
       CConfiguration cConf = sidecarCConf(newCConf(true), sidecar);
-      List<String> stopped = new ArrayList<>();
+      List<String> stopped = Collections.synchronizedList(new ArrayList<>());
       // Provisioning succeeds, then the sidecar goes away so the wipe after the task fails.
       TaskWorkerHttpHandlerInternal handler = newHandler(cConf, () -> {
         stopQuietly(sidecar);
@@ -304,7 +323,7 @@ public class TaskWorkerFailureHandlingTest {
     NettyHttpService sidecar = startSidecar();
     try {
       CConfiguration cConf = sidecarCConf(newCConf(false), sidecar);
-      List<String> stopped = new ArrayList<>();
+      List<String> stopped = Collections.synchronizedList(new ArrayList<>());
       AtomicInteger launches = new AtomicInteger();
       // The first task succeeds and keeps its slot until its response is sent. The second loses
       // the sidecar mid-task, so its wipe fails while the first is still holding a slot.
@@ -328,8 +347,8 @@ public class TaskWorkerFailureHandlingTest {
 
       producer.getValue().finished();
 
-      Assert.assertEquals("The last running task must stop the pod once it finishes",
-          Collections.singletonList(TASK_CLASS), stopped);
+      awaitUntil(() -> stopped.equals(Collections.singletonList(TASK_CLASS)),
+          "The last running task must stop the worker once it finishes");
     } finally {
       stopQuietly(sidecar);
     }
@@ -412,12 +431,12 @@ public class TaskWorkerFailureHandlingTest {
   }
 
   @Test
-  public void testNon200FromClearContextOnWipeRestartsPod() throws Exception {
+  public void testNon200FromClearContextOnWipeRestartsWorker() throws Exception {
     RecordingSidecarHandler sidecarHandler = new RecordingSidecarHandler();
     NettyHttpService sidecar = startSidecar(sidecarHandler);
     try {
-      // 1. Leased pod: provision succeeds, then /clear-context answers 503 when the lease ends.
-      List<String> leasedStopped = new ArrayList<>();
+      // 1. Leased worker: provision succeeds, then /clear-context answers 503 when the lease ends.
+      List<String> leasedStopped = Collections.synchronizedList(new ArrayList<>());
       TaskWorkerHttpHandlerInternal leased =
           newHandler(leasedSidecarCConf(sidecar), () -> { }, leasedStopped::add);
       HttpResponder first = Mockito.mock(HttpResponder.class);
@@ -428,9 +447,10 @@ public class TaskWorkerFailureHandlingTest {
 
       sidecarHandler.clearContextStatus = HttpResponseStatus.SERVICE_UNAVAILABLE;
       producer.getValue().finished();
-      Assert.assertEquals(Collections.singletonList(TASK_CLASS), leasedStopped);
+      awaitUntil(() -> leasedStopped.equals(Collections.singletonList(TASK_CLASS)),
+          "Expected worker stop after 503 on clear-context");
 
-      // 2. Unleased pod: task throws, then /clear-context answers 503 during finally wipe.
+      // 2. Unleased worker: task throws, then /clear-context answers 503 during finally wipe.
       List<String> unleasedStopped = new ArrayList<>();
       TaskWorkerHttpHandlerInternal unleased = newHandler(sidecarCConf(newCConf(true), sidecar),
           () -> {
@@ -444,10 +464,10 @@ public class TaskWorkerFailureHandlingTest {
   }
 
   @Test
-  public void testMissingTaskClassOnUnleasedPodDoesNotRestartAtKillCountOne() {
+  public void testMissingTaskClassOnUnleasedWorkerDoesNotRestartAtKillCountOne() {
     CConfiguration cConf = newCConf(true);
     cConf.setInt(TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 1);
-    List<String> stopped = new ArrayList<>();
+    List<String> stopped = Collections.synchronizedList(new ArrayList<>());
     RunnableTaskLauncher missingClassLauncher =
         Mockito.mock(RunnableTaskLauncher.class, invocation -> {
           throw new ClassNotFoundException(TASK_CLASS);
@@ -545,7 +565,7 @@ public class TaskWorkerFailureHandlingTest {
     leasedConf.setBoolean(
         "feature." + Feature.TASK_WORKER_MANAGER.getFeatureFlagString(), true);
     leasedConf.setInt(TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 0);
-    List<String> stopped = new ArrayList<>();
+    List<String> stopped = Collections.synchronizedList(new ArrayList<>());
     TaskWorkerHttpHandlerInternal leasedHandler = newHandler(leasedConf, () -> { }, stopped::add);
 
     leasedHandler.run(runRequest("ns1"), Mockito.mock(HttpResponder.class));
@@ -591,7 +611,7 @@ public class TaskWorkerFailureHandlingTest {
     NettyHttpService sidecar = startSidecar();
     try {
       CConfiguration cConf = sidecarCConf(newCConf(false), sidecar);
-      List<String> stopped = new ArrayList<>();
+      List<String> stopped = Collections.synchronizedList(new ArrayList<>());
       AtomicInteger launches = new AtomicInteger();
       TaskWorkerHttpHandlerInternal[] handlerRef = new TaskWorkerHttpHandlerInternal[1];
       // Two overlapping tasks are in flight when the sidecar dies, so the outer task reaches
@@ -660,8 +680,14 @@ public class TaskWorkerFailureHandlingTest {
 
       // Finishing task 1 releases the lease and all slots cleanly.
       producerCaptor.getValue().finished();
+      awaitUntil(() -> sidecarHandler.calls.stream().filter(CLEAR_CONTEXT::equals).count() >= 2,
+          "Expected async clear-context after task finished");
       sidecarHandler.setContextStatus = HttpResponseStatus.OK;
-      assertAvailableSlots(handler, "ns_other", REQUEST_LIMIT);
+      // The sidecar records the wipe before the worker has finished releasing the lease and slot,
+      // so wait for the worker to take a new task before counting its free slots.
+      BodyProducer nextTask = admitOnceIdle(handler, "ns_other");
+      assertAvailableSlots(handler, "ns_other", REQUEST_LIMIT - 1);
+      nextTask.finished();
     } finally {
       stopQuietly(sidecar);
     }
@@ -785,7 +811,36 @@ public class TaskWorkerFailureHandlingTest {
   }
 
   @Test
-  public void testFailedRestoreAfterRefusedUserRestartsPod() throws Exception {
+  public void testNullCredentialCannotJoinAuthenticatedLease() throws Exception {
+    RecordingSidecarHandler sidecarHandler = new RecordingSidecarHandler();
+    NettyHttpService sidecar = startSidecar(sidecarHandler);
+    try {
+      AtomicInteger launches = new AtomicInteger();
+      TaskWorkerHttpHandlerInternal handler =
+          newHandler(leasedSidecarCConf(sidecar), launches::incrementAndGet, className -> { });
+
+      BodyProducer alice = admitAs(handler, "alice", "alice-token");
+
+      // A task with no user credential must not silently join Alice's authenticated lease.
+      SecurityRequestContext.setUserId(null);
+      SecurityRequestContext.setUserCredential(null);
+      HttpResponder responder = Mockito.mock(HttpResponder.class);
+      handler.run(runRequest("ns1"), responder);
+      Mockito.verify(responder).sendString(Mockito.eq(HttpResponseStatus.INTERNAL_SERVER_ERROR),
+          Mockito.anyString(), Mockito.any(HttpHeaders.class));
+
+      Assert.assertEquals("Unauthenticated request must not launch", 1, launches.get());
+      Assert.assertEquals("Alice's context stays untouched", "alice",
+          sidecarHandler.lastContextUser());
+
+      alice.finished();
+    } finally {
+      stopQuietly(sidecar);
+    }
+  }
+
+  @Test
+  public void testFailedRestoreAfterRefusedUserRestartsWorker() throws Exception {
     RecordingSidecarHandler sidecarHandler = new RecordingSidecarHandler();
     NettyHttpService sidecar = startSidecar(sidecarHandler);
     try {
@@ -805,7 +860,7 @@ public class TaskWorkerFailureHandlingTest {
           Mockito.anyString(), Mockito.any(HttpHeaders.class));
       Assert.assertEquals(1, launches.get());
 
-      // The sidecar may still hold Bob, so the pod takes no more work.
+      // The sidecar may still hold Bob, so the worker takes no more work.
       HttpResponder next = runAs(handler, "alice", "alice-token");
       ArgumentCaptor<HttpHeaders> headers = ArgumentCaptor.forClass(HttpHeaders.class);
       Mockito.verify(next).sendStatus(Mockito.eq(HttpResponseStatus.TOO_MANY_REQUESTS),
@@ -815,7 +870,7 @@ public class TaskWorkerFailureHandlingTest {
       Assert.assertEquals("Alice's task is still running", 0, stops.get());
 
       alice.finished();
-      Assert.assertEquals("The pod stops once Alice's task finishes", 1, stops.get());
+      awaitUntil(() -> stops.get() == 1, "The worker stops once Alice's task finishes");
     } finally {
       stopQuietly(sidecar);
     }
@@ -866,7 +921,7 @@ public class TaskWorkerFailureHandlingTest {
     return cConf;
   }
 
-  /** A worker that leases its pod to one namespace and provisions its credential in the sidecar. */
+  /** A worker that leases itself to one namespace and provisions its credential in the sidecar. */
   private static CConfiguration leasedSidecarCConf(NettyHttpService sidecar) {
     CConfiguration cConf = sidecarCConf(newCConf(false), sidecar);
     cConf.setBoolean("feature." + Feature.TASK_WORKER_MANAGER.getFeatureFlagString(), true);
@@ -956,5 +1011,42 @@ public class TaskWorkerFailureHandlingTest {
     private String lastContextUser() {
       return contexts.get(contexts.size() - 1).getUserId();
     }
+  }
+
+  /**
+   * Admits one task for {@code namespace} and returns it still in flight, retrying while the
+   * worker finishes releasing its previous lease on the completion thread.
+   */
+  private static BodyProducer admitOnceIdle(TaskWorkerHttpHandlerInternal handler,
+      String namespace) throws InterruptedException {
+    long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+    while (true) {
+      HttpResponder responder = Mockito.mock(HttpResponder.class);
+      handler.run(runRequest(namespace), responder);
+      ArgumentCaptor<BodyProducer> producer = ArgumentCaptor.forClass(BodyProducer.class);
+      try {
+        Mockito.verify(responder).sendContent(
+            Mockito.eq(HttpResponseStatus.OK), producer.capture(), Mockito.any(HttpHeaders.class));
+        return producer.getValue();
+      } catch (AssertionError notAdmittedYet) {
+        if (System.nanoTime() >= deadline) {
+          throw notAdmittedYet;
+        }
+        java.util.concurrent.TimeUnit.MILLISECONDS.sleep(5);
+      }
+    }
+  }
+
+  private static void awaitUntil(java.util.function.BooleanSupplier condition, String message) {
+    long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+    while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
+      try {
+        java.util.concurrent.TimeUnit.MILLISECONDS.sleep(5);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        break;
+      }
+    }
+    Assert.assertTrue(message, condition.getAsBoolean());
   }
 }

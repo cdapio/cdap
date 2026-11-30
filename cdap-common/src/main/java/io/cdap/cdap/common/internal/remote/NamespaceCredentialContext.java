@@ -19,14 +19,14 @@ package io.cdap.cdap.common.internal.remote;
 import io.cdap.cdap.proto.id.NamespaceId;
 
 /**
- * The single namespaced credential a task worker pod runs as, held by its metadata sidecar. An
+ * The single namespaced credential a task worker runs as, held by its metadata sidecar. An
  * interface so {@link StickyLeaseManager} can be tested without a sidecar.
  */
-interface NamespaceCredentialContext {
+public interface NamespaceCredentialContext {
 
   /**
-   * Makes the pod authenticate as the given namespace. Called under the lease manager's lock when
-   * the pod goes from idle to busy.
+   * Makes the worker authenticate as the given namespace. Called exclusively while the lease
+   * manager is transitioning from idle to active, outside the lease manager's monitor.
    *
    * @throws RuntimeException if provisioning fails; the task must then not run
    */
@@ -34,16 +34,17 @@ interface NamespaceCredentialContext {
 
   /**
    * Refreshes the caller's authentication context for an already-leased namespace without clearing
-   * cached namespace tokens. Called under the lease manager's lock when a task joins an active
-   * lease.
+   * cached namespace tokens. Called outside the lease manager's monitor when a task joins an
+   * active lease.
    *
    * @throws RuntimeException if refreshing fails; the task must then not run
    */
   void refresh(NamespaceId namespace);
 
   /**
-   * Removes the credential. Called under the lease manager's lock when the pod goes idle. Must not
-   * throw; an implementation that can't wipe must stop the pod from taking more work.
+   * Removes the credential. Called exclusively while the lease manager is transitioning from
+   * active to idle, outside the lease manager's monitor. Must not throw; an implementation that
+   * can't wipe must stop the worker from taking more work.
    */
   void wipe();
 }

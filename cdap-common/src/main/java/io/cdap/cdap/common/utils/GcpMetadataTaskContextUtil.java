@@ -29,6 +29,7 @@ import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.security.GcpMetadataTaskContext;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.common.http.HttpRequest;
+import io.cdap.common.http.HttpRequestConfig;
 import io.cdap.common.http.HttpRequests;
 import io.cdap.common.http.HttpResponse;
 import java.io.IOException;
@@ -52,6 +53,12 @@ public final class GcpMetadataTaskContextUtil {
   // Served by GcpMetadataHttpHandlerInternal in the sidecar, the same path GCE clients call.
   private static final String SIDECAR_TOKEN_PATH =
       "/computeMetadata/v1/instance/service-accounts/default/token";
+  // Bounded timeouts prevent a hung sidecar or App Fabric call from stalling task admission or
+  // cleanup indefinitely.
+  private static final HttpRequestConfig SIDECAR_HTTP_CONFIG =
+      new HttpRequestConfig(5000, 5000, false);
+  private static final HttpRequestConfig VERIFY_TOKEN_HTTP_CONFIG =
+      new HttpRequestConfig(5000, 10000, false);
 
   private static String getSidecarMetadataServiceEndpoint(CConfiguration cConf) {
     if (cConf.getInt(ArtifactLocalizer.PORT) < 0) {
@@ -70,16 +77,6 @@ public final class GcpMetadataTaskContextUtil {
   public static void setGcpMetadataTaskContext(NamespaceId namespaceId, CConfiguration cConf)
       throws IOException {
     setGcpMetadataTaskContext(newGcpMetadataTaskContext(namespaceId), cConf);
-  }
-
-  /**
-   * Returns the context for {@code namespaceId} as the caller of the current request, taken from
-   * {@link SecurityRequestContext}.
-   */
-  public static GcpMetadataTaskContext newGcpMetadataTaskContext(NamespaceId namespaceId) {
-    return new GcpMetadataTaskContext(namespaceId.getNamespace(),
-        SecurityRequestContext.getUserId(), SecurityRequestContext.getUserIp(),
-        SecurityRequestContext.getUserCredential());
   }
 
   /**
@@ -104,12 +101,22 @@ public final class GcpMetadataTaskContextUtil {
             .addHeader(HttpHeaders.CONTENT_TYPE, "application/json")
             .addHeader(METADATA_FLAVOR_HEADER_KEY, METADATA_FLAVOR_HEADER_VALUE)
             .build();
-    HttpResponse tokenResponse = HttpRequests.execute(httpRequest);
+    HttpResponse tokenResponse = HttpRequests.execute(httpRequest, SIDECAR_HTTP_CONFIG);
     int responseCode = tokenResponse.getResponseCode();
     LOG.debug("Set namespace '{}' response: {}", namespaceId.getNamespace(), responseCode);
     if (responseCode != HttpURLConnection.HTTP_OK) {
       throw new IOException("Setting the metadata sidecar context returned status " + responseCode);
     }
+  }
+
+  /**
+   * Returns the context for {@code namespaceId} as the caller of the current request, taken from
+   * {@link SecurityRequestContext}.
+   */
+  public static GcpMetadataTaskContext newGcpMetadataTaskContext(NamespaceId namespaceId) {
+    return new GcpMetadataTaskContext(namespaceId.getNamespace(),
+        SecurityRequestContext.getUserId(), SecurityRequestContext.getUserIp(),
+        SecurityRequestContext.getUserCredential());
   }
 
   /**
@@ -129,7 +136,7 @@ public final class GcpMetadataTaskContextUtil {
     HttpRequest httpRequest = HttpRequest.delete(new URL(clearContextEndpoint))
         .addHeader(METADATA_FLAVOR_HEADER_KEY, METADATA_FLAVOR_HEADER_VALUE)
         .build();
-    HttpResponse tokenResponse = HttpRequests.execute(httpRequest);
+    HttpResponse tokenResponse = HttpRequests.execute(httpRequest, SIDECAR_HTTP_CONFIG);
     int responseCode = tokenResponse.getResponseCode();
     LOG.debug("Clear context response: {}", responseCode);
     if (responseCode != HttpURLConnection.HTTP_OK) {
@@ -158,7 +165,7 @@ public final class GcpMetadataTaskContextUtil {
     HttpRequest httpRequest = HttpRequest.get(new URL(tokenEndpoint))
         .addHeader(METADATA_FLAVOR_HEADER_KEY, METADATA_FLAVOR_HEADER_VALUE)
         .build();
-    HttpResponse tokenResponse = HttpRequests.execute(httpRequest);
+    HttpResponse tokenResponse = HttpRequests.execute(httpRequest, VERIFY_TOKEN_HTTP_CONFIG);
     int responseCode = tokenResponse.getResponseCode();
     LOG.debug("Verify token access response: {}", responseCode);
     if (responseCode != HttpURLConnection.HTTP_OK) {

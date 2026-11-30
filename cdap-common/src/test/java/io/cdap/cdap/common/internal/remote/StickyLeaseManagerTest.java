@@ -25,7 +25,7 @@ import org.junit.Test;
 
 /**
  * Tests for {@link StickyLeaseManager}, especially that the credential is provisioned once per
- * burst of tasks and wiped when the pod goes idle.
+ * burst of tasks and wiped when the worker goes idle.
  */
 public class StickyLeaseManagerTest {
 
@@ -42,7 +42,7 @@ public class StickyLeaseManagerTest {
     @Override
     public void provision(NamespaceId namespace) {
       if (provisioningFails) {
-        // Nothing is recorded: a provision that threw did not happen as far as the pod is
+        // Nothing is recorded: a provision that threw did not happen as far as the worker is
         // concerned, and the tests assert exactly that.
         throw new IllegalStateException("metadata sidecar unreachable");
       }
@@ -63,7 +63,7 @@ public class StickyLeaseManagerTest {
     }
 
     private StickyLeaseManager newManager(int maxConcurrentTasks) {
-      return new StickyLeaseManager(maxConcurrentTasks, this);
+      return new StickyLeaseManager(maxConcurrentTasks, this, () -> false);
     }
   }
 
@@ -146,7 +146,7 @@ public class StickyLeaseManagerTest {
     manager.releaseTask(NS1);
     Assert.assertNull(manager.getActiveLease());
 
-    // The manager steals idle pods without consulting how long they have been idle, so the worker
+    // The manager steals idle workers without consulting how long they have been idle, so the worker
     // must hand one over on the same terms or it would reject traffic the manager keeps sending.
     Assert.assertEquals(AdmissionStatus.SUCCESS, manager.admitTask(NS2));
 
@@ -163,7 +163,7 @@ public class StickyLeaseManagerTest {
     manager.releaseTask(NS1);
     manager.admitTask(NS1);
 
-    // Going idle wiped the credential, so the pod genuinely has none to reuse even though the
+    // Going idle wiped the credential, so the worker genuinely has none to reuse even though the
     // lease still names the same namespace.
     Assert.assertEquals(java.util.Arrays.asList("set:ns1", "clear", "set:ns1"), sink.events);
     Assert.assertEquals(NS1, manager.getActiveLease());
@@ -190,8 +190,8 @@ public class StickyLeaseManagerTest {
     manager.releaseTask(NS1);
     manager.releaseTask(NS1);
 
-    // A negative count would let the pod admit more tasks than the limit allows, and would wipe
-    // the credential a second time underneath whoever claimed the pod next.
+    // A negative count would let the worker admit more tasks than the limit allows, and would wipe
+    // the credential a second time underneath whoever claimed the worker next.
     Assert.assertNull(manager.getActiveLease());
     Assert.assertEquals(java.util.Arrays.asList("set:ns1", "clear"), sink.events);
     Assert.assertEquals(AdmissionStatus.SUCCESS, manager.admitTask(NS1));
@@ -224,8 +224,8 @@ public class StickyLeaseManagerTest {
       // expected
     }
 
-    // Leaving the lease pointing at ns1 would advertise an identity the pod cannot actually
-    // present, and would block ns2 from a pod that is doing nothing.
+    // Leaving the lease pointing at ns1 would advertise an identity the worker cannot actually
+    // present, and would block ns2 from a worker that is doing nothing.
     Assert.assertNull(manager.getActiveLease());
   }
 
@@ -267,5 +267,114 @@ public class StickyLeaseManagerTest {
     manager.releaseTask(NS1);
     Assert.assertNull(manager.getActiveLease());
     Assert.assertEquals(java.util.Arrays.asList("set:ns1", "clear"), sink.events);
+  }
+
+  @Test
+  public void testTerminatingWorkerAdmitsNoTasks() {
+    RecordingCredentialSink sink = new RecordingCredentialSink();
+    java.util.concurrent.atomic.AtomicBoolean terminating =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    StickyLeaseManager manager = new StickyLeaseManager(10, sink, terminating::get);
+    Assert.assertEquals(AdmissionStatus.SUCCESS, manager.admitTask(NS1));
+
+    terminating.set(true);
+
+    Assert.assertEquals("A draining worker must not let another task join its lease",
+        AdmissionStatus.REJECTED_TERMINATING, manager.admitTask(NS1));
+    manager.releaseTask(NS1);
+    Assert.assertEquals("A draining worker must not provision a new lease once idle",
+        AdmissionStatus.REJECTED_TERMINATING, manager.admitTask(NS2));
+    Assert.assertEquals("Rejected tasks must not touch the credential",
+        java.util.Arrays.asList("set:ns1", "clear"), sink.events);
+  }
+
+  @Test
+  public void testConcurrentAdmissionDuringProvisioningRejectsWithoutBlocking() throws Exception {
+    java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+    java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+    StickyLeaseManager manager = new StickyLeaseManager(10, new NamespaceCredentialContext() {
+      @Override
+      public void provision(NamespaceId namespace) {
+        entered.countDown();
+        try {
+          release.await(10, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+
+      @Override
+      public void refresh(NamespaceId namespace) {
+      }
+
+      @Override
+      public void wipe() {
+      }
+    }, () -> false);
+
+    java.util.concurrent.ExecutorService executor =
+        java.util.concurrent.Executors.newSingleThreadExecutor();
+    try {
+      final java.util.concurrent.Future<AdmissionStatus> first =
+          executor.submit(() -> manager.admitTask(NS1));
+      Assert.assertTrue("Timed out waiting for provision() to start",
+          entered.await(10, java.util.concurrent.TimeUnit.SECONDS));
+
+      // A concurrent admission while provisioning is in flight must return 429 immediately without
+      // blocking on provision().
+      Assert.assertEquals(AdmissionStatus.REJECTED_MAX_CONCURRENCY, manager.admitTask(NS1));
+
+      release.countDown();
+      Assert.assertEquals(AdmissionStatus.SUCCESS, first.get(10, java.util.concurrent.TimeUnit.SECONDS));
+    } finally {
+      release.countDown();
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void testConcurrentAdmissionDuringWipingRejectsWithoutBlocking() throws Exception {
+    java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+    java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+    StickyLeaseManager manager = new StickyLeaseManager(10, new NamespaceCredentialContext() {
+      @Override
+      public void provision(NamespaceId namespace) {
+      }
+
+      @Override
+      public void refresh(NamespaceId namespace) {
+      }
+
+      @Override
+      public void wipe() {
+        entered.countDown();
+        try {
+          release.await(10, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+    }, () -> false);
+
+    Assert.assertEquals(AdmissionStatus.SUCCESS, manager.admitTask(NS1));
+    java.util.concurrent.ExecutorService executor =
+        java.util.concurrent.Executors.newSingleThreadExecutor();
+    try {
+      final java.util.concurrent.Future<?> wiping =
+          executor.submit(() -> manager.releaseTask(NS1));
+      Assert.assertTrue("Timed out waiting for wipe() to start",
+          entered.await(10, java.util.concurrent.TimeUnit.SECONDS));
+
+      // A concurrent admission while wiping is in flight must return 429 immediately without
+      // blocking on wipe().
+      Assert.assertEquals(AdmissionStatus.REJECTED_MAX_CONCURRENCY, manager.admitTask(NS2));
+
+      release.countDown();
+      wiping.get(10, java.util.concurrent.TimeUnit.SECONDS);
+      Assert.assertEquals(AdmissionStatus.SUCCESS, manager.admitTask(NS2));
+    } finally {
+      release.countDown();
+      executor.shutdownNow();
+    }
   }
 }

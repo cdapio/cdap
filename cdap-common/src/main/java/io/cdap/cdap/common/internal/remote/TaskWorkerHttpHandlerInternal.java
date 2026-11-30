@@ -16,7 +16,6 @@
 
 package io.cdap.cdap.common.internal.remote;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.inject.Singleton;
@@ -37,6 +36,7 @@ import io.cdap.common.http.HttpRequests;
 import io.cdap.common.http.HttpResponse;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.BodyProducer;
+import io.cdap.http.HandlerContext;
 import io.cdap.http.HttpHandler;
 import io.cdap.http.HttpResponder;
 import io.netty.buffer.ByteBuf;
@@ -51,7 +51,9 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import java.util.Random;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -102,11 +104,11 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   private final CConfiguration cConf;
 
   /**
-   * If true, pod will restart once an operation finish its execution.
+   * If true, worker will restart once an operation finish its execution.
    */
   private final AtomicBoolean mustRestart = new AtomicBoolean(false);
   /**
-   * Set once a completing or rejected request has called the stopper, so those paths stop the pod
+   * Set once a completing or rejected request has called the stopper, so those paths stop the worker
    * at most once.
    */
   private final AtomicBoolean stopTriggered = new AtomicBoolean(false);
@@ -117,6 +119,13 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   /** Owns the namespace lease and credential when sticky leasing is enabled; null otherwise. */
   @Nullable
   private final StickyLeaseManager stickyLeaseManager;
+
+  /**
+   * Runs post-response cleanup (metrics, lease release, sidecar wipe, and deferred restart) off
+   * the Netty I/O event loop so sidecar HTTP I/O never stalls {@code /ping} or other channels.
+   */
+  private final ExecutorService taskCompletionExecutor = Executors.newSingleThreadExecutor(
+      Threads.createDaemonThreadFactory("task-worker-completion"));
 
   /**
    * Constructs the {@link TaskWorkerHttpHandlerInternal}.
@@ -132,12 +141,10 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   }
 
   /**
-   * Lets tests pass a fake {@link RunnableTaskLauncher} so they can block a task mid-run or make
-   * it fail, and deterministically check slot, lease, and restart handling under concurrency.
-   * Production code uses the public constructor.
+   * Constructs the {@link TaskWorkerHttpHandlerInternal} with a custom
+   * {@link RunnableTaskLauncher}.
    */
-  @VisibleForTesting
-  TaskWorkerHttpHandlerInternal(CConfiguration cConf,
+  public TaskWorkerHttpHandlerInternal(CConfiguration cConf,
       RunnableTaskLauncher runnableTaskLauncher, Consumer<String> stopper,
       MetricsCollectionService metricsCollectionService) {
     this.cConf = cConf;
@@ -160,7 +167,8 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
     }
 
     this.stickyLeaseManager = stickyLeaseEnabled
-        ? new StickyLeaseManager(concurrentRequestLimit, new SidecarCredentialContext())
+        ? new StickyLeaseManager(concurrentRequestLimit, new SidecarCredentialContext(),
+            mustRestart::get)
         : null;
 
     // Restart the service to clean up and re-claim resources after user code
@@ -172,7 +180,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
 
         if (stickyLeaseManager != null) {
           // Release the lease before this task gives up its slot. While the slot is held,
-          // runningRequestCount stays above zero, so no other thread can stop the pod until the
+          // runningRequestCount stays above zero, so no other thread can stop the worker until the
           // credential wipe has finished.
           String namespace = taskDetails.getNamespace();
           if (namespace != null) {
@@ -190,11 +198,11 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   }
 
   /**
-   * If there is no ongoing request, worker pod gets restarted after a random
-   * duration is selected from the following range. Otherwise, worker pod can
+   * If there is no ongoing request, task worker gets restarted after a random
+   * duration is selected from the following range. Otherwise, task worker can
    * only get restarted once the ongoing request finishes. range = [Duration -
    * DURATION_FRACTION * Duration, Duration + DURATION_FRACTION * Duration]
-   * Reason: by randomizing the duration, it is guaranteed that pods do not get
+   * Reason: by randomizing the duration, it is guaranteed that workers do not get
    * restarted at the same time.
    */
   private void enablePeriodicRestart(CConfiguration cConf,
@@ -256,7 +264,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   }
 
   /**
-   * Runs a task on a pod without a sticky lease (when RBAC or the task worker manager feature flag
+   * Runs a task on a worker without a sticky lease (when RBAC or the task worker manager feature flag
    * is off).
    */
   private void runUnleased(FullHttpRequest request, HttpResponder responder) {
@@ -281,7 +289,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
           request.content().toString(StandardCharsets.UTF_8),
           RunnableTaskRequest.class);
       runnableTaskContext = new RunnableTaskContext(runnableTaskRequest);
-      namespaceId = new NamespaceId(TaskDetails.extractNamespace(runnableTaskRequest));
+      namespaceId = new NamespaceId(TaskDetails.getNamespace(runnableTaskRequest));
     } catch (Exception ex) {
       LOG.error("Failed to run task {}",
           request.content().toString(StandardCharsets.UTF_8), ex);
@@ -298,7 +306,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   }
 
   /**
-   * Runs a task on a pod leased to one namespace at a time. The lease manager provisions the
+   * Runs a task on a worker leased to one namespace at a time. The lease manager provisions the
    * namespace's credential on admission and wipes it when the last task releases the lease.
    */
   private void runLeased(FullHttpRequest request, HttpResponder responder) {
@@ -325,12 +333,10 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
           request.content().toString(StandardCharsets.UTF_8),
           RunnableTaskRequest.class);
       runnableTaskContext = new RunnableTaskContext(runnableTaskRequest);
-      NamespaceId namespaceId = new NamespaceId(TaskDetails.extractNamespace(runnableTaskRequest));
-      // Check mustRestart under the lease lock so a request queued behind releaseTask() sees any
-      // restart triggered by kill-count completion or a failed credential wipe before provisioning.
-      synchronized (stickyLeaseManager) {
-        status = mustRestart.get() ? null : stickyLeaseManager.admitTask(namespaceId);
-      }
+      NamespaceId namespaceId = new NamespaceId(TaskDetails.getNamespace(runnableTaskRequest));
+      // StickyLeaseManager checks mustRestart atomically inside its short monitor before
+      // transitioning to PROVISIONING/ACTIVE, while running sidecar HTTP I/O outside the lock.
+      status = stickyLeaseManager.admitTask(namespaceId);
     } catch (Exception ex) {
       LOG.error("Failed to admit task {}",
           request.content().toString(StandardCharsets.UTF_8), ex);
@@ -341,7 +347,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
 
     if (status != StickyLeaseManager.AdmissionStatus.SUCCESS) {
       // Report the lease holder (or a terminating status) so the manager can route away from this
-      // pod.
+      // worker.
       rejectAndReleaseSlot(responder);
       return;
     }
@@ -368,9 +374,11 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       runnableTaskLauncher.launchRunnableTask(runnableTaskContext);
       TaskDetails taskDetails = newTaskDetails(startTime,
           runnableTaskContext.isTerminateOnComplete(), runnableTaskRequest);
+      // Only a leased worker's completion can call the sidecar, so only it leaves Netty's thread.
+      BiConsumer<Boolean, TaskDetails> completionCallback = stickyLeaseManager != null
+          ? this::completeOffEventLoop : taskCompletionConsumer;
       responder.sendContent(HttpResponseStatus.OK,
-          new RunnableTaskBodyProducer(runnableTaskContext,
-              taskCompletionConsumer, taskDetails),
+          new RunnableTaskBodyProducer(runnableTaskContext, completionCallback, taskDetails),
           withStatus(new DefaultHttpHeaders().add(HttpHeaders.CONTENT_TYPE,
               MediaType.APPLICATION_OCTET_STREAM), currentState()));
     } catch (ClassNotFoundException | ClassCastException ex) {
@@ -385,9 +393,28 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       failTask(responder, HttpResponseStatus.INTERNAL_SERVER_ERROR, ex, startTime,
           runnableTaskRequest, true);
     } catch (Throwable t) {
-      // An Error (e.g. NoClassDefFoundError): release the slot and any lease, then rethrow.
-      taskCompletionConsumer.accept(false, newTaskDetails(startTime, true, runnableTaskRequest));
+      // An Error (e.g. NoClassDefFoundError): release the slot and any lease, then rethrow. A
+      // failure while releasing is attached to the Error so it doesn't replace it.
+      try {
+        taskCompletionConsumer.accept(false, newTaskDetails(startTime, true, runnableTaskRequest));
+      } catch (Throwable releaseFailure) {
+        t.addSuppressed(releaseFailure);
+      }
       throw t;
+    }
+  }
+
+  /**
+   * Runs {@link #taskCompletionConsumer} on {@link #taskCompletionExecutor}. Netty reports the end
+   * of a response on its I/O thread, and releasing a lease may call the sidecar, which must not
+   * block that thread.
+   */
+  private void completeOffEventLoop(boolean succeeded, TaskDetails taskDetails) {
+    try {
+      taskCompletionExecutor.execute(() -> taskCompletionConsumer.accept(succeeded, taskDetails));
+    } catch (RejectedExecutionException e) {
+      // The handler is shutting down; run inline so the lease and slot are still released.
+      taskCompletionConsumer.accept(succeeded, taskDetails);
     }
   }
 
@@ -421,8 +448,8 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   }
 
   /**
-   * Wipes the namespace credential after a task on a pod without a sticky lease. If the wipe
-   * fails, the pod is restarted so the credential does not outlive the namespace that provisioned
+   * Wipes the namespace credential after a task on a worker without a sticky lease. If the wipe
+   * fails, the worker is restarted so the credential does not outlive the namespace that provisioned
    * it.
    */
   private void wipeCredentialAfterUnleasedTask(NamespaceId namespaceId) {
@@ -441,8 +468,8 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   }
 
   /**
-   * Stops the pod if a restart is pending and no task is running. Called on every slot release, so
-   * the last task out stops the pod without cutting off a sibling task that is still in flight.
+   * Stops the worker if a restart is pending and no task is running. Called on every slot release, so
+   * the last task out stops the worker without cutting off a sibling task that is still in flight.
    */
   private void stopIfRestartPendingAndIdle(@Nullable String className) {
     if (mustRestart.get()
@@ -491,7 +518,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   }
 
   /**
-   * Adds the worker state to {@code headers} on a leased pod; pods without a lease omit it.
+   * Adds the worker state to {@code headers} on a leased worker; workers without a lease omit it.
    */
   private io.netty.handler.codec.http.HttpHeaders withStatus(
       io.netty.handler.codec.http.HttpHeaders headers, TaskWorkerState state) {
@@ -501,7 +528,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
     return headers;
   }
 
-  /** Builds the rejection headers naming the namespace actively running tasks on this pod. */
+  /** Builds the rejection headers naming the namespace actively running tasks on this worker. */
   private DefaultHttpHeaders leaseRejectionHeaders() {
     DefaultHttpHeaders headers = new DefaultHttpHeaders();
     NamespaceId leased = stickyLeaseManager.getActiveLease();
@@ -576,8 +603,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   /**
    * By using BodyProducer instead of simply sending out response bytes, the
    * handler can get notified (through finished method) when sending the
-   * response is done, so it can safely call the stopper to kill the worker
-   * pod.
+   * response is done, so it can safely call the stopper to stop the task worker.
    */
   private static class RunnableTaskBodyProducer extends BodyProducer {
 
@@ -618,19 +644,28 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
     }
   }
 
+  @Override
+  public void destroy(HandlerContext context) {
+    taskCompletionExecutor.shutdown();
+    super.destroy(context);
+  }
+
   /**
-   * The pod's namespaced credential, held by the metadata sidecar. All methods are called under
-   * the lease manager's lock.
+   * The worker's namespaced credential, held by the metadata sidecar.
    */
   private final class SidecarCredentialContext implements NamespaceCredentialContext {
 
+    // Serializes concurrent warm-join refreshes against each other without blocking the lease
+    // manager's monitor or task completion.
+    private final Object refreshLock = new Object();
+
     /**
-     * The context last set in the sidecar during the current lease, or {@code null} when the pod
-     * is idle. The sidecar holds one context for the whole pod, so every task in the lease fetches
-     * tokens under it.
+     * The context last set in the sidecar during the current lease, or {@code null} when the
+     * worker is idle. The sidecar holds one context for the whole worker, so every task in the
+     * lease fetches tokens under it.
      */
     @Nullable
-    private GcpMetadataTaskContext activeContext;
+    private volatile GcpMetadataTaskContext activeContext;
 
     /**
      * Clears the sidecar's context before setting it. A previous lease may not have cleared it
@@ -662,39 +697,62 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
      */
     @Override
     public void refresh(NamespaceId namespace) {
-      if (SecurityRequestContext.getUserCredential() == null) {
-        return;
+      synchronized (refreshLock) {
+        GcpMetadataTaskContext previous = activeContext;
+        if (SecurityRequestContext.getUserCredential() == null) {
+          rejectIfLeaseHasUserCredential(previous, namespace);
+          return;
+        }
+        GcpMetadataTaskContext joining =
+            GcpMetadataTaskContextUtil.newGcpMetadataTaskContext(namespace);
+        setSidecarContext(joining);
+        if (isDifferentUser(previous, joining)) {
+          verifyAccessOrRestore(joining, previous);
+        }
+        activeContext = joining;
       }
-      GcpMetadataTaskContext joining = GcpMetadataTaskContextUtil.newGcpMetadataTaskContext(
-          namespace);
-      GcpMetadataTaskContext previous = activeContext;
+    }
+
+    private void rejectIfLeaseHasUserCredential(@Nullable GcpMetadataTaskContext previous,
+        NamespaceId namespace) {
+      if (previous != null && previous.getUserCredential() != null) {
+        throw new UncheckedIOException(new IOException(String.format(
+            "Request without a user credential cannot join namespace '%s' while leased under"
+                + " an authenticated user context", namespace.getNamespace())));
+      }
+    }
+
+    private void setSidecarContext(GcpMetadataTaskContext context) {
       try {
-        GcpMetadataTaskContextUtil.setGcpMetadataTaskContext(joining, cConf);
+        GcpMetadataTaskContextUtil.setGcpMetadataTaskContext(context, cConf);
       } catch (IOException e) {
         throw new UncheckedIOException(
             "Failed to refresh the metadata sidecar context for namespace "
-                + namespace.getNamespace(), e);
+                + context.getNamespace(), e);
       }
-      if (previous == null || Objects.equals(previous.getUserId(), joining.getUserId())) {
-        activeContext = joining;
-        return;
-      }
+    }
 
+    private boolean isDifferentUser(@Nullable GcpMetadataTaskContext previous,
+        GcpMetadataTaskContext joining) {
+      return previous != null && !Objects.equals(previous.getUserId(), joining.getUserId());
+    }
+
+    /** Checks the joining user's access; on refusal, puts the previous user's context back. */
+    private void verifyAccessOrRestore(GcpMetadataTaskContext joining,
+        GcpMetadataTaskContext previous) {
       try {
         GcpMetadataTaskContextUtil.verifyTokenAccess(cConf);
       } catch (IOException e) {
         restore(previous);
         throw new UncheckedIOException(String.format(
             "User '%s' can't use the service account credential for namespace '%s', which is"
-                + " leased by this task worker", joining.getUserId(), namespace.getNamespace()),
-            e);
+                + " leased by this task worker", joining.getUserId(), joining.getNamespace()), e);
       }
-      activeContext = joining;
     }
 
     /**
      * Puts back the context the running tasks were using. If that fails, the sidecar still holds
-     * a user who was refused, so the pod takes no more work and restarts once its tasks finish.
+     * a user who was refused, so the worker takes no more work and restarts once its tasks finish.
      */
     private void restore(GcpMetadataTaskContext previous) {
       try {
@@ -712,7 +770,8 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       try {
         GcpMetadataTaskContextUtil.clearGcpMetadataTaskContext(cConf);
       } catch (IOException e) {
-        // Nothing upstream handles this, so restart the idle pod rather than keep the credential.
+        // Nothing upstream handles this, so restart the idle worker rather than keep the
+        // credential.
         LOG.error("Failed to wipe namespace credential after lease ended; restarting task worker.",
             e);
         mustRestart.set(true);
