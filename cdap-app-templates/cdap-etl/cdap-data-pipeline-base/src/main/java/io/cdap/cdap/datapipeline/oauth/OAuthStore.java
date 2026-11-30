@@ -147,6 +147,9 @@ public class OAuthStore {
       } catch (IOException e) {
         throw new OAuthStoreException("Failed to check existence of client credential in secure storage", e);
       } catch (Exception e) {
+        if (!isNotFound(e)) {
+          throw new OAuthStoreException("Failed to check existence of client credential in secure storage", e);
+        }
         throw new IllegalArgumentException(
             "Client credential for provider \"" + oauthProvider.getName() + "\" does not exist", e);
       }
@@ -163,7 +166,11 @@ public class OAuthStore {
       } catch (IOException e) {
         throw new OAuthStoreException("Failed to read existing OAuth provider client credentials", e);
       } catch (Exception e) {
-        // Key does not exist yet for a new provider.
+        // Only a missing key means this is a new provider. Any other failure must stop the write,
+        // otherwise rollback could delete an existing provider's credentials.
+        if (!isNotFound(e)) {
+          throw new OAuthStoreException("Failed to read existing OAuth provider client credentials", e);
+        }
       }
       try {
         secureStoreManager.put(
@@ -203,6 +210,10 @@ public class OAuthStore {
       }
       throw e;
     }
+  }
+
+  private static boolean isNotFound(Exception e) {
+    return e.getClass().getName().contains("NotFoundException");
   }
 
   private void rollbackClientCredentials(String namespace, String name, @Nullable byte[] previousCredentials,

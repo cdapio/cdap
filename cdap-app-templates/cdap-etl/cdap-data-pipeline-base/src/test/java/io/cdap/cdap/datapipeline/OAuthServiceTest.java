@@ -47,6 +47,7 @@ import org.junit.Test;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.net.HttpURLConnection;
@@ -152,7 +153,12 @@ public class OAuthServiceTest extends DataPipelineServiceTest {
             if ("acquireLease".equals(method.getName()) || "releaseLease".equals(method.getName())) {
               return true;
             }
-            return method.invoke(delegate, args);
+            try {
+              return method.invoke(delegate, args);
+            } catch (InvocationTargetException e) {
+              // Rethrow the delegate's exception (e.g. NotFoundException) as a real store would.
+              throw e.getCause();
+            }
           }
       );
       field.set(inst, proxy);
