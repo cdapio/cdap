@@ -26,9 +26,11 @@ import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
  */
 public class WorkerAuthenticationContext implements AuthenticationContext {
 
+  public static final String EMPTY_WORKER_CREDENTIAL = "empty-worker-user-credential";
+
   private static final Principal EMPTY_PRINCIPAL = new Principal("empty-worker-user-id",
       Principal.PrincipalType.USER,
-      new Credential("empty-worker-user-credential",
+      new Credential(EMPTY_WORKER_CREDENTIAL,
           Credential.CredentialType.INTERNAL));
 
   /**
