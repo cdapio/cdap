@@ -80,6 +80,7 @@ import io.cdap.cdap.proto.id.ProgramId;
 import io.cdap.cdap.proto.id.ProgramRunId;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
+import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
 import io.cdap.cdap.security.guice.CoreSecurityModule;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.guice.SecureStoreClientModule;
@@ -88,6 +89,8 @@ import io.cdap.cdap.security.impersonation.DefaultOwnerAdmin;
 import io.cdap.cdap.security.impersonation.NoOpOwnerAdmin;
 import io.cdap.cdap.security.impersonation.OwnerAdmin;
 import io.cdap.cdap.security.impersonation.UGIProvider;
+import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
+import io.cdap.cdap.security.spi.authorization.NoOpAccessController;
 import io.cdap.cdap.spi.metadata.MetadataStorage;
 import io.cdap.cdap.spi.metadata.noop.NoopMetadataStorage;
 import java.util.ArrayList;
@@ -177,6 +180,9 @@ public class DistributedProgramContainerModule extends AbstractModule {
       @Override
       protected void configure() {
         bind(WorkflowStateWriter.class).to(MessagingWorkflowStateWriter.class);
+        bind(AccessEnforcer.class)
+            .annotatedWith(Names.named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER))
+            .to(NoOpAccessController.class).in(Scopes.SINGLETON);
 
         // don't need to perform any impersonation from within user programs
         bind(UGIProvider.class).to(CurrentUGIProvider.class).in(Scopes.SINGLETON);

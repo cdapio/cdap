@@ -37,6 +37,7 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.discovery.RandomEndpointStrategy;
 import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.guice.ConfigModule;
+import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.guice.NamespaceAdminTestModule;
 import io.cdap.cdap.common.guice.NonCustomLocationUnitTestModule;
@@ -125,6 +126,7 @@ public class LogHttpHandlerTest {
 
     Injector injector = Guice.createInjector(Modules.override(
       new ConfigModule(cConf),
+      new IOModule(),
       RemoteAuthenticatorModules.getNoOpModule(),
       new NonCustomLocationUnitTestModule(),
       new InMemoryDiscoveryModule(),
