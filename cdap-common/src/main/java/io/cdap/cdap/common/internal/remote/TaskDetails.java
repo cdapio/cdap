@@ -75,18 +75,18 @@ public class TaskDetails {
   /** Returns the namespace this task runs as, or null if the request is unknown. */
   @Nullable
   public String getNamespace() {
-    return extractNamespace(request);
+    return getNamespace(request);
   }
 
   /**
-   * Extracts the namespace a task runs as. Shared by admission, release and the client's routing
+   * Returns the namespace a task runs as. Shared by admission, release and the client's routing
    * so they always agree.
    *
    * @param request the originating task request, may be null
    * @return the namespace, or null if there is no request
    */
   @Nullable
-  static String extractNamespace(@Nullable RunnableTaskRequest request) {
+  public static String getNamespace(@Nullable RunnableTaskRequest request) {
     if (request == null) {
       return null;
     }

@@ -87,7 +87,10 @@ public class RemoteTaskExecutor {
       (throwable instanceof RetryableException);
   private static final String FEATURE_FLAG_KEY =
       "feature." + Feature.TASK_WORKER_MANAGER.getFeatureFlagString();
-  /** Guards the unreachable manager warning so it is logged once per JVM rather than per task. */
+  /**
+   * Guards the unreachable manager warning so it is logged once per unreachable episode rather
+   * than per task.
+   */
   private static final AtomicBoolean MANAGER_UNREACHABLE_WARNING_LOGGED = new AtomicBoolean();
   private final boolean compression;
   private final RemoteClient remoteClient;
@@ -135,10 +138,11 @@ public class RemoteTaskExecutor {
       this.isWorkerEncryptionRequired = false;
     }
 
-    // Cap connect timeout so a hung connect during a singleton manager restart retries quickly
-    // instead of burning the caller's full connect timeout.
+    // Cap connect timeout so a hung connect during a singleton manager restart retries quickly,
+    // and force fixed-length streaming (threshold 0) so HttpURLConnection never silently resends
+    // a POST after a post-send socket reset (sun.net.http.retryPost).
     HttpRequestConfig clientConfig = taskWorkerManagerEnabled
-        ? capConnectTimeout(httpRequestConfig,
+        ? managerHttpRequestConfig(httpRequestConfig,
             cConf.getInt(Constants.TaskWorkerManager.CLIENT_CONNECT_TIMEOUT_MS))
         : httpRequestConfig;
     this.remoteClient = remoteClientFactory.createRemoteClient(serviceName, clientConfig,
@@ -157,9 +161,9 @@ public class RemoteTaskExecutor {
     //initialize start time for collecting latency metric
     long startTime = System.currentTimeMillis();
     ByteBuffer requestBody = encodeTaskRequest(runnableTaskRequest);
-    // Tells the task worker manager which namespace's leased pod the request belongs to.
+    // Tells the task worker manager which namespace's leased worker the request belongs to.
     String namespace =
-        taskWorkerManagerEnabled ? TaskDetails.extractNamespace(runnableTaskRequest) : null;
+        taskWorkerManagerEnabled ? TaskDetails.getNamespace(runnableTaskRequest) : null;
 
     try {
       return Retries.callWithRetries((retryContext) -> {
@@ -212,9 +216,11 @@ public class RemoteTaskExecutor {
               httpResponse.getResponseCode(), executionDurationMs);
 
           if (httpResponse.getResponseCode() == HttpResponseStatus.TOO_MANY_REQUESTS.code()) {
-            throw new RetryableException(
-                String.format("Received response code %s for %s", httpResponse.getResponseCode(),
-                    runnableTaskRequest.getClassName()));
+            String message = String.format("Received response code %s for %s",
+                httpResponse.getResponseCode(), runnableTaskRequest.getClassName());
+            throw taskWorkerManagerEnabled
+                ? new TaskWorkerSaturatedRetryException(message)
+                : new RetryableException(message);
           }
           if (httpResponse.getResponseCode() != HttpURLConnection.HTTP_OK) {
             String responseBody = httpResponse.getResponseBodyAsString();
@@ -259,24 +265,33 @@ public class RemoteTaskExecutor {
       if (taskWorkerManagerEnabled && e instanceof ServiceUnavailableException) {
         throw managerUnreachableException((ServiceUnavailableException) e, startTime);
       }
+      if (taskWorkerManagerEnabled && e instanceof TaskWorkerSaturatedRetryException) {
+        throw new ServiceException(
+            String.format("Task worker pool is saturated for namespace '%s' (HTTP 429); "
+                    + "request for %s timed out after retries.",
+                namespace, runnableTaskRequest.getClassName()),
+            e, HttpResponseStatus.TOO_MANY_REQUESTS);
+      }
       throw e;
     }
   }
 
   /**
-   * Returns {@code config} with its connect timeout lowered to {@code maxConnectTimeoutMs}, keeping
-   * every other setting. A connect timeout of 0 means "wait forever", so it is capped too.
+   * Returns {@code config} with its connect timeout capped to {@code maxConnectTimeoutMs} and
+   * fixed-length streaming enabled ({@code fixedLengthStreamingThreshold = 0}) so
+   * {@link HttpURLConnection} never silently resends a POST on a post-send connection reset.
+   * A connect timeout of 0 means "wait forever", so it is capped too.
    */
-  private static HttpRequestConfig capConnectTimeout(HttpRequestConfig config,
+  private static HttpRequestConfig managerHttpRequestConfig(HttpRequestConfig config,
       int maxConnectTimeoutMs) {
     Preconditions.checkArgument(maxConnectTimeoutMs > 0, "%s must be positive, got %s",
         Constants.TaskWorkerManager.CLIENT_CONNECT_TIMEOUT_MS, maxConnectTimeoutMs);
     int connectTimeout = config.getConnectTimeout();
-    if (connectTimeout > 0 && connectTimeout <= maxConnectTimeoutMs) {
-      return config;
-    }
-    return new HttpRequestConfig(maxConnectTimeoutMs, config.getReadTimeout(),
-        config.isVerifySSLCert(), config.getFixedLengthStreamingThreshold());
+    int effectiveConnectTimeout =
+        (connectTimeout > 0 && connectTimeout <= maxConnectTimeoutMs)
+            ? connectTimeout : maxConnectTimeoutMs;
+    return new HttpRequestConfig(effectiveConnectTimeout, config.getReadTimeout(),
+        config.isVerifySSLCert(), 0);
   }
 
   /**
@@ -418,5 +433,15 @@ public class RemoteTaskExecutor {
   public enum Type {
     SYSTEM_WORKER,
     TASK_WORKER
+  }
+
+  /**
+   * Internal marker for a 429 from the task worker manager so retries continue within the budget
+   * and an exhausted budget is surfaced as a non-retryable {@link ServiceException}.
+   */
+  private static final class TaskWorkerSaturatedRetryException extends RetryableException {
+    private TaskWorkerSaturatedRetryException(String message) {
+      super(message);
+    }
   }
 }

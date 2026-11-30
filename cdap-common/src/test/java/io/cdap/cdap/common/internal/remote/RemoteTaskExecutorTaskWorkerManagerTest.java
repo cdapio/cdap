@@ -308,11 +308,17 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
     int maxRetries = 2;
     for (Map.Entry<String, CConfiguration> mode : modes.entrySet()) {
       CConfiguration cConf = withBoundedRetries(mode.getValue(), maxRetries);
-      String serviceName = TaskWorkerManagerUtil.isEnabled(cConf)
+      boolean managerEnabled = TaskWorkerManagerUtil.isEnabled(cConf);
+      String serviceName = managerEnabled
           ? Constants.Service.TASK_WORKER_MANAGER : Constants.Service.TASK_WORKER;
       register(serviceName);
-      assertTooManyRequestsRetriedAsRetryableException(
-          mode.getKey(), newExecutor(cConf), maxRetries + 1);
+      if (managerEnabled) {
+        assertTooManyRequestsRetriedAsServiceException(
+            mode.getKey(), newExecutor(cConf), maxRetries + 1);
+      } else {
+        assertTooManyRequestsRetriedAsRetryableException(
+            mode.getKey(), newExecutor(cConf), maxRetries + 1);
+      }
       registrations.forEach(Cancellable::cancel);
       registrations.clear();
     }
@@ -364,6 +370,24 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
       Assert.assertEquals(mode, RetryableException.class, expected.getClass());
       Assert.assertEquals(mode, "Received response code 429 for " + request.getClassName(),
           expected.getMessage());
+    }
+    Assert.assertEquals(mode, expectedRequests, workerHandler.getRequestCount());
+  }
+
+  /** Asserts a 429 on the manager path is retried and surfaces as non-retryable 429 ServiceException. */
+  private void assertTooManyRequestsRetriedAsServiceException(String mode,
+      RemoteTaskExecutor executor, int expectedRequests) throws Exception {
+    workerHandler.reset();
+    workerHandler.setStatusCode(HttpResponseStatus.TOO_MANY_REQUESTS.code());
+    RunnableTaskRequest request = taskRequest(TENANT_NAMESPACE);
+
+    try {
+      executor.runTask(request);
+      Assert.fail("Expected ServiceException(429) once retry budget was exhausted in mode " + mode);
+    } catch (ServiceException expected) {
+      Assert.assertEquals(mode, HttpResponseStatus.TOO_MANY_REQUESTS.code(),
+          expected.getStatusCode());
+      Assert.assertTrue(mode, expected.getMessage().contains(TENANT_NAMESPACE));
     }
     Assert.assertEquals(mode, expectedRequests, workerHandler.getRequestCount());
   }
@@ -491,6 +515,65 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
       Assert.assertTrue("Expected at most 2 connections, got " + connections.get(),
           connections.get() <= 2);
     }
+  }
+
+  @Test
+  public void testManagerConnectionResetIsDeliveredOnce() throws Exception {
+    // On the manager path, fixed-length streaming (threshold 0) prevents HttpURLConnection from
+    // silently resending a POST after a post-send reset.
+    try (ServerSocket resettingManager =
+        new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+      AtomicInteger connections = new AtomicInteger();
+      Thread acceptor = new Thread(() -> {
+        while (!resettingManager.isClosed()) {
+          try (Socket socket = resettingManager.accept()) {
+            connections.incrementAndGet();
+            readRequest(socket);
+            socket.setSoLinger(true, 0);
+          } catch (IOException e) {
+            return;
+          }
+        }
+      });
+      acceptor.setDaemon(true);
+      acceptor.start();
+      registrations.add(discoveryService.register(
+          new Discoverable(Constants.Service.TASK_WORKER_MANAGER,
+              new InetSocketAddress(InetAddress.getLoopbackAddress(),
+                  resettingManager.getLocalPort()))));
+
+      try {
+        newExecutor(managerEnabledConf()).runTask(taskRequest(TENANT_NAMESPACE));
+        Assert.fail("Expected the post-send reset to surface");
+      } catch (IOException expected) {
+        // Post-send reset must not be retried by either the executor or HttpURLConnection.
+      }
+
+      Assert.assertEquals("Post-send reset must deliver the task at most once", 1,
+          connections.get());
+    }
+  }
+
+  @Test
+  public void testManager429ExhaustedThrowsNonRetryableServiceException() {
+    register(Constants.Service.TASK_WORKER_MANAGER);
+    workerHandler.setStatusCode(HttpResponseStatus.TOO_MANY_REQUESTS.code());
+
+    try {
+      newExecutor(managerEnabledConf()).runTask(taskRequest(TENANT_NAMESPACE));
+      Assert.fail("Expected ServiceException(429) once retries are exhausted");
+    } catch (Exception e) {
+      Assert.assertTrue("Expected ServiceException but got " + e.getClass(),
+          e instanceof ServiceException);
+      Assert.assertFalse("Exhausted saturation must not remain a RetryableException",
+          e instanceof RetryableException);
+      Assert.assertEquals(HttpResponseStatus.TOO_MANY_REQUESTS.code(),
+          ((ServiceException) e).getStatusCode());
+      Assert.assertTrue("Expected namespace in message, got: " + e.getMessage(),
+          e.getMessage().contains(TENANT_NAMESPACE));
+    }
+
+    Assert.assertTrue("Expected retries before failing", workerHandler.getRequestCount() > 1);
   }
 
   @Test
@@ -652,7 +735,7 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
     HttpRequestConfig capped = managerConfigs.get(0);
     Assert.assertEquals(5000, capped.getConnectTimeout());
     Assert.assertEquals(120000, capped.getReadTimeout());
-    Assert.assertEquals(1024, capped.getFixedLengthStreamingThreshold());
+    Assert.assertEquals(0, capped.getFixedLengthStreamingThreshold());
 
     CConfiguration directConf = managerEnabledConf();
     directConf.setBoolean(featureFlagKey(), false);
@@ -662,13 +745,18 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
         RemoteTaskExecutor.Type.TASK_WORKER, callerConfig, mockAeadCipher);
     Assert.assertSame(callerConfig, directConfigs.get(0));
 
-    // A caller connect timeout already at or below the cap stays untouched.
+    // A caller connect timeout already at or below the cap stays untouched, while streaming
+    // threshold is still forced to 0 on the manager path.
     HttpRequestConfig shortConfig = new HttpRequestConfig(2000, 120000, true, 512);
     List<HttpRequestConfig> shortConfigs = new ArrayList<>();
     new RemoteTaskExecutor(managerConf, new NoOpMetricsCollectionService(),
         failingClientFactory(managerConf, null, 0, new AtomicInteger(), shortConfigs),
         RemoteTaskExecutor.Type.TASK_WORKER, shortConfig, mockAeadCipher);
-    Assert.assertSame(shortConfig, shortConfigs.get(0));
+    HttpRequestConfig shortResult = shortConfigs.get(0);
+    Assert.assertEquals(2000, shortResult.getConnectTimeout());
+    Assert.assertEquals(120000, shortResult.getReadTimeout());
+    Assert.assertTrue(shortResult.isVerifySSLCert());
+    Assert.assertEquals(0, shortResult.getFixedLengthStreamingThreshold());
 
     // 0 means wait forever, so it is capped as well.
     HttpRequestConfig unboundedConfig = new HttpRequestConfig(0, 120000, true, 512);
