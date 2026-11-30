@@ -16,7 +16,6 @@
 
 package io.cdap.cdap.common.internal.remote;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
@@ -55,7 +54,6 @@ public class GceRemoteAuthenticator implements RemoteAuthenticator {
     this(METADATA_SERVER_URI, Clock.systemUTC());
   }
 
-  @VisibleForTesting
   GceRemoteAuthenticator(URI metadataServerUri, Clock clock) {
     this.metadataServerUri = metadataServerUri;
     this.clock = clock;

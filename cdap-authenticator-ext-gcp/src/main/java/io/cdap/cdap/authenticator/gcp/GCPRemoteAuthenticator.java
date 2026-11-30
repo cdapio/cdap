@@ -84,15 +84,12 @@ public class GCPRemoteAuthenticator implements RemoteAuthenticator {
   @Nullable
   @Override
   public Credential getCredentials() throws IOException {
-    AccessToken cached = accessToken;
+    AccessToken token = accessToken;
     Instant now = clock.instant();
-    if (cached != null && !isNearExpiry(cached, now)) {
-      return toCredential(cached);
+    if (token == null || isNearExpiry(token, now)) {
+      token = refreshToken(token, now);
     }
-    if (cached != null && !isExpired(cached, now)) {
-      return refreshIfIdle(cached);
-    }
-    return refreshAndWait(cached);
+    return toCredential(token);
   }
 
   /**
@@ -108,57 +105,32 @@ public class GCPRemoteAuthenticator implements RemoteAuthenticator {
         GoogleCredentials.getApplicationDefault().createScoped(scopes).refreshAccessToken());
   }
 
-  /**
-   * Renews a token that is near expiry but still valid. If another caller is already renewing,
-   * returns the cached token instead of waiting. If the renewal fails, the cached token is still
-   * valid, so it is returned and the next call tries again.
-   */
-  private Credential refreshIfIdle(AccessToken cached) {
+  private AccessToken refreshToken(@Nullable AccessToken cached, Instant now) throws IOException {
+    boolean stillValid = cached != null && !isExpired(cached, now);
     if (!refreshLock.tryLock()) {
-      return toCredential(cached);
+      if (stillValid) {
+        return cached;
+      }
+      refreshLock.lock();
     }
     try {
       AccessToken current = accessToken;
       if (current != cached && current != null && !isExpired(current, clock.instant())) {
-        // Another caller renewed the token between our read and taking the lock.
-        return toCredential(current);
+        return current;
       }
-      try {
-        return toCredential(refresh());
-      } catch (IOException e) {
-        LOG.warn("Failed to refresh the GCP access token; returning the cached token, which "
-            + "expires at {}", cached.getExpirationTime().toInstant(), e);
-        return toCredential(cached);
+      AccessToken refreshed = googleCredentials.refreshAccessToken();
+      accessToken = refreshed;
+      return refreshed;
+    } catch (IOException e) {
+      if (!stillValid) {
+        throw e;
       }
+      LOG.warn("Failed to refresh the GCP access token; keeping cached token (expires at {})",
+          cached.getExpirationTime().toInstant(), e);
+      return cached;
     } finally {
       refreshLock.unlock();
     }
-  }
-
-  /**
-   * Renews a missing or expired token, waiting for any renewal already in progress. Only one
-   * caller renews: callers that waited reuse the token it fetched.
-   */
-  private Credential refreshAndWait(@Nullable AccessToken stale) throws IOException {
-    refreshLock.lock();
-    try {
-      AccessToken current = accessToken;
-      if (current != stale && current != null && !isExpired(current, clock.instant())) {
-        return toCredential(current);
-      }
-      return toCredential(refresh());
-    } finally {
-      refreshLock.unlock();
-    }
-  }
-
-  /**
-   * Fetches a new token and publishes it. Must be called while holding {@link #refreshLock}.
-   */
-  private AccessToken refresh() throws IOException {
-    AccessToken refreshed = googleCredentials.refreshAccessToken();
-    accessToken = refreshed;
-    return refreshed;
   }
 
   private static boolean isNearExpiry(AccessToken token, Instant now) {
