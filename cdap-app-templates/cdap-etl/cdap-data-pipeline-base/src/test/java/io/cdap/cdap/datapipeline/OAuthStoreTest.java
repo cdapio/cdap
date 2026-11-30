@@ -34,9 +34,12 @@ import io.cdap.cdap.datapipeline.oauth.RefreshType;
 import io.cdap.cdap.datapipeline.oauth.OAuthRefreshToken;
 import io.cdap.cdap.datapipeline.oauth.OAuthStore;
 import io.cdap.cdap.datapipeline.oauth.OAuthStoreException;
+import io.cdap.cdap.spi.data.InvalidFieldException;
 import io.cdap.cdap.spi.data.StructuredRow;
 import io.cdap.cdap.spi.data.StructuredTable;
 import io.cdap.cdap.spi.data.StructuredTableContext;
+import io.cdap.cdap.spi.data.TableNotFoundException;
+import io.cdap.cdap.spi.data.transaction.TransactionException;
 import io.cdap.cdap.spi.data.transaction.TransactionRunner;
 import io.cdap.cdap.spi.data.transaction.TxRunnable;
 
@@ -265,8 +268,8 @@ public class OAuthStoreTest {
     when(mockSecureStore.getMetadata("system", "oauthclientcreds-" + PROVIDER_NAME)).thenReturn(null);
     try {
       oauthStore.writeProvider(provider, true);
-      fail("Expected OAuthStoreException when credential metadata is null");
-    } catch (OAuthStoreException expected) {
+      fail("Expected IllegalArgumentException when credential metadata is null");
+    } catch (IllegalArgumentException expected) {
       assertEquals("Client credential should be present in the secure store", expected.getMessage());
     }
 
@@ -274,13 +277,108 @@ public class OAuthStoreTest {
         .thenThrow(new RuntimeException("not found"));
     try {
       oauthStore.writeProvider(provider, true);
-      fail("Expected OAuthStoreException when credential lookup fails");
-    } catch (OAuthStoreException expected) {
+      fail("Expected IllegalArgumentException when credential lookup fails");
+    } catch (IllegalArgumentException expected) {
       assertTrue(expected.getMessage().contains("does not exist"));
     }
 
     verify(mockTransactionRunner, never()).run(any(TxRunnable.class));
     verify(mockTable, never()).upsert(any());
+  }
+
+  @Test
+  public void testWriteProviderNullCredentialsRejected() throws Exception {
+    OAuthProvider provider = OAuthProvider.newBuilder()
+        .withName(PROVIDER_NAME)
+        .withLoginURL(LOGIN_URL)
+        .withTokenRefreshURL(TOKEN_REFRESH_URL)
+        .withUserAgent(USER_AGENT)
+        .build();
+    try {
+      oauthStore.writeProvider(provider, false);
+      fail("Expected IllegalArgumentException when client credentials are null");
+    } catch (IllegalArgumentException expected) {
+      assertTrue(expected.getMessage().contains("Client credentials must be specified"));
+    }
+    verify(mockSecureStoreManager, never()).put(anyString(), anyString(), anyString(), anyString(), any());
+    verify(mockTransactionRunner, never()).run(any(TxRunnable.class));
+  }
+
+  @Test
+  public void testWriteProviderRollsBackNewSecretOnTableFailure() throws Exception {
+    String secretKey = "oauthclientcreds-" + PROVIDER_NAME;
+    when(mockSecureStore.getData("system", secretKey)).thenThrow(new RuntimeException("not found"));
+    doThrow(new TransactionException("table missing", new TableNotFoundException(OAuthStore.TABLE_ID)))
+        .when(mockTransactionRunner).run(any(TxRunnable.class));
+
+    OAuthProvider provider = OAuthProvider.newBuilder()
+        .withName(PROVIDER_NAME)
+        .withLoginURL(LOGIN_URL)
+        .withTokenRefreshURL(TOKEN_REFRESH_URL)
+        .withClientCredentials(OAuthClientCredentials.newBuilder()
+            .withClientId("cid").withClientSecret("csecret").build())
+        .withUserAgent(USER_AGENT)
+        .build();
+
+    try {
+      oauthStore.writeProvider(provider, false);
+      fail("Expected OAuthStoreException when table is missing");
+    } catch (OAuthStoreException expected) {
+      assertEquals("OAuth provider table not found", expected.getMessage());
+    }
+    verify(mockSecureStoreManager).delete("system", secretKey);
+  }
+
+  @Test
+  public void testWriteProviderRestoresPreviousSecretOnTableFailure() throws Exception {
+    String secretKey = "oauthclientcreds-" + PROVIDER_NAME;
+    String oldCredsJson = "{\"clientId\":\"oldId\",\"clientSecret\":\"oldSecret\"}";
+    when(mockSecureStore.getData("system", secretKey)).thenReturn(oldCredsJson.getBytes(StandardCharsets.UTF_8));
+    doThrow(new TransactionException("invalid field", new InvalidFieldException(OAuthStore.TABLE_ID, "loginurl")))
+        .when(mockTransactionRunner).run(any(TxRunnable.class));
+
+    OAuthProvider provider = OAuthProvider.newBuilder()
+        .withName(PROVIDER_NAME)
+        .withLoginURL(LOGIN_URL)
+        .withTokenRefreshURL(TOKEN_REFRESH_URL)
+        .withClientCredentials(OAuthClientCredentials.newBuilder()
+            .withClientId("newId").withClientSecret("newSecret").build())
+        .withUserAgent(USER_AGENT)
+        .build();
+
+    try {
+      oauthStore.writeProvider(provider, false);
+      fail("Expected OAuthStoreException on invalid field");
+    } catch (OAuthStoreException expected) {
+      assertEquals("OAuth provider object fields do not match table", expected.getMessage());
+    }
+    verify(mockSecureStoreManager).put(eq("system"), eq(secretKey), eq(oldCredsJson), anyString(), any());
+  }
+
+  @Test
+  public void testWriteProviderAttachesRollbackFailureAsSuppressed() throws Exception {
+    String secretKey = "oauthclientcreds-" + PROVIDER_NAME;
+    when(mockSecureStore.getData("system", secretKey)).thenReturn(null);
+    doThrow(new RuntimeException("tx failed")).when(mockTransactionRunner).run(any(TxRunnable.class));
+    doThrow(new IOException("delete failed")).when(mockSecureStoreManager).delete("system", secretKey);
+
+    OAuthProvider provider = OAuthProvider.newBuilder()
+        .withName(PROVIDER_NAME)
+        .withLoginURL(LOGIN_URL)
+        .withTokenRefreshURL(TOKEN_REFRESH_URL)
+        .withClientCredentials(OAuthClientCredentials.newBuilder()
+            .withClientId("cid").withClientSecret("csecret").build())
+        .withUserAgent(USER_AGENT)
+        .build();
+
+    try {
+      oauthStore.writeProvider(provider, false);
+      fail("Expected RuntimeException when transaction fails");
+    } catch (RuntimeException expected) {
+      assertEquals("tx failed", expected.getMessage());
+      assertEquals(1, expected.getSuppressed().length);
+      assertEquals("delete failed", expected.getSuppressed()[0].getMessage());
+    }
   }
 
   @Test

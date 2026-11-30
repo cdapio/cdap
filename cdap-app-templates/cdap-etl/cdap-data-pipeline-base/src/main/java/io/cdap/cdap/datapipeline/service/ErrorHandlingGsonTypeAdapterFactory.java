@@ -21,6 +21,7 @@ import com.google.gson.TypeAdapter;
 import com.google.gson.TypeAdapterFactory;
 import com.google.gson.reflect.TypeToken;
 import com.google.gson.stream.JsonReader;
+import com.google.gson.stream.JsonToken;
 import com.google.gson.stream.JsonWriter;
 
 import java.io.IOException;
@@ -42,8 +43,13 @@ public class ErrorHandlingGsonTypeAdapterFactory implements TypeAdapterFactory {
       public T read(JsonReader reader) throws IOException {
         try {
           return delegate.read(reader);
+        } catch (IOException e) {
+          throw e;
         } catch (Exception e) {
-          reader.skipValue();
+          JsonToken t = reader.peek();
+          if (t != JsonToken.END_OBJECT && t != JsonToken.END_ARRAY && t != JsonToken.END_DOCUMENT) {
+            reader.skipValue();
+          }
           return null;
         }
       }
