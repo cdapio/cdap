@@ -18,6 +18,7 @@ package io.cdap.cdap.internal.app.worker.sidecar;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import io.cdap.cdap.common.ServiceException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.discovery.URIScheme;
@@ -59,10 +60,17 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
-import java.util.ArrayDeque;
-import java.util.Deque;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import javax.ws.rs.GET;
 import javax.ws.rs.Path;
@@ -290,7 +298,7 @@ public class GcpMetadataHttpHandlerInternalTest {
       assertToken(service, "token-1", 3600);
       clock.advance(Duration.ofMinutes(10));
       assertToken(service, "token-1", 3000);
-      Assert.assertEquals(1, appFabric.provisionCount);
+      Assert.assertEquals(1, appFabric.provisionCount.get());
     } finally {
       service.stop();
     }
@@ -313,7 +321,7 @@ public class GcpMetadataHttpHandlerInternalTest {
       // Within the refresh buffer of token-1's expiry.
       clock.advance(Duration.ofMinutes(1));
       assertToken(service, "token-2", 3600);
-      Assert.assertEquals(2, appFabric.provisionCount);
+      Assert.assertEquals(2, appFabric.provisionCount.get());
     } finally {
       service.stop();
     }
@@ -334,7 +342,7 @@ public class GcpMetadataHttpHandlerInternalTest {
       // is served as is, with its real lifetime, instead of being fetched again.
       clock.advance(Duration.ofMinutes(56));
       assertToken(service, "token-2", 180);
-      Assert.assertEquals(2, appFabric.provisionCount);
+      Assert.assertEquals(2, appFabric.provisionCount.get());
     } finally {
       service.stop();
     }
@@ -350,7 +358,7 @@ public class GcpMetadataHttpHandlerInternalTest {
       setContext(service);
 
       assertToken(service, "token-1", 240);
-      Assert.assertEquals(1, appFabric.provisionCount);
+      Assert.assertEquals(1, appFabric.provisionCount.get());
     } finally {
       service.stop();
     }
@@ -367,14 +375,11 @@ public class GcpMetadataHttpHandlerInternalTest {
       setContext(service);
       assertToken(service, "token-1", 3600);
 
-      HttpResponse response = HttpRequests.execute(
-          withMetadataFlavor(HttpRequest.delete(new URL(baseUrl(service) + "/clear-context")))
-              .build());
-      Assert.assertEquals(200, response.getResponseCode());
+      clearContext(service);
       setContext(service);
 
       assertToken(service, "token-2", 3600);
-      Assert.assertEquals(2, appFabric.provisionCount);
+      Assert.assertEquals(2, appFabric.provisionCount.get());
     } finally {
       service.stop();
     }
@@ -446,12 +451,12 @@ public class GcpMetadataHttpHandlerInternalTest {
       setContext(service, "alice", "user-token-2");
       clock.advance(Duration.ofMinutes(2));
       assertToken(service, "token-1", 600);
-      Assert.assertEquals(1, appFabric.provisionCount);
+      Assert.assertEquals(1, appFabric.provisionCount.get());
 
       // A different user misses the sidecar cache so App Fabric enforces PROVISION_CREDENTIAL.
       setContext(service, "bob", "bob-token");
       assertToken(service, "token-bob", 600);
-      Assert.assertEquals(2, appFabric.provisionCount);
+      Assert.assertEquals(2, appFabric.provisionCount.get());
       Assert.assertEquals("Bearer bob-token",
           appFabric.lastAuthHeaders.get(Constants.Security.Headers.RUNTIME_TOKEN));
 
@@ -459,7 +464,7 @@ public class GcpMetadataHttpHandlerInternalTest {
       setContext(service, "alice", "user-token-2");
       clock.advance(Duration.ofMinutes(5));
       assertToken(service, "token-2", 3600);
-      Assert.assertEquals(3, appFabric.provisionCount);
+      Assert.assertEquals(3, appFabric.provisionCount.get());
       Assert.assertEquals("Bearer user-token-2",
           appFabric.lastAuthHeaders.get(Constants.Security.Headers.RUNTIME_TOKEN));
     } finally {
@@ -476,7 +481,305 @@ public class GcpMetadataHttpHandlerInternalTest {
     try {
       setContext(service);
       assertToken(service, "token-expired", 0);
-      Assert.assertEquals(1, appFabric.provisionCount);
+      Assert.assertEquals(1, appFabric.provisionCount.get());
+    } finally {
+      service.stop();
+    }
+  }
+
+  @Test
+  public void testFailedRefreshServesCachedTokenAndRecovers() throws Exception {
+    FakeAppFabric appFabric = new FakeAppFabric();
+    appFabric.issue("token-1", START.plus(Duration.ofMinutes(60)));
+    MutableClock clock = new MutableClock(START);
+    NettyHttpService service = startHandler(appFabric, new NoOpRemoteAuthenticator(), clock);
+    try {
+      setContext(service);
+      assertToken(service, "token-1", 3600);
+
+      // token-1 is within the refresh buffer, but App Fabric fails. It is still valid, so it
+      // keeps being served with its real remaining lifetime.
+      clock.advance(Duration.ofMinutes(56));
+      appFabric.respond(FakeAppFabric.serverError());
+      assertToken(service, "token-1", 240);
+      Assert.assertEquals(2, appFabric.provisionCount.get());
+
+      // Once App Fabric is healthy again, the next request gets the new token.
+      appFabric.issue("token-2", START.plus(Duration.ofMinutes(116)));
+      assertToken(service, "token-2", 3600);
+      Assert.assertEquals(3, appFabric.provisionCount.get());
+    } finally {
+      service.stop();
+    }
+  }
+
+  @Test
+  public void testFailedRefetchOfExpiredTokenFails() throws Exception {
+    FakeAppFabric appFabric = new FakeAppFabric();
+    appFabric.issue("token-1", START.plus(Duration.ofMinutes(60)));
+    MutableClock clock = new MutableClock(START);
+    NettyHttpService service = startHandler(appFabric, new NoOpRemoteAuthenticator(), clock);
+    try {
+      setContext(service);
+      assertToken(service, "token-1", 3600);
+
+      // Exactly at its expiry token-1 is no longer valid, so it is not served when App Fabric
+      // fails.
+      clock.advance(Duration.ofMinutes(60));
+      appFabric.respond(FakeAppFabric.serverError());
+      Assert.assertEquals(500, getToken(service, null).getResponseCode());
+      Assert.assertEquals(2, appFabric.provisionCount.get());
+    } finally {
+      service.stop();
+    }
+  }
+
+  @Test
+  public void testFailedRefreshThatOutlastsTheTokenFails() throws Exception {
+    FakeAppFabric appFabric = new FakeAppFabric();
+    appFabric.issue("token-1", START.plus(Duration.ofMinutes(60)));
+    MutableClock clock = new MutableClock(START);
+    NettyHttpService service = startHandler(appFabric, new NoOpRemoteAuthenticator(), clock);
+    try {
+      setContext(service);
+      assertToken(service, "token-1", 3600);
+
+      // token-1 is within the refresh buffer and still valid, but it expires while the refresh
+      // is failing. It is then reloaded like any expired token, and that failure is returned.
+      clock.advance(Duration.ofMinutes(56));
+      appFabric.respond(() -> {
+        clock.advance(Duration.ofMinutes(5));
+        return FakeAppFabric.serverError().get();
+      });
+      appFabric.respond(FakeAppFabric.serverError());
+      Assert.assertEquals(500, getToken(service, null).getResponseCode());
+      Assert.assertEquals(3, appFabric.provisionCount.get());
+    } finally {
+      service.stop();
+    }
+  }
+
+  @Test
+  public void testSuccessfulRefreshThatOutlastsTheTokenServesNewToken() throws Exception {
+    FakeAppFabric appFabric = new FakeAppFabric();
+    appFabric.issue("token-1", START.plus(Duration.ofMinutes(60)));
+    MutableClock clock = new MutableClock(START);
+    NettyHttpService service = startHandler(appFabric, new NoOpRemoteAuthenticator(), clock);
+    try {
+      setContext(service);
+      assertToken(service, "token-1", 3600);
+
+      // token-1 expires while it is being refreshed. The token that the refresh loaded is served,
+      // without fetching another one.
+      clock.advance(Duration.ofMinutes(56));
+      appFabric.respond(() -> {
+        clock.advance(Duration.ofMinutes(5));
+        return FakeAppFabric.tokenResponse("token-2", START.plus(Duration.ofMinutes(121)));
+      });
+      assertToken(service, "token-2", 3600);
+      Assert.assertEquals(2, appFabric.provisionCount.get());
+    } finally {
+      service.stop();
+    }
+  }
+
+  @Test
+  public void testRequestDuringRefreshGetsCachedTokenWithoutWaiting() throws Exception {
+    FakeAppFabric appFabric = new FakeAppFabric();
+    appFabric.issue("token-1", START.plus(Duration.ofMinutes(60)));
+    CountDownLatch entered = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    appFabric.respond(FakeAppFabric.blockingResponse(entered, release,
+        () -> FakeAppFabric.tokenResponse("token-2", START.plus(Duration.ofMinutes(116)))));
+    MutableClock clock = new MutableClock(START);
+    NettyHttpService service = startHandler(appFabric, new NoOpRemoteAuthenticator(), clock);
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      setContext(service);
+      assertToken(service, "token-1", 3600);
+
+      // The first request inside the refresh buffer refreshes token-1 and is held in App Fabric.
+      clock.advance(Duration.ofMinutes(56));
+      Future<HttpResponse> requestA = executor.submit(() -> getToken(service, null));
+      Assert.assertTrue("Timed out waiting for refresh to reach App Fabric",
+          entered.await(10, TimeUnit.SECONDS));
+
+      // A second request meanwhile gets the still-valid token-1 instead of waiting.
+      Future<HttpResponse> requestB = executor.submit(() -> getToken(service, null));
+      assertTokenResponse(requestB.get(10, TimeUnit.SECONDS), "token-1", 240);
+      Assert.assertFalse("Refresh request should still be blocked in App Fabric",
+          requestA.isDone());
+
+      release.countDown();
+      assertTokenResponse(requestA.get(10, TimeUnit.SECONDS), "token-2", 3600);
+      Assert.assertEquals(2, appFabric.provisionCount.get());
+    } finally {
+      release.countDown();
+      executor.shutdownNow();
+      executor.awaitTermination(10, TimeUnit.SECONDS);
+      service.stop();
+    }
+  }
+
+  @Test
+  public void testNotFoundInsideRefreshWindowKeepsServingCachedToken() throws Exception {
+    FakeAppFabric appFabric = new FakeAppFabric();
+    appFabric.issue("token-1", START.plus(Duration.ofMinutes(60)));
+    // The pod credential outlives the test, so the fallback can serve it.
+    long podExpiryEpochSecs = START.plus(Duration.ofMinutes(120)).getEpochSecond();
+    RemoteAuthenticator remoteAuthenticator = new FixedRemoteAuthenticator(new Credential(
+        "pod-token", Credential.CredentialType.EXTERNAL_BEARER, podExpiryEpochSecs));
+    MutableClock clock = new MutableClock(START);
+    NettyHttpService service = startHandler(appFabric, remoteAuthenticator, clock);
+    try {
+      setContext(service);
+      assertToken(service, "token-1", 3600);
+
+      // The namespace identity is gone (404) while token-1 is within the refresh buffer: token-1
+      // is served until it expires.
+      clock.advance(Duration.ofMinutes(56));
+      assertToken(service, "token-1", 240);
+      Assert.assertEquals(2, appFabric.provisionCount.get());
+
+      // After token-1 has expired (t=61m), the handler falls back to the pod credential (59m left).
+      clock.advance(Duration.ofMinutes(5));
+      assertToken(service, "pod-token", 3540);
+      Assert.assertEquals(3, appFabric.provisionCount.get());
+    } finally {
+      service.stop();
+    }
+  }
+
+  @Test
+  public void testFallbackDoesNotCarryOverToNextContext() throws Exception {
+    FakeAppFabric appFabric = new FakeAppFabric();
+    long podExpiryEpochSecs = START.plus(Duration.ofMinutes(30)).getEpochSecond();
+    RemoteAuthenticator remoteAuthenticator = new FixedRemoteAuthenticator(new Credential(
+        "pod-token", Credential.CredentialType.EXTERNAL_BEARER, podExpiryEpochSecs));
+    NettyHttpService service = startHandler(appFabric, remoteAuthenticator,
+        new MutableClock(START));
+    try {
+      // ns-a has no identity (404): it falls back to the pod credential, and asks App Fabric
+      // only once.
+      setContext(service, "ns-a", "alice", "user-token");
+      assertToken(service, "pod-token", 1800);
+      assertToken(service, "pod-token", 1800);
+      Assert.assertEquals(1, appFabric.provisionCount.get());
+
+      // A new context is provisioned again, even without a clear-context in between.
+      setContext(service, "ns-b", "alice", "user-token");
+      appFabric.issue("token-b", START.plus(Duration.ofMinutes(60)));
+      assertToken(service, "token-b", 3600);
+    } finally {
+      service.stop();
+    }
+  }
+
+  @Test
+  public void testLateNotFoundAfterClearContextDoesNotAffectNextContext() throws Exception {
+    FakeAppFabric appFabric = new FakeAppFabric();
+    CountDownLatch entered = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    appFabric.respond(FakeAppFabric.blockingResponse(entered, release,
+        () -> FakeAppFabric.response(404)));
+    long podExpiryEpochSecs = START.plus(Duration.ofMinutes(30)).getEpochSecond();
+    RemoteAuthenticator remoteAuthenticator = new FixedRemoteAuthenticator(new Credential(
+        "pod-token", Credential.CredentialType.EXTERNAL_BEARER, podExpiryEpochSecs));
+    NettyHttpService service = startHandler(appFabric, remoteAuthenticator,
+        new MutableClock(START));
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try {
+      setContext(service, "ns-a", "alice", "user-token");
+      Future<HttpResponse> requestA = executor.submit(() -> getToken(service, null));
+      Assert.assertTrue("Timed out waiting for ns-a provision to reach App Fabric",
+          entered.await(10, TimeUnit.SECONDS));
+
+      // The task of ns-a ends and one for ns-b starts while the request for ns-a is in flight.
+      clearContext(service);
+      setContext(service, "ns-b", "alice", "user-token");
+
+      // The request for ns-a now gets its NotFound and falls back to the pod credential.
+      release.countDown();
+      assertTokenResponse(requestA.get(10, TimeUnit.SECONDS), "pod-token", 1800);
+
+      // ns-b has an identity, and is still provisioned.
+      appFabric.issue("token-b", START.plus(Duration.ofMinutes(60)));
+      assertToken(service, "token-b", 3600);
+    } finally {
+      release.countDown();
+      executor.shutdownNow();
+      executor.awaitTermination(10, TimeUnit.SECONDS);
+      service.stop();
+    }
+  }
+
+  @Test
+  public void testScopesAreCachedSeparately() throws Exception {
+    String otherScope = "https://www.googleapis.com/auth/bigquery";
+    FakeAppFabric appFabric = new FakeAppFabric();
+    appFabric.issue("token-1", START.plus(Duration.ofMinutes(60)));
+    appFabric.issue("token-2", START.plus(Duration.ofMinutes(60)));
+    NettyHttpService service = startHandler(appFabric, new NoOpRemoteAuthenticator(),
+        new MutableClock(START));
+    try {
+      setContext(service);
+
+      assertTokenForScopes(service, "token-1", 3600, CLOUD_PLATFORM_SCOPE);
+      assertTokenForScopes(service, "token-2", 3600, otherScope);
+      Assert.assertEquals(2, appFabric.provisionCount.get());
+
+      assertTokenForScopes(service, "token-1", 3600, CLOUD_PLATFORM_SCOPE);
+      assertTokenForScopes(service, "token-2", 3600, otherScope);
+      Assert.assertEquals(2, appFabric.provisionCount.get());
+    } finally {
+      service.stop();
+    }
+  }
+
+  @Test
+  public void testNullUserIdIsCached() throws Exception {
+    FakeAppFabric appFabric = new FakeAppFabric();
+    appFabric.issue("token-1", START.plus(Duration.ofMinutes(60)));
+    NettyHttpService service = startHandler(appFabric, new NoOpRemoteAuthenticator(),
+        new MutableClock(START));
+    try {
+      setContext(service, null, null);
+
+      assertToken(service, "token-1", 3600);
+      assertToken(service, "token-1", 3600);
+      Assert.assertEquals(1, appFabric.provisionCount.get());
+    } finally {
+      service.stop();
+    }
+  }
+
+  @Test
+  public void testSetContextRejectsEmptyBodyOrMissingNamespace() throws Exception {
+    FakeAppFabric appFabric = new FakeAppFabric();
+    appFabric.issue("token-1", START.plus(Duration.ofMinutes(60)));
+    NettyHttpService service = startHandler(appFabric, new NoOpRemoteAuthenticator(),
+        new MutableClock(START));
+    try {
+      setContext(service);
+      assertToken(service, "token-1", 3600);
+      URL setContextUrl = new URL(baseUrl(service) + "/set-context");
+
+      HttpResponse response = HttpRequests.execute(
+          withMetadataFlavor(HttpRequest.put(setContextUrl)).build());
+      Assert.assertEquals(400, response.getResponseCode());
+      // The existing context is untouched.
+      assertToken(service, "token-1", 3600);
+
+      // A context without a namespace is rejected too.
+      response = HttpRequests.execute(
+          withMetadataFlavor(HttpRequest.put(setContextUrl)).withBody("{}").build());
+      Assert.assertEquals(400, response.getResponseCode());
+      assertToken(service, "token-1", 3600);
+
+      response = HttpRequests.execute(withMetadataFlavor(HttpRequest.put(setContextUrl))
+          .withBody("{\"namespace\":\"\"}").build());
+      Assert.assertEquals(400, response.getResponseCode());
+      assertToken(service, "token-1", 3600);
     } finally {
       service.stop();
     }
@@ -520,15 +823,27 @@ public class GcpMetadataHttpHandlerInternalTest {
     setContext(service, "alice", "user-token");
   }
 
-  private static void setContext(NettyHttpService service, String userId,
+  private static void setContext(NettyHttpService service, @Nullable String userId,
       @Nullable String userToken) throws Exception {
+    setContext(service, "test", userId, userToken);
+  }
+
+  private static void setContext(NettyHttpService service, String namespace,
+      @Nullable String userId, @Nullable String userToken) throws Exception {
     Credential credential = userToken == null
         ? null : new Credential(userToken, Credential.CredentialType.EXTERNAL_BEARER);
     GcpMetadataTaskContext context =
-        new GcpMetadataTaskContext("test", userId, "0.0.0.0", credential);
+        new GcpMetadataTaskContext(namespace, userId, "0.0.0.0", credential);
     HttpResponse response = HttpRequests.execute(
         withMetadataFlavor(HttpRequest.put(new URL(baseUrl(service) + "/set-context")))
             .withBody(GSON.toJson(context, GcpMetadataTaskContext.class)).build());
+    Assert.assertEquals(200, response.getResponseCode());
+  }
+
+  private static void clearContext(NettyHttpService service) throws Exception {
+    HttpResponse response = HttpRequests.execute(
+        withMetadataFlavor(HttpRequest.delete(new URL(baseUrl(service) + "/clear-context")))
+            .build());
     Assert.assertEquals(200, response.getResponseCode());
   }
 
@@ -548,7 +863,11 @@ public class GcpMetadataHttpHandlerInternalTest {
 
   private static void assertTokenForScopes(NettyHttpService service, String expectedToken,
       long expectedExpiresInSecs, @Nullable String scopes) throws Exception {
-    HttpResponse response = getToken(service, scopes);
+    assertTokenResponse(getToken(service, scopes), expectedToken, expectedExpiresInSecs);
+  }
+
+  private static void assertTokenResponse(HttpResponse response, String expectedToken,
+      long expectedExpiresInSecs) {
     Assert.assertEquals(200, response.getResponseCode());
     GcpTokenResponse token =
         GSON.fromJson(response.getResponseBodyAsString(), GcpTokenResponse.class);
@@ -559,17 +878,27 @@ public class GcpMetadataHttpHandlerInternalTest {
   }
 
   /**
-   * Stands in for the App Fabric credential provisioning endpoint. Hands out the queued tokens in
-   * order, or responds 404 (no namespace identity) when none are queued.
+   * Stands in for the App Fabric credential provisioning endpoint. Answers each provision request
+   * with the next queued response, or with 404 (no namespace identity) when none is queued.
    */
   private static final class FakeAppFabric {
-    private final Deque<ProvisionedCredential> tokens = new ArrayDeque<>();
-    private final Map<String, String> lastAuthHeaders = new HashMap<>();
-    private InternalAuthenticator internalAuthenticator;
-    private int provisionCount;
+    private final Queue<Supplier<HttpResponse>> responses = new ConcurrentLinkedQueue<>();
+    private final AtomicInteger provisionCount = new AtomicInteger();
+    private volatile Map<String, String> lastAuthHeaders = new HashMap<>();
+    private volatile InternalAuthenticator internalAuthenticator;
 
+    /**
+     * Queues a successful response carrying the given token.
+     */
     void issue(String token, Instant expiry) {
-      tokens.add(new ProvisionedCredential(token, expiry));
+      respond(() -> tokenResponse(token, expiry));
+    }
+
+    /**
+     * Queues a response that is computed on the thread of the provision request it answers.
+     */
+    void respond(Supplier<HttpResponse> response) {
+      responses.add(response);
     }
 
     RemoteClientFactory remoteClientFactory() throws Exception {
@@ -592,19 +921,50 @@ public class GcpMetadataHttpHandlerInternalTest {
       return remoteClientFactory;
     }
 
-    private synchronized HttpResponse provision() {
-      lastAuthHeaders.clear();
+    private HttpResponse provision() {
+      provisionCount.incrementAndGet();
+      Map<String, String> authHeaders = new HashMap<>();
       if (internalAuthenticator != null) {
-        internalAuthenticator.applyInternalAuthenticationHeaders(lastAuthHeaders::put);
+        internalAuthenticator.applyInternalAuthenticationHeaders(authHeaders::put);
       }
+      lastAuthHeaders = authHeaders;
+      Supplier<HttpResponse> response = responses.poll();
+      return response == null ? response(404) : response.get();
+    }
+
+    // Mirrors RemoteClient, which throws for a 500 response instead of returning it.
+    static Supplier<HttpResponse> serverError() {
+      return () -> {
+        throw new ServiceException(String.format(
+            "Service %s is not available with response code (500): ",
+            Constants.Service.APP_FABRIC_HTTP), null, null,
+            HttpResponseStatus.INTERNAL_SERVER_ERROR);
+      };
+    }
+
+    static Supplier<HttpResponse> blockingResponse(CountDownLatch entered, CountDownLatch release,
+        Supplier<HttpResponse> response) {
+      return () -> {
+        entered.countDown();
+        try {
+          release.await(10, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+        return response.get();
+      };
+    }
+
+    static HttpResponse tokenResponse(String token, Instant expiry) {
+      HttpResponse response = response(200);
+      Mockito.when(response.getResponseBodyAsString())
+          .thenReturn(GSON.toJson(new ProvisionedCredential(token, expiry)));
+      return response;
+    }
+
+    static HttpResponse response(int code) {
       HttpResponse response = Mockito.mock(HttpResponse.class);
-      if (tokens.isEmpty()) {
-        Mockito.when(response.getResponseCode()).thenReturn(404);
-        return response;
-      }
-      provisionCount++;
-      Mockito.when(response.getResponseCode()).thenReturn(200);
-      Mockito.when(response.getResponseBodyAsString()).thenReturn(new Gson().toJson(tokens.poll()));
+      Mockito.when(response.getResponseCode()).thenReturn(code);
       return response;
     }
   }
