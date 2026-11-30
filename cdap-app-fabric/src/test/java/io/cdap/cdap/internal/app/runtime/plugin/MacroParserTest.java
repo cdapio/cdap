@@ -24,8 +24,10 @@ import io.cdap.cdap.api.macro.InvalidMacroException;
 import io.cdap.cdap.api.macro.MacroEvaluator;
 import io.cdap.cdap.api.macro.MacroObjectType;
 import io.cdap.cdap.api.macro.MacroParserOptions;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import org.junit.Assert;
 import org.junit.Test;
@@ -716,5 +718,151 @@ public class MacroParserTest {
         evaluator, MacroParserOptions.builder().setFunctionWhitelist("conn").build());
     Assert.assertEquals("${unknownFunc(${secure(secret_key)})}",
                         connOnlyParser.parse("${unknownFunc(${secure(secret_key)})}"));
+  }
+
+  /**
+   * Evaluator for the review regression tests. Records every evaluator call so tests can assert
+   * that a secret never reaches another macro function.
+   */
+  private static final class RecordingEvaluator implements MacroEvaluator {
+    private static final String SECRET = "S3CR3T_VALUE";
+    private static final String TOKEN = "FAKE_OAUTH_TOKEN_VALUE";
+    private final List<String> calls = new ArrayList<>();
+    private final Map<String, String> secrets = new HashMap<>(
+        ImmutableMap.of("k", SECRET, "braced", "pa${ss}word"));
+
+    @Override
+    public String lookup(String property) throws InvalidMacroException {
+      calls.add("lookup:" + property);
+      if ("path".equals(property)) {
+        return "2026/11";
+      }
+      throw new InvalidMacroException("Argument '" + property + "' is not defined.");
+    }
+
+    @Override
+    public String evaluate(String macroFunction, String... arguments) throws InvalidMacroException {
+      calls.add(macroFunction + ":" + String.join(",", arguments));
+      if ("secure".equals(macroFunction)) {
+        String value = secrets.get(arguments[0]);
+        if (value == null) {
+          throw new InvalidMacroException("Failed to resolve macro 'secure'.");
+        }
+        return value;
+      }
+      if ("oauthAccessToken".equals(macroFunction) || "oauth".equals(macroFunction)) {
+        return TOKEN;
+      }
+      throw new InvalidMacroException("Unsupported macro function '" + macroFunction + "'.");
+    }
+
+    @Override
+    public Map<String, String> evaluateMap(String macroFunction, String... arguments)
+        throws InvalidMacroException {
+      calls.add(macroFunction + "(map):" + String.join(",", arguments));
+      return Collections.singletonMap("project", "p");
+    }
+
+    @Override
+    public MacroObjectType evaluateAs(String macroFunction) {
+      return "conn".equals(macroFunction) ? MacroObjectType.MAP : MacroObjectType.STRING;
+    }
+
+    private boolean secretPassedToAnotherFunction() {
+      return calls.stream().anyMatch(c -> !c.startsWith("secure:") && !c.startsWith("oauth")
+          && (c.contains(SECRET) || c.contains(TOKEN)));
+    }
+  }
+
+  private static MacroParser studioParser(MacroEvaluator evaluator) {
+    return new MacroParser(evaluator, MacroParserOptions.builder()
+        .setEscaping(false)
+        .skipInvalidMacros()
+        .setFunctionWhitelist("conn", "secure", "oauth", "oauthAccessToken")
+        .build());
+  }
+
+  private static void assertRejectedWithoutLeak(MacroParser parser, RecordingEvaluator evaluator,
+                                                String payload) {
+    try {
+      String result = parser.parse(payload);
+      Assert.fail("Expected InvalidMacroException for " + payload + " but got " + result);
+    } catch (InvalidMacroException e) {
+      Assert.assertFalse("Message leaked a secret for " + payload,
+                         e.getMessage().contains(RecordingEvaluator.SECRET)
+                           || e.getMessage().contains(RecordingEvaluator.TOKEN));
+      Assert.assertNull(e.getCause());
+    }
+    Assert.assertFalse("Secret reached another macro function for " + payload + ": "
+                         + evaluator.calls, evaluator.secretPassedToAnotherFunction());
+  }
+
+  @Test
+  public void testStrayBraceCannotSmuggleSensitiveValueIntoOuterMacro() {
+    String[] payloads = {
+      "${conn(}${secure(k)})}",
+      "${foo(}${secure(k)})}",
+      "${foo(}${oauthAccessToken(p,c)})}",
+      "${conn(}x${secure(k)}y)}",
+    };
+    for (String payload : payloads) {
+      RecordingEvaluator evaluator = new RecordingEvaluator();
+      assertRejectedWithoutLeak(studioParser(evaluator), evaluator, payload);
+      RecordingEvaluator defaultEvaluator = new RecordingEvaluator();
+      assertRejectedWithoutLeak(new MacroParser(defaultEvaluator), defaultEvaluator, payload);
+    }
+  }
+
+  @Test
+  public void testOauthMacrosCannotBeNested() {
+    String[] payloads = {
+      "${conn(${oauthAccessToken(p,c)})}",
+      "${secure(${oauthAccessToken(p,c)})}",
+      "${foo(${oauthAccessToken(p,c)})}",
+      "${foo(${oauth(p,c)})}",
+      "${${oauthAccessToken(p,c)}}",
+    };
+    for (String payload : payloads) {
+      RecordingEvaluator evaluator = new RecordingEvaluator();
+      assertRejectedWithoutLeak(studioParser(evaluator), evaluator, payload);
+      Assert.assertTrue("oauth evaluator must not run for " + payload,
+                        evaluator.calls.stream().noneMatch(c -> c.startsWith("oauth")));
+    }
+    // Top-level OAuth macros keep working.
+    Assert.assertEquals(RecordingEvaluator.TOKEN,
+                        studioParser(new RecordingEvaluator()).parse("${oauthAccessToken(p,c)}"));
+    Assert.assertEquals("Bearer " + RecordingEvaluator.TOKEN,
+                        studioParser(new RecordingEvaluator()).parse("Bearer ${oauth(p,c)}"));
+  }
+
+  @Test
+  public void testSiblingMacroErrorsKeepOriginalDiagnostics() {
+    assertErrorMessage("gs://${bucket}/${path}", "Argument 'bucket' is not defined.");
+    assertErrorMessage("gs://${path}/${bucket}", "Argument 'bucket' is not defined.");
+    assertErrorMessage("${secure(missing)}-${path}", "Failed to resolve macro 'secure'.");
+    assertErrorMessage("${path}-${secure(missing)}", "Failed to resolve macro 'secure'.");
+    // Errors from macros that consume a substituted value stay sanitized.
+    assertErrorMessage("${${path}}", "Failed to resolve macro argument.");
+    assertErrorMessage("${foo(${path})}", "Failed to resolve nested macro.");
+  }
+
+  private static void assertErrorMessage(String payload, String expected) {
+    try {
+      new MacroParser(new RecordingEvaluator()).parse(payload);
+      Assert.fail("Expected InvalidMacroException for " + payload);
+    } catch (InvalidMacroException e) {
+      Assert.assertEquals("Unexpected message for " + payload, expected, e.getMessage());
+    }
+  }
+
+  @Test
+  public void testSensitiveValueContainingMacroSyntaxIsNotRejected() {
+    // A secret whose own text looks like a macro is returned as-is in skip-invalid mode.
+    Assert.assertEquals("pa${ss}word", studioParser(new RecordingEvaluator()).parse(
+        "${secure(braced)}"));
+    Assert.assertEquals("a-2026/11-" + RecordingEvaluator.SECRET,
+                        studioParser(new RecordingEvaluator()).parse("a-${path}-${secure(k)}"));
+    Assert.assertEquals("{\"pw\":\"" + RecordingEvaluator.SECRET + "\"}",
+                        studioParser(new RecordingEvaluator()).parse("{\"pw\":\"${secure(k)}\"}"));
   }
 }
