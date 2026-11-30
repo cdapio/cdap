@@ -16,6 +16,7 @@
 
 package io.cdap.cdap.common.internal.remote;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
@@ -28,6 +29,7 @@ import io.cdap.common.http.HttpResponse;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.time.Clock;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 
@@ -40,8 +42,24 @@ public class GceRemoteAuthenticator implements RemoteAuthenticator {
   public static final String GCE_REMOTE_AUTHENTICATOR_NAME = "gce-remote-authenticator";
 
   private static final Gson GSON = new Gson();
+  private static final URI METADATA_SERVER_URI = URI.create(
+      URIScheme.HTTP.getScheme() + "://metadata.google.internal");
+  private static final String TOKEN_PATH =
+      "/computeMetadata/v1/instance/service-accounts/default/token";
 
+  private final URI metadataServerUri;
+  private final Clock clock;
   private volatile AccessToken accessToken;
+
+  public GceRemoteAuthenticator() {
+    this(METADATA_SERVER_URI, Clock.systemUTC());
+  }
+
+  @VisibleForTesting
+  GceRemoteAuthenticator(URI metadataServerUri, Clock clock) {
+    this.metadataServerUri = metadataServerUri;
+    this.clock = clock;
+  }
 
   @Override
   public String getName() {
@@ -50,8 +68,7 @@ public class GceRemoteAuthenticator implements RemoteAuthenticator {
 
   @Override
   public Credential getCredentials() throws IOException {
-    return new Credential(getAccessToken(null).getToken(),
-        Credential.CredentialType.EXTERNAL_BEARER);
+    return getAccessToken(null).toCredential();
   }
 
   /**
@@ -60,8 +77,7 @@ public class GceRemoteAuthenticator implements RemoteAuthenticator {
   @Nullable
   @Override
   public Credential getCredentials(String scopes) throws IOException {
-    return new Credential(getAccessToken(scopes).getToken(),
-        Credential.CredentialType.EXTERNAL_BEARER);
+    return getAccessToken(scopes).toCredential();
   }
 
   /**
@@ -69,20 +85,14 @@ public class GceRemoteAuthenticator implements RemoteAuthenticator {
    */
   private AccessToken getAccessToken(@Nullable String scopes) throws IOException {
     AccessToken accessToken = this.accessToken;
-    if (accessToken != null && !accessToken.isExpired()) {
+    if (accessToken != null && !accessToken.isExpired(clock)) {
       return accessToken;
     }
 
     URI uri;
     try {
-      uri = new URI(URIScheme.HTTP.getScheme(), "metadata.google.internal",
-          "/computeMetadata/v1/instance/service-accounts/default/token",
-          null, null);
-      if (!Strings.isNullOrEmpty(scopes)) {
-        uri = new URI(URIScheme.HTTP.getScheme(), "metadata.google.internal",
-            "/computeMetadata/v1/instance/service-accounts/default/token",
-            String.format("scopes=%s", scopes), null);
-      }
+      uri = new URI(metadataServerUri.getScheme(), metadataServerUri.getAuthority(), TOKEN_PATH,
+          Strings.isNullOrEmpty(scopes) ? null : String.format("scopes=%s", scopes), null);
     } catch (URISyntaxException e) {
       throw new IOException(e);
     }
@@ -96,7 +106,8 @@ public class GceRemoteAuthenticator implements RemoteAuthenticator {
     this.accessToken = accessToken = new AccessToken(
         jsonObj.getAsJsonPrimitive("token_type").getAsString(),
         jsonObj.getAsJsonPrimitive("access_token").getAsString(),
-        jsonObj.getAsJsonPrimitive("expires_in").getAsLong()
+        jsonObj.getAsJsonPrimitive("expires_in").getAsLong(),
+        clock.millis()
     );
     return accessToken;
   }
@@ -111,12 +122,12 @@ public class GceRemoteAuthenticator implements RemoteAuthenticator {
     private final long expiryMillis;
     private final long creationTimeMillis;
 
-    AccessToken(String type, String token, long expirySeconds) {
+    AccessToken(String type, String token, long expirySeconds, long creationTimeMillis) {
       this.type = type;
       this.token = token;
       // It's safe to reduce 5 seconds since the metadata server will not return token that expires in < 60 seconds.
       this.expiryMillis = TimeUnit.SECONDS.toMillis(expirySeconds - 5);
-      this.creationTimeMillis = System.currentTimeMillis();
+      this.creationTimeMillis = creationTimeMillis;
     }
 
     String getType() {
@@ -127,8 +138,18 @@ public class GceRemoteAuthenticator implements RemoteAuthenticator {
       return token;
     }
 
-    boolean isExpired() {
-      return System.currentTimeMillis() - creationTimeMillis >= expiryMillis;
+    boolean isExpired(Clock clock) {
+      return clock.millis() - creationTimeMillis >= expiryMillis;
+    }
+
+    /**
+     * Returns the token as a {@link Credential} whose expiry is in epoch seconds, as other
+     * {@link RemoteAuthenticator}s report it. It uses the same 5 second margin as
+     * {@link #isExpired}, so callers never hold the token past the point this class would renew it.
+     */
+    Credential toCredential() {
+      return new Credential(token, Credential.CredentialType.EXTERNAL_BEARER,
+          TimeUnit.MILLISECONDS.toSeconds(creationTimeMillis + expiryMillis));
     }
   }
 }
