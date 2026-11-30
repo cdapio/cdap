@@ -24,13 +24,17 @@ import io.cdap.cdap.api.dataset.DatasetProperties;
 import io.cdap.cdap.api.dataset.DatasetSpecification;
 import io.cdap.cdap.common.ConflictException;
 import io.cdap.cdap.common.HandlerException;
+import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.proto.DatasetTypeMeta;
 import io.cdap.cdap.proto.id.DatasetId;
+import io.cdap.cdap.proto.security.Credential;
+import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
+import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.common.http.HttpMethod;
 import io.cdap.common.http.HttpRequest;
@@ -53,11 +57,14 @@ public class RemoteDatasetOpExecutor implements DatasetOpExecutor {
 
   private final RemoteClient remoteClient;
   private final AuthenticationContext authenticationContext;
+  private final boolean internalAuthEnabled;
 
   @Inject
-  public RemoteDatasetOpExecutor(AuthenticationContext authenticationContext,
+  public RemoteDatasetOpExecutor(CConfiguration cConf,
+      AuthenticationContext authenticationContext,
       RemoteClientFactory remoteClientFactory) {
     this.authenticationContext = authenticationContext;
+    this.internalAuthEnabled = SecurityUtil.isInternalAuthEnabled(cConf);
     this.remoteClient = remoteClientFactory.createRemoteClient(
         Constants.Service.DATASET_EXECUTOR,
         new DefaultHttpRequestConfig(false), Constants.Gateway.API_VERSION_3);
@@ -121,17 +128,38 @@ public class RemoteDatasetOpExecutor implements DatasetOpExecutor {
       if (body != null) {
         builder.withBody(body);
       }
-      String userId = authenticationContext.getPrincipal().getName();
-      if (userId != null) {
-        builder.addHeader(Constants.Security.Headers.USER_ID, userId);
-      }
-      HttpResponse httpResponse = remoteClient.execute(builder.build());
+      HttpResponse httpResponse = executeRequest(builder);
       LOG.trace("executed POST on {} with body {}: {}", path, body, httpResponse.getResponseCode());
       verifyResponse(httpResponse);
       return httpResponse;
     } catch (Exception e) {
       LOG.trace("Caught exception for POST on {} with body {}", path, body, e);
       throw e;
+    }
+  }
+
+  private HttpResponse executeRequest(HttpRequest.Builder builder)
+      throws IOException, UnauthorizedException {
+    if (!internalAuthEnabled) {
+      String userId = authenticationContext.getPrincipal().getName();
+      if (userId != null) {
+        builder.addHeader(Constants.Security.Headers.USER_ID, userId);
+      }
+      return remoteClient.execute(builder.build());
+    }
+
+    String savedUserId = SecurityRequestContext.getUserId();
+    Credential savedUserCredential = SecurityRequestContext.getUserCredential();
+    String savedUserIp = SecurityRequestContext.getUserIp();
+    try {
+      // Clear user details so SystemAuthenticationContext mints a signed system INTERNAL token
+      // while preserving audit log context on this thread.
+      SecurityRequestContext.resetUserDetails();
+      return remoteClient.execute(builder.build());
+    } finally {
+      SecurityRequestContext.setUserId(savedUserId);
+      SecurityRequestContext.setUserCredential(savedUserCredential);
+      SecurityRequestContext.setUserIp(savedUserIp);
     }
   }
 
