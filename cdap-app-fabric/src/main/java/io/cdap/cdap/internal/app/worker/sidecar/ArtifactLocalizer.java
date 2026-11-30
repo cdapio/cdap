@@ -84,7 +84,9 @@ import org.slf4j.LoggerFactory;
 public class ArtifactLocalizer extends AbstractArtifactLocalizer {
 
   private static final Logger LOG = LoggerFactory.getLogger(ArtifactLocalizer.class);
-  private static final Striped<Lock> UNPACK_LOCKS = Striped.lock(64);
+  // Shared across ArtifactLocalizer instances in the JVM so concurrent unpacks of the same path
+  // serialize while unrelated artifacts rarely collide.
+  private static final Striped<Lock> UNPACK_LOCKS = Striped.lazyWeakLock(1024);
 
   private final CConfiguration cConf;
   private final ArtifactManagerFactory artifactManagerFactory;
