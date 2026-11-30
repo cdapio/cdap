@@ -85,8 +85,8 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
   private final GcpWorkloadIdentityInternalAuthenticator gcpWorkloadIdentityInternalAuthenticator;
   private volatile GcpMetadataTaskContext gcpMetadataTaskContext;
   private final LoadingCache<ProvisionedCredentialCacheKey, CachedToken> credentialLoadingCache;
-  // The context whose provision call returned NotFound; requests under it fall back to the pod
-  // credential.
+  // The context whose provision call returned NotFound; requests under it fall back to the
+  // default credential.
   @Nullable
   private volatile GcpMetadataTaskContext contextWithoutCredentialIdentity;
 

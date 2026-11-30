@@ -387,23 +387,23 @@ public class GcpMetadataHttpHandlerInternalTest {
 
   @Test
   public void testFallbackTokenReportsRemainingLifetime() throws Exception {
-    // No namespace identity, so the handler falls back to the pod's own credentials, whose
+    // No namespace identity, so the handler falls back to the default credentials, whose
     // expiry is reported in epoch seconds.
     FakeAppFabric appFabric = new FakeAppFabric();
     long expiryEpochSecs = START.plus(Duration.ofMinutes(30)).getEpochSecond();
     RemoteAuthenticator remoteAuthenticator = new FixedRemoteAuthenticator(
-        new Credential("pod-token", Credential.CredentialType.EXTERNAL_BEARER, expiryEpochSecs));
+        new Credential("fallback-token", Credential.CredentialType.EXTERNAL_BEARER, expiryEpochSecs));
     MutableClock clock = new MutableClock(START);
     NettyHttpService service = startHandler(appFabric, remoteAuthenticator, clock);
     try {
       setContext(service);
 
-      assertToken(service, "pod-token", 1800);
+      assertToken(service, "fallback-token", 1800);
       clock.advance(Duration.ofMinutes(10));
-      assertToken(service, "pod-token", 1200);
-      assertTokenForScopes(service, "pod-token", 1200, CLOUD_PLATFORM_SCOPE);
+      assertToken(service, "fallback-token", 1200);
+      assertTokenForScopes(service, "fallback-token", 1200, CLOUD_PLATFORM_SCOPE);
       clock.advance(Duration.ofMinutes(5));
-      assertTokenForScopes(service, "pod-token", 900, CLOUD_PLATFORM_SCOPE);
+      assertTokenForScopes(service, "fallback-token", 900, CLOUD_PLATFORM_SCOPE);
     } finally {
       service.stop();
     }
@@ -413,7 +413,7 @@ public class GcpMetadataHttpHandlerInternalTest {
   public void testFallbackTokenWithoutExpiryFails() throws Exception {
     FakeAppFabric appFabric = new FakeAppFabric();
     RemoteAuthenticator remoteAuthenticator = new FixedRemoteAuthenticator(
-        new Credential("pod-token", Credential.CredentialType.EXTERNAL_BEARER));
+        new Credential("fallback-token", Credential.CredentialType.EXTERNAL_BEARER));
     NettyHttpService service = startHandler(appFabric, remoteAuthenticator,
         new MutableClock(START));
     try {
@@ -625,10 +625,10 @@ public class GcpMetadataHttpHandlerInternalTest {
   public void testNotFoundInsideRefreshWindowKeepsServingCachedToken() throws Exception {
     FakeAppFabric appFabric = new FakeAppFabric();
     appFabric.issue("token-1", START.plus(Duration.ofMinutes(60)));
-    // The pod credential outlives the test, so the fallback can serve it.
-    long podExpiryEpochSecs = START.plus(Duration.ofMinutes(120)).getEpochSecond();
+    // The fallback credential outlives the test, so the fallback can serve it.
+    long fallbackExpiryEpochSecs = START.plus(Duration.ofMinutes(120)).getEpochSecond();
     RemoteAuthenticator remoteAuthenticator = new FixedRemoteAuthenticator(new Credential(
-        "pod-token", Credential.CredentialType.EXTERNAL_BEARER, podExpiryEpochSecs));
+        "fallback-token", Credential.CredentialType.EXTERNAL_BEARER, fallbackExpiryEpochSecs));
     MutableClock clock = new MutableClock(START);
     NettyHttpService service = startHandler(appFabric, remoteAuthenticator, clock);
     try {
@@ -641,9 +641,9 @@ public class GcpMetadataHttpHandlerInternalTest {
       assertToken(service, "token-1", 240);
       Assert.assertEquals(2, appFabric.provisionCount.get());
 
-      // After token-1 has expired (t=61m), the handler falls back to the pod credential (59m left).
+      // After token-1 has expired (t=61m), the handler falls back to the fallback credential (59m left).
       clock.advance(Duration.ofMinutes(5));
-      assertToken(service, "pod-token", 3540);
+      assertToken(service, "fallback-token", 3540);
       Assert.assertEquals(3, appFabric.provisionCount.get());
     } finally {
       service.stop();
@@ -653,17 +653,17 @@ public class GcpMetadataHttpHandlerInternalTest {
   @Test
   public void testFallbackDoesNotCarryOverToNextContext() throws Exception {
     FakeAppFabric appFabric = new FakeAppFabric();
-    long podExpiryEpochSecs = START.plus(Duration.ofMinutes(30)).getEpochSecond();
+    long fallbackExpiryEpochSecs = START.plus(Duration.ofMinutes(30)).getEpochSecond();
     RemoteAuthenticator remoteAuthenticator = new FixedRemoteAuthenticator(new Credential(
-        "pod-token", Credential.CredentialType.EXTERNAL_BEARER, podExpiryEpochSecs));
+        "fallback-token", Credential.CredentialType.EXTERNAL_BEARER, fallbackExpiryEpochSecs));
     NettyHttpService service = startHandler(appFabric, remoteAuthenticator,
         new MutableClock(START));
     try {
-      // ns-a has no identity (404): it falls back to the pod credential, and asks App Fabric
+      // ns-a has no identity (404): it falls back to the fallback credential, and asks App Fabric
       // only once.
       setContext(service, "ns-a", "alice", "user-token");
-      assertToken(service, "pod-token", 1800);
-      assertToken(service, "pod-token", 1800);
+      assertToken(service, "fallback-token", 1800);
+      assertToken(service, "fallback-token", 1800);
       Assert.assertEquals(1, appFabric.provisionCount.get());
 
       // A new context is provisioned again, even without a clear-context in between.
@@ -682,9 +682,9 @@ public class GcpMetadataHttpHandlerInternalTest {
     CountDownLatch release = new CountDownLatch(1);
     appFabric.respond(FakeAppFabric.blockingResponse(entered, release,
         () -> FakeAppFabric.response(404)));
-    long podExpiryEpochSecs = START.plus(Duration.ofMinutes(30)).getEpochSecond();
+    long fallbackExpiryEpochSecs = START.plus(Duration.ofMinutes(30)).getEpochSecond();
     RemoteAuthenticator remoteAuthenticator = new FixedRemoteAuthenticator(new Credential(
-        "pod-token", Credential.CredentialType.EXTERNAL_BEARER, podExpiryEpochSecs));
+        "fallback-token", Credential.CredentialType.EXTERNAL_BEARER, fallbackExpiryEpochSecs));
     NettyHttpService service = startHandler(appFabric, remoteAuthenticator,
         new MutableClock(START));
     ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -698,9 +698,9 @@ public class GcpMetadataHttpHandlerInternalTest {
       clearContext(service);
       setContext(service, "ns-b", "alice", "user-token");
 
-      // The request for ns-a now gets its NotFound and falls back to the pod credential.
+      // The request for ns-a now gets its NotFound and falls back to the fallback credential.
       release.countDown();
-      assertTokenResponse(requestA.get(10, TimeUnit.SECONDS), "pod-token", 1800);
+      assertTokenResponse(requestA.get(10, TimeUnit.SECONDS), "fallback-token", 1800);
 
       // ns-b has an identity, and is still provisioned.
       appFabric.issue("token-b", START.plus(Duration.ofMinutes(60)));
