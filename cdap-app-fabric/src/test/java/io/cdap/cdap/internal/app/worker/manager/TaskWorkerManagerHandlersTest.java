@@ -114,8 +114,8 @@ public class TaskWorkerManagerHandlersTest {
 
     CConfiguration cConf = CConfiguration.create();
     TaskWorkerLeaseManager leaseManager = new TaskWorkerLeaseManager(cConf, System::nanoTime);
-    TaskWorkerStatus saturatedPod = new TaskWorkerStatus("namespace-A", 10, null, 0L);
-    leaseManager.getRegistry().put("127.0.0.1:8080", saturatedPod);
+    TaskWorkerStatus saturatedWorker = new TaskWorkerStatus("namespace-A", 10, null, 0L);
+    leaseManager.getRegistry().put("127.0.0.1:8080", saturatedWorker);
 
     TaskWorkerManagerFrontendHandler frontendHandler =
         new TaskWorkerManagerFrontendHandler(leaseManager, mockDiscovery, true);
@@ -136,33 +136,33 @@ public class TaskWorkerManagerHandlersTest {
 
   @Test
   public void testConcurrencyCappingAndNamespaceIsolation() {
-    TaskWorkerStatus pod1 = new TaskWorkerStatus(null, 0, null, 0L);
-    TaskWorkerStatus pod2 = new TaskWorkerStatus(null, 0, null, 0L);
+    TaskWorkerStatus worker1 = new TaskWorkerStatus(null, 0, null, 0L);
+    TaskWorkerStatus worker2 = new TaskWorkerStatus(null, 0, null, 0L);
 
     // Tested on TaskWorkerStatus directly, since the handler's async connect can't run on an
     // EmbeddedChannel.
-    boolean acquired = pod1.tryClaimFreshLease("namespace-A", 10, 1L);
+    boolean acquired = worker1.tryClaimFreshLease("namespace-A", 10, 1L);
     assertTrue(acquired);
-    assertEquals("namespace-A", pod1.getLeasedNamespace());
-    assertEquals(1, pod1.getInflightRequests());
+    assertEquals("namespace-A", worker1.getLeasedNamespace());
+    assertEquals(1, worker1.getInflightRequests());
 
     // Cap to 10
     for (int i = 2; i <= 10; i++) {
-      assertTrue(pod1.tryAcquireWarmLease("namespace-A", 10, i));
+      assertTrue(worker1.tryAcquireWarmLease("namespace-A", 10, i));
     }
-    assertEquals(10, pod1.getInflightRequests());
+    assertEquals(10, worker1.getInflightRequests());
 
-    // 11th request for namespace-A must fail on Pod 1, spill to Pod 2
-    assertFalse(pod1.tryAcquireWarmLease("namespace-A", 10, 11L));
-    assertTrue(pod2.tryClaimFreshLease("namespace-A", 10, 11L));
-    assertEquals("namespace-A", pod2.getLeasedNamespace());
+    // 11th request for namespace-A must fail on Worker 1, spill to Worker 2
+    assertFalse(worker1.tryAcquireWarmLease("namespace-A", 10, 11L));
+    assertTrue(worker2.tryClaimFreshLease("namespace-A", 10, 11L));
+    assertEquals("namespace-A", worker2.getLeasedNamespace());
 
-    // Namespace Isolation: namespace-B must go to an entirely new pod, but we don't have one!
-    // It will fail because pod1 and pod2 are both leased by namespace-A.
-    assertFalse(pod1.tryAcquireWarmLease("namespace-B", 10, 12L));
-    assertFalse(pod2.tryAcquireWarmLease("namespace-B", 10, 12L));
-    assertFalse(pod1.tryStealIdleLease("namespace-B", 10, 12L));
-    assertFalse(pod2.tryStealIdleLease("namespace-B", 10, 12L));
+    // Namespace Isolation: namespace-B must go to an entirely new worker, but we don't have one!
+    // It will fail because worker1 and worker2 are both leased by namespace-A.
+    assertFalse(worker1.tryAcquireWarmLease("namespace-B", 10, 12L));
+    assertFalse(worker2.tryAcquireWarmLease("namespace-B", 10, 12L));
+    assertFalse(worker1.tryStealIdleLease("namespace-B", 10, 12L));
+    assertFalse(worker2.tryStealIdleLease("namespace-B", 10, 12L));
   }
 
   @Test
@@ -171,9 +171,9 @@ public class TaskWorkerManagerHandlersTest {
     cConf.setInt(Constants.TaskWorker.REQUEST_LIMIT, 10);
     AtomicLong clock = new AtomicLong(100L);
     TaskWorkerLeaseManager leaseManager = new TaskWorkerLeaseManager(cConf, clock::get);
-    // The manager speculatively claimed this pod for namespace-A and has one request in flight.
-    TaskWorkerStatus pod1 = new TaskWorkerStatus("namespace-A", 1, null, 50L);
-    leaseManager.getRegistry().put("worker1:8080", pod1);
+    // The manager speculatively claimed this worker for namespace-A and has one request in flight.
+    TaskWorkerStatus worker1 = new TaskWorkerStatus("namespace-A", 1, null, 50L);
+    leaseManager.getRegistry().put("worker1:8080", worker1);
 
     EmbeddedChannel inboundClientChannel = new EmbeddedChannel();
     TaskWorkerManagerBackendHandler backendHandler =
@@ -188,14 +188,14 @@ public class TaskWorkerManagerHandlersTest {
 
     workerChannel.writeInbound(rejection);
 
-    // Ownership is adopted, so retries stop treating this pod as a warm match for namespace-A.
-    assertEquals("namespace-B", pod1.getLeasedNamespace());
+    // Ownership is adopted, so retries stop treating this worker as a warm match for namespace-A.
+    assertEquals("namespace-B", worker1.getLeasedNamespace());
     // The slot taken for the rejected request is released and activity uses the injected clock.
-    assertEquals(0, pod1.getInflightRequests());
-    assertEquals(100L, pod1.snapshot().lastActivityTime);
-    // Rejected pods cool down for 5s (not the 10s unreachable backoff), then re-open.
-    assertFalse(pod1.snapshot().isAvailableFor(null, clock.get()));
-    assertTrue(pod1.snapshot().isAvailableFor(null, clock.get() + TaskWorkerStatus.REJECTION_SKIP_NANOS));
+    assertEquals(0, worker1.getInflightRequests());
+    assertEquals(100L, worker1.snapshot().lastActivityTime);
+    // Rejected workers cool down for 5s (not the 10s unreachable backoff), then re-open.
+    assertFalse(worker1.snapshot().isAvailableFor(null, clock.get()));
+    assertTrue(worker1.snapshot().isAvailableFor(null, clock.get() + TaskWorkerStatus.REJECTION_SKIP_NANOS));
 
     FullHttpResponse relayedClientResponse = inboundClientChannel.readOutbound();
     assertNotNull(relayedClientResponse);
@@ -207,8 +207,8 @@ public class TaskWorkerManagerHandlersTest {
     AtomicLong clock = new AtomicLong(200L);
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 1, null, 100L);
-    leaseManager.getRegistry().put("worker1:8080", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 1, null, 100L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
 
     EmbeddedChannel inboundClientChannel = new EmbeddedChannel();
     EmbeddedChannel workerChannel = new EmbeddedChannel(
@@ -217,19 +217,19 @@ public class TaskWorkerManagerHandlersTest {
     workerChannel.writeInbound(
         new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK));
     // Slot stays held until LastHttpContent arrives; response header stamps activity via clock.
-    assertEquals(1, pod.getInflightRequests());
-    assertEquals(200L, pod.snapshot().lastActivityTime);
+    assertEquals(1, worker.getInflightRequests());
+    assertEquals(200L, worker.snapshot().lastActivityTime);
 
     clock.set(300L);
     workerChannel.writeInbound(new DefaultHttpContent(
         Unpooled.copiedBuffer("hello ", StandardCharsets.UTF_8)));
-    assertEquals(1, pod.getInflightRequests());
+    assertEquals(1, worker.getInflightRequests());
 
     workerChannel.writeInbound(new DefaultLastHttpContent(
         Unpooled.copiedBuffer("world", StandardCharsets.UTF_8)));
-    assertEquals(0, pod.getInflightRequests());
-    assertEquals(300L, pod.snapshot().lastActivityTime);
-    assertEquals("namespace-A", pod.getLeasedNamespace());
+    assertEquals(0, worker.getInflightRequests());
+    assertEquals(300L, worker.snapshot().lastActivityTime);
+    assertEquals("namespace-A", worker.getLeasedNamespace());
 
     HttpResponse relayedHeader = inboundClientChannel.readOutbound();
     assertEquals(HttpResponseStatus.OK, relayedHeader.status());
@@ -245,8 +245,8 @@ public class TaskWorkerManagerHandlersTest {
   public void testFailedRelayToClientClosesCallerConnection() {
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), System::nanoTime);
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 1, null, 0L);
-    leaseManager.getRegistry().put("worker1:8080", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 1, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
 
     EmbeddedChannel inboundClientChannel = new EmbeddedChannel();
     // Closing the caller channel makes writeAndFlush fail, exercising the failure listener.
@@ -257,7 +257,7 @@ public class TaskWorkerManagerHandlersTest {
     workerChannel.writeInbound(
         new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK));
 
-    assertEquals(0, pod.getInflightRequests());
+    assertEquals(0, worker.getInflightRequests());
     assertFalse(inboundClientChannel.isActive());
     assertFalse(workerChannel.isActive());
   }
@@ -266,8 +266,8 @@ public class TaskWorkerManagerHandlersTest {
   public void testSuccessfulRelayDoesNotForceReadWhenAutoReadDisabled() {
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), System::nanoTime);
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 1, null, 0L);
-    leaseManager.getRegistry().put("worker1:8080", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 1, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
 
     EmbeddedChannel inboundClientChannel = new EmbeddedChannel();
     AtomicInteger explicitReads = new AtomicInteger();
@@ -292,21 +292,21 @@ public class TaskWorkerManagerHandlersTest {
   }
 
   @Test
-  public void testSelfHealedPodIsNotPinnedToRejectedNamespace() {
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 1, null, 0L);
+  public void testSelfHealedWorkerIsNotPinnedToRejectedNamespace() {
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 1, null, 0L);
 
-    pod.markRejected("namespace-B", "namespace-A", 10L);
+    worker.markRejected("namespace-B", "namespace-A", 10L);
 
-    // Direct CAS attempts during the 5s cooldown must also skip the pod, except for its holder.
-    assertFalse(pod.tryStealIdleLease("namespace-A", 10, 20L));
-    assertFalse(pod.tryStealIdleLease("namespace-C", 10, 20L));
-    assertTrue(pod.snapshot().isAvailableFor("namespace-B", 20L));
-    // A pod that turned its own holder away is full, so the holder is skipped as well.
-    TaskWorkerStatus fullPod = new TaskWorkerStatus("namespace-B", 1, null, 0L);
-    fullPod.markRejected("namespace-B", "namespace-B", 10L);
-    assertFalse(fullPod.tryAcquireWarmLease("namespace-B", 10, 20L));
-    assertFalse(fullPod.tryClaimFreshLease("namespace-B", 10, 20L));
-    assertFalse(fullPod.tryStealIdleLease("namespace-B", 10, 20L));
+    // Direct CAS attempts during the 5s cooldown must also skip the worker, except for its holder.
+    assertFalse(worker.tryStealIdleLease("namespace-A", 10, 20L));
+    assertFalse(worker.tryStealIdleLease("namespace-C", 10, 20L));
+    assertTrue(worker.snapshot().isAvailableFor("namespace-B", 20L));
+    // A worker that turned its own holder away is full, so the holder is skipped as well.
+    TaskWorkerStatus fullWorker = new TaskWorkerStatus("namespace-B", 1, null, 0L);
+    fullWorker.markRejected("namespace-B", "namespace-B", 10L);
+    assertFalse(fullWorker.tryAcquireWarmLease("namespace-B", 10, 20L));
+    assertFalse(fullWorker.tryClaimFreshLease("namespace-B", 10, 20L));
+    assertFalse(fullWorker.tryStealIdleLease("namespace-B", 10, 20L));
     TaskWorkerStatus coolingFresh = new TaskWorkerStatus("namespace-A", 1, null, 0L);
     coolingFresh.markRejected(null, "namespace-A", 10L);
     assertFalse(coolingFresh.tryClaimFreshLease("namespace-B", 10, 20L));
@@ -314,36 +314,36 @@ public class TaskWorkerManagerHandlersTest {
     long afterCooldown = 10L + TaskWorkerStatus.REJECTION_SKIP_NANOS;
     // The rejected namespace must stop matching, otherwise the warm-match tier would send every
     // retry straight back to the worker that just rejected it.
-    assertFalse(pod.tryAcquireWarmLease("namespace-A", 10, afterCooldown));
-    // Nor is it claimable as an unleased pod, since it now has a known owner.
-    assertFalse(pod.tryClaimFreshLease("namespace-A", 10, afterCooldown));
+    assertFalse(worker.tryAcquireWarmLease("namespace-A", 10, afterCooldown));
+    // Nor is it claimable as an unleased worker, since it now has a known owner.
+    assertFalse(worker.tryClaimFreshLease("namespace-A", 10, afterCooldown));
 
     // Once the cooldown expires, it stays a last-resort steal candidate for progress.
-    assertTrue(pod.tryStealIdleLease("namespace-A", 10, afterCooldown));
+    assertTrue(worker.tryStealIdleLease("namespace-A", 10, afterCooldown));
   }
 
   @Test
-  public void testSelfHealedPodKeepsFullCapacityForReportedOwner() {
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 1, null, 0L);
+  public void testSelfHealedWorkerKeepsFullCapacityForReportedOwner() {
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 1, null, 0L);
 
-    pod.markRejected("namespace-B", "namespace-A", 10L);
+    worker.markRejected("namespace-B", "namespace-A", 10L);
 
     long afterCooldown = 10L + TaskWorkerStatus.REJECTION_SKIP_NANOS;
     // No phantom occupancy was recorded, so the reported owner can use all ten slots after 5s.
     for (int i = 1; i <= 10; i++) {
-      assertTrue(pod.tryAcquireWarmLease("namespace-B", 10, afterCooldown + i));
+      assertTrue(worker.tryAcquireWarmLease("namespace-B", 10, afterCooldown + i));
     }
-    assertEquals(10, pod.getInflightRequests());
-    assertFalse(pod.tryAcquireWarmLease("namespace-B", 10, afterCooldown + 20L));
+    assertEquals(10, worker.getInflightRequests());
+    assertFalse(worker.tryAcquireWarmLease("namespace-B", 10, afterCooldown + 20L));
   }
 
   @Test
-  public void testSyncDiscoveryEvictsDroppedPodsImmediately() {
+  public void testSyncDiscoveryEvictsDroppedWorkersImmediately() {
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), System::nanoTime);
 
-    TaskWorkerStatus busyPod = new TaskWorkerStatus("namespace-A", 2, null, 0L);
-    leaseManager.getRegistry().put("10.0.0.1:11015", busyPod);
+    TaskWorkerStatus busyWorker = new TaskWorkerStatus("namespace-A", 2, null, 0L);
+    leaseManager.getRegistry().put("10.0.0.1:11015", busyWorker);
 
     leaseManager.syncDiscovery(Collections.singletonList(discoverableAt("10.0.0.2", 11015)));
 
@@ -359,7 +359,7 @@ public class TaskWorkerManagerHandlersTest {
   }
 
   @Test
-  public void testRediscoveredPodStartsFresh() {
+  public void testRediscoveredWorkerStartsFresh() {
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), System::nanoTime);
     TaskWorkerStatus oldState = new TaskWorkerStatus("namespace-A", 2, null, 0L);
@@ -385,20 +385,20 @@ public class TaskWorkerManagerHandlersTest {
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), System::nanoTime);
 
-    // Three requests are routed to the same pod; one of them finishes.
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 3, null, 0L);
-    leaseManager.getRegistry().put("10.0.0.1:11015", pod);
+    // Three requests are routed to the same worker; one of them finishes.
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 3, null, 0L);
+    leaseManager.getRegistry().put("10.0.0.1:11015", worker);
 
     leaseManager.releaseSlot("10.0.0.1:11015");
 
-    // Only that request's slot is released; the pod stays registered and leased.
-    assertSame(pod, leaseManager.getRegistry().get("10.0.0.1:11015"));
-    assertEquals(2, pod.getInflightRequests());
-    assertEquals("namespace-A", pod.getLeasedNamespace());
+    // Only that request's slot is released; the worker stays registered and leased.
+    assertSame(worker, leaseManager.getRegistry().get("10.0.0.1:11015"));
+    assertEquals(2, worker.getInflightRequests());
+    assertEquals("namespace-A", worker.getLeasedNamespace());
   }
 
   @Test
-  public void testWarmMatchPicksLeastLoadedPod() {
+  public void testWarmMatchPicksLeastLoadedWorker() {
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), System::nanoTime);
     TaskWorkerStatus busy = new TaskWorkerStatus("namespace-A", 7, null, 0L);
@@ -415,7 +415,7 @@ public class TaskWorkerManagerHandlersTest {
   }
 
   @Test
-  public void testWarmMatchFillsEvenlyWithoutClaimingFreshPods() {
+  public void testWarmMatchFillsEvenlyWithoutClaimingFreshWorkers() {
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), System::nanoTime);
     TaskWorkerStatus first = new TaskWorkerStatus("namespace-A", 0, null, 0L);
@@ -429,7 +429,7 @@ public class TaskWorkerManagerHandlersTest {
       assertNotNull(leaseManager.acquireSlot("namespace-A"));
     }
 
-    // Spread over the two warm pods; the fresh pod stays free for other namespaces.
+    // Spread over the two warm workers; the fresh worker stays free for other namespaces.
     assertEquals(5, first.getInflightRequests());
     assertEquals(5, second.getInflightRequests());
     assertNull(fresh.getLeasedNamespace());
@@ -441,8 +441,8 @@ public class TaskWorkerManagerHandlersTest {
     DiscoveryServiceClient mockDiscovery = mock(DiscoveryServiceClient.class);
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), System::nanoTime);
-    TaskWorkerStatus freshPod = new TaskWorkerStatus(null, 0, null, 0L);
-    leaseManager.getRegistry().put("10.0.0.1:11015", freshPod);
+    TaskWorkerStatus freshWorker = new TaskWorkerStatus(null, 0, null, 0L);
+    leaseManager.getRegistry().put("10.0.0.1:11015", freshWorker);
 
     EmbeddedChannel channel = new EmbeddedChannel(
         new TaskWorkerManagerFrontendHandler(
@@ -454,8 +454,8 @@ public class TaskWorkerManagerHandlersTest {
     response.release();
 
     // Nothing leased and discovery never consulted.
-    assertNull(freshPod.getLeasedNamespace());
-    assertEquals(0, freshPod.getInflightRequests());
+    assertNull(freshWorker.getLeasedNamespace());
+    assertEquals(0, freshWorker.getInflightRequests());
     Mockito.verify(mockDiscovery, Mockito.never()).discover(Mockito.anyString());
 
     // Closed only after the request body is drained.
@@ -469,8 +469,8 @@ public class TaskWorkerManagerHandlersTest {
     DiscoveryServiceClient mockDiscovery = mock(DiscoveryServiceClient.class);
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), System::nanoTime);
-    TaskWorkerStatus freshPod = new TaskWorkerStatus(null, 0, null, 0L);
-    leaseManager.getRegistry().put("10.0.0.1:11015", freshPod);
+    TaskWorkerStatus freshWorker = new TaskWorkerStatus(null, 0, null, 0L);
+    leaseManager.getRegistry().put("10.0.0.1:11015", freshWorker);
 
     EmbeddedChannel channel = new EmbeddedChannel(
         new TaskWorkerManagerFrontendHandler(
@@ -485,8 +485,8 @@ public class TaskWorkerManagerHandlersTest {
     response.release();
 
     // Answered by the manager itself: nothing leased and discovery never consulted.
-    assertNull(freshPod.getLeasedNamespace());
-    assertEquals(0, freshPod.getInflightRequests());
+    assertNull(freshWorker.getLeasedNamespace());
+    assertEquals(0, freshWorker.getInflightRequests());
     Mockito.verify(mockDiscovery, Mockito.never()).discover(Mockito.anyString());
 
     channel.writeInbound(new DefaultLastHttpContent());
@@ -591,16 +591,16 @@ public class TaskWorkerManagerHandlersTest {
   }
 
   @Test
-  public void testHotNamespaceSpreadsBusyPodsAcrossNodes() {
+  public void testHotNamespaceSpreadsBusyWorkersAcrossNodes() {
     CConfiguration cConf = CConfiguration.create();
     cConf.setInt(Constants.TaskWorker.REQUEST_LIMIT, 10);
     TaskWorkerLeaseManager leaseManager = new TaskWorkerLeaseManager(cConf, System::nanoTime);
     // 10 / 10 / 5 workers, as on the benchmark cluster.
-    Map<String, String> nodeByPod = new HashMap<>();
+    Map<String, String> nodeByWorker = new HashMap<>();
     for (int i = 0; i < 25; i++) {
       String node = i < 10 ? "node-a" : i < 20 ? "node-b" : "node-c";
       String address = "10.0.0." + i + ":11015";
-      nodeByPod.put(address, node);
+      nodeByWorker.put(address, node);
       leaseManager.getRegistry().put(address, new TaskWorkerStatus(null, 0, node, 0L));
     }
 
@@ -608,14 +608,14 @@ public class TaskWorkerManagerHandlersTest {
       assertNotNull(leaseManager.acquireSlot("namespace-A"));
     }
 
-    Map<String, Integer> busyPodsPerNode = new HashMap<>();
+    Map<String, Integer> busyWorkersPerNode = new HashMap<>();
     for (Map.Entry<String, TaskWorkerStatus> entry : leaseManager.getRegistry().entrySet()) {
       if (entry.getValue().getInflightRequests() > 0) {
-        busyPodsPerNode.merge(nodeByPod.get(entry.getKey()), 1, Integer::sum);
+        busyWorkersPerNode.merge(nodeByWorker.get(entry.getKey()), 1, Integer::sum);
       }
     }
-    // Five full pods spread 2 / 2 / 1, never 4 / 0 / 1.
-    Integer[] counts = busyPodsPerNode.values().toArray(new Integer[0]);
+    // Five full workers spread 2 / 2 / 1, never 4 / 0 / 1.
+    Integer[] counts = busyWorkersPerNode.values().toArray(new Integer[0]);
     Arrays.sort(counts);
     assertEquals(Arrays.asList(1, 2, 2), Arrays.asList(counts));
   }
@@ -677,57 +677,57 @@ public class TaskWorkerManagerHandlersTest {
         discoverableAt("10.0.0.1", 11015, "node-a"),
         discoverableAt("10.0.0.2", 11015, "node-a")));
 
-    TaskWorkerStatus pod1 = leaseManager.getRegistry().get("10.0.0.1:11015");
-    TaskWorkerStatus pod2 = leaseManager.getRegistry().get("10.0.0.2:11015");
-    assertNotNull(pod1);
-    assertNotNull(pod2);
-    assertEquals(100L, pod1.snapshot().lastActivityTime);
-    assertEquals(100L, pod2.snapshot().lastActivityTime);
+    TaskWorkerStatus worker1 = leaseManager.getRegistry().get("10.0.0.1:11015");
+    TaskWorkerStatus worker2 = leaseManager.getRegistry().get("10.0.0.2:11015");
+    assertNotNull(worker1);
+    assertNotNull(worker2);
+    assertEquals(100L, worker1.snapshot().lastActivityTime);
+    assertEquals(100L, worker2.snapshot().lastActivityTime);
 
     clock.set(200L);
     String firstClaim = leaseManager.acquireSlot("namespace-A");
     assertNotNull(firstClaim);
-    TaskWorkerStatus firstPod = leaseManager.getRegistry().get(firstClaim);
-    assertEquals(200L, firstPod.snapshot().lastActivityTime);
+    TaskWorkerStatus firstWorker = leaseManager.getRegistry().get(firstClaim);
+    assertEquals(200L, firstWorker.snapshot().lastActivityTime);
 
     clock.set(250L);
     assertEquals(firstClaim, leaseManager.acquireSlot("namespace-A"));
-    assertEquals(250L, firstPod.snapshot().lastActivityTime);
-    assertEquals(2, firstPod.getInflightRequests());
+    assertEquals(250L, firstWorker.snapshot().lastActivityTime);
+    assertEquals(2, firstWorker.getInflightRequests());
 
     clock.set(300L);
     String secondClaim = leaseManager.acquireSlot("namespace-B");
     assertNotNull(secondClaim);
     assertNotEquals(firstClaim, secondClaim);
-    TaskWorkerStatus secondPod = leaseManager.getRegistry().get(secondClaim);
-    assertEquals(300L, secondPod.snapshot().lastActivityTime);
+    TaskWorkerStatus secondWorker = leaseManager.getRegistry().get(secondClaim);
+    assertEquals(300L, secondWorker.snapshot().lastActivityTime);
 
     clock.set(400L);
     leaseManager.releaseSlot(firstClaim);
-    assertEquals(400L, firstPod.snapshot().lastActivityTime);
+    assertEquals(400L, firstWorker.snapshot().lastActivityTime);
     clock.set(450L);
     leaseManager.releaseSlot(firstClaim);
-    assertEquals(450L, firstPod.snapshot().lastActivityTime);
-    assertEquals(0, firstPod.getInflightRequests());
+    assertEquals(450L, firstWorker.snapshot().lastActivityTime);
+    assertEquals(0, firstWorker.getInflightRequests());
 
     clock.set(500L);
     leaseManager.releaseSlot(secondClaim);
-    assertEquals(500L, secondPod.snapshot().lastActivityTime);
-    assertEquals(0, secondPod.getInflightRequests());
+    assertEquals(500L, secondWorker.snapshot().lastActivityTime);
+    assertEquals(0, secondWorker.getInflightRequests());
 
     // Equal node load (0 vs 0 on node-a): LRU steals firstClaim (450ns < 500ns).
     clock.set(600L);
     assertEquals(firstClaim, leaseManager.acquireSlot("namespace-C"));
-    assertEquals(600L, firstPod.snapshot().lastActivityTime);
+    assertEquals(600L, firstWorker.snapshot().lastActivityTime);
 
-    // Release firstClaim at 700ns so secondClaim (500ns) becomes the older idle pod.
+    // Release firstClaim at 700ns so secondClaim (500ns) becomes the older idle worker.
     clock.set(700L);
     leaseManager.releaseSlot(firstClaim);
-    assertEquals(700L, firstPod.snapshot().lastActivityTime);
+    assertEquals(700L, firstWorker.snapshot().lastActivityTime);
 
     clock.set(800L);
     assertEquals(secondClaim, leaseManager.acquireSlot("namespace-D"));
-    assertEquals(800L, secondPod.snapshot().lastActivityTime);
+    assertEquals(800L, secondWorker.snapshot().lastActivityTime);
   }
 
   @Test
@@ -735,17 +735,17 @@ public class TaskWorkerManagerHandlersTest {
     CConfiguration cConf = CConfiguration.create();
     cConf.setInt(Constants.TaskWorker.REQUEST_LIMIT, 2);
     TaskWorkerLeaseManager leaseManager = new TaskWorkerLeaseManager(cConf, () -> 100L);
-    TaskWorkerStatus pod1 = new TaskWorkerStatus(null, 0, null, 0L);
-    leaseManager.getRegistry().put("10.0.0.1:11015", pod1);
+    TaskWorkerStatus worker1 = new TaskWorkerStatus(null, 0, null, 0L);
+    leaseManager.getRegistry().put("10.0.0.1:11015", worker1);
 
     assertEquals("10.0.0.1:11015", leaseManager.acquireSlot("namespace-A"));
     assertEquals("10.0.0.1:11015", leaseManager.acquireSlot("namespace-A"));
-    assertEquals(2, pod1.getInflightRequests());
+    assertEquals(2, worker1.getInflightRequests());
     // Saturated at configured limit 2 (not 10).
     assertNull(leaseManager.acquireSlot("namespace-A"));
 
-    TaskWorkerStatus pod2 = new TaskWorkerStatus(null, 0, null, 0L);
-    leaseManager.getRegistry().put("10.0.0.2:11015", pod2);
+    TaskWorkerStatus worker2 = new TaskWorkerStatus(null, 0, null, 0L);
+    leaseManager.getRegistry().put("10.0.0.2:11015", worker2);
     assertEquals("10.0.0.2:11015", leaseManager.acquireSlot("namespace-A"));
     assertEquals("10.0.0.2:11015", leaseManager.acquireSlot("namespace-A"));
     assertNull(leaseManager.acquireSlot("namespace-A"));
@@ -773,11 +773,11 @@ public class TaskWorkerManagerHandlersTest {
   }
 
   @Test
-  public void testUnavailablePodIsSkippedUntilBackoffExpires() {
+  public void testUnavailableWorkerIsSkippedUntilBackoffExpires() {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    // The restarting pod is idle, so least-loaded selection would otherwise pick it first.
+    // The restarting worker is idle, so least-loaded selection would otherwise pick it first.
     TaskWorkerStatus restarting = new TaskWorkerStatus("namespace-A", 1, null, 0L);
     leaseManager.getRegistry().put("10.0.0.1:11015", restarting);
     leaseManager.getRegistry(
@@ -785,10 +785,10 @@ public class TaskWorkerManagerHandlersTest {
 
     leaseManager.markUnavailable("10.0.0.1:11015", "a failed connect");
 
-    // The slot is released and the lease dropped, since the pod restarts without one.
+    // The slot is released and the lease dropped, since the worker restarts without one.
     assertEquals(0, restarting.getInflightRequests());
     assertNull(restarting.getLeasedNamespace());
-    // Direct CAS attempts during a race after snapshotting must also reject a backing-off pod.
+    // Direct CAS attempts during a race after snapshotting must also reject a backing-off worker.
     assertFalse(restarting.tryAcquireWarmLease("namespace-A", 10, clock.get()));
     assertFalse(restarting.tryClaimFreshLease("namespace-A", 10, clock.get()));
     assertFalse(restarting.tryStealIdleLease("namespace-A", 10, clock.get()));
@@ -806,31 +806,31 @@ public class TaskWorkerManagerHandlersTest {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    TaskWorkerStatus pod = new TaskWorkerStatus(null, 0, null, 0L);
-    leaseManager.getRegistry().put("worker1:8080", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus(null, 0, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
 
     leaseManager.markUnavailable("worker1:8080", "a failed connect");
     // The probe at 10s fails too, so the next backoff is 20s.
     clock.set(TimeUnit.SECONDS.toNanos(10));
     leaseManager.markUnavailable("worker1:8080", "a failed connect");
-    assertFalse(pod.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(29)));
-    assertTrue(pod.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(30)));
+    assertFalse(worker.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(29)));
+    assertTrue(worker.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(30)));
 
     // The probe at 30s completes its TLS handshake, which resets the backoff.
     clock.set(TimeUnit.SECONDS.toNanos(30));
     leaseManager.markReachable("worker1:8080");
 
     leaseManager.markUnavailable("worker1:8080", "a failed connect");
-    assertFalse(pod.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(39)));
-    assertTrue(pod.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(40)));
+    assertFalse(worker.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(39)));
+    assertTrue(worker.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(40)));
   }
 
   @Test
   public void testLateResponseKeepsBackoff() {
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), () -> 0L);
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 2, null, 0L);
-    leaseManager.getRegistry().put("worker1:8080", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 2, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
     leaseManager.markUnavailable("worker1:8080", "a TERMINATING status");
 
     // A task the terminating worker accepted earlier completes, without a status.
@@ -842,7 +842,7 @@ public class TaskWorkerManagerHandlersTest {
     assertNotNull(inboundClientChannel.readOutbound());
 
     // The worker is still about to restart, so it stays skipped.
-    assertFalse(pod.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(9)));
+    assertFalse(worker.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(9)));
   }
 
   @Test
@@ -850,28 +850,28 @@ public class TaskWorkerManagerHandlersTest {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 4, null, 0L);
-    leaseManager.getRegistry().put("worker1:8080", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 4, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
 
-    // Four requests were already connecting when the pod went down.
+    // Four requests were already connecting when the worker went down.
     for (int i = 0; i < 4; i++) {
       leaseManager.markUnavailable("worker1:8080", "a failed connect");
     }
 
     // Every slot is released, but the backoff is still the first one.
-    assertEquals(0, pod.getInflightRequests());
-    assertFalse(pod.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(9)));
-    assertTrue(pod.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(10)));
+    assertEquals(0, worker.getInflightRequests());
+    assertFalse(worker.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(9)));
+    assertTrue(worker.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(10)));
 
     // The failed probe at 10s is the second failure, not the fifth.
     clock.set(TimeUnit.SECONDS.toNanos(10));
     leaseManager.markUnavailable("worker1:8080", "a failed connect");
-    assertFalse(pod.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(29)));
-    assertTrue(pod.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(30)));
+    assertFalse(worker.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(29)));
+    assertTrue(worker.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(30)));
   }
 
   @Test
-  public void testBackingOffPodStillCountsTowardNodeLoad() {
+  public void testBackingOffWorkerStillCountsTowardNodeLoad() {
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), () -> 0L);
     leaseManager.getRegistry().put(
@@ -888,21 +888,21 @@ public class TaskWorkerManagerHandlersTest {
   }
 
   @Test
-  public void testTerminatingRejectionBacksOffPod() {
+  public void testTerminatingRejectionBacksOffWorker() {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 1, null, 0L);
-    leaseManager.getRegistry().put("worker1:8080", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 1, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
     EmbeddedChannel inboundClientChannel = new EmbeddedChannel();
     EmbeddedChannel workerChannel = backendChannel(inboundClientChannel, leaseManager);
 
     writeResponse(workerChannel,
         workerResponse(HttpResponseStatus.TOO_MANY_REQUESTS, TaskWorkerState.TERMINATING.name()));
 
-    assertFalse(pod.snapshot().isAvailableFor(null, clock.get()));
-    assertEquals(0, pod.getInflightRequests());
-    assertNull(pod.getLeasedNamespace());
+    assertFalse(worker.snapshot().isAvailableFor(null, clock.get()));
+    assertEquals(0, worker.getInflightRequests());
+    assertNull(worker.getLeasedNamespace());
     // The 429 still reaches AppFabric, which retries.
     HttpResponse relayedClientResponse = inboundClientChannel.readOutbound();
     assertEquals(HttpResponseStatus.TOO_MANY_REQUESTS, relayedClientResponse.status());
@@ -910,13 +910,13 @@ public class TaskWorkerManagerHandlersTest {
   }
 
   @Test
-  public void testTerminatingSuccessBacksOffPodAndRelaysTheResult() {
+  public void testTerminatingSuccessBacksOffWorkerAndRelaysTheResult() {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
     // Two tasks in flight: this one, and a sibling that is still running.
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 2, null, 0L);
-    leaseManager.getRegistry().put("worker1:8080", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 2, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
     EmbeddedChannel inboundClientChannel = new EmbeddedChannel();
     EmbeddedChannel workerChannel = backendChannel(inboundClientChannel, leaseManager);
 
@@ -927,15 +927,15 @@ public class TaskWorkerManagerHandlersTest {
     workerChannel.writeInbound(head);
 
     // Out of rotation at once, not after the next request is rejected.
-    assertFalse(pod.snapshot().isAvailableFor(null, clock.get()));
-    assertNull(pod.getLeasedNamespace());
-    assertEquals(1, pod.getInflightRequests());
+    assertFalse(worker.snapshot().isAvailableFor(null, clock.get()));
+    assertNull(worker.getLeasedNamespace());
+    assertEquals(1, worker.getInflightRequests());
     assertNull(leaseManager.acquireSlot("namespace-A"));
 
     // The end of the body doesn't release the slot a second time.
     ByteBuf body = Unpooled.copiedBuffer("result", StandardCharsets.UTF_8);
     workerChannel.writeInbound(new DefaultLastHttpContent(body));
-    assertEquals(1, pod.getInflightRequests());
+    assertEquals(1, worker.getInflightRequests());
 
     // The caller still gets the task's result.
     HttpResponse relayedHead = inboundClientChannel.readOutbound();
@@ -950,8 +950,8 @@ public class TaskWorkerManagerHandlersTest {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 1, null, 0L);
-    leaseManager.getRegistry().put("worker1:8080", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 1, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
     EmbeddedChannel inboundClientChannel = new EmbeddedChannel();
     EmbeddedChannel workerChannel = backendChannel(inboundClientChannel, leaseManager);
     HttpResponse rejection = workerResponse(
@@ -960,26 +960,26 @@ public class TaskWorkerManagerHandlersTest {
 
     writeResponse(workerChannel, rejection);
 
-    // The restart wipes the lease, so the worker's namespace isn't adopted, and the pod backs off
+    // The restart wipes the lease, so the worker's namespace isn't adopted, and the worker backs off
     // for a restart (10s) rather than cooling down for a rejection (5s).
-    TaskWorkerStatusSnapshot state = pod.snapshot();
+    TaskWorkerStatusSnapshot state = worker.snapshot();
     assertNull(state.leasedNamespace);
     assertEquals(0, state.inflightRequests);
     assertEquals(1, state.failures);
     assertFalse(state.hasRejectionDeadline);
     assertFalse(state.isAvailableFor("namespace-B", 0L));
-    assertFalse(pod.snapshot().isAvailableFor(null, TaskWorkerStatus.REJECTION_SKIP_NANOS));
-    assertTrue(pod.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(10)));
+    assertFalse(worker.snapshot().isAvailableFor(null, TaskWorkerStatus.REJECTION_SKIP_NANOS));
+    assertTrue(worker.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(10)));
     inboundClientChannel.finishAndReleaseAll();
   }
 
   @Test
-  public void testTerminatingServerErrorBacksOffPod() {
+  public void testTerminatingServerErrorBacksOffWorker() {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 1, null, 0L);
-    leaseManager.getRegistry().put("worker1:8080", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 1, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
     EmbeddedChannel inboundClientChannel = new EmbeddedChannel();
     EmbeddedChannel workerChannel = backendChannel(inboundClientChannel, leaseManager);
 
@@ -987,8 +987,8 @@ public class TaskWorkerManagerHandlersTest {
     writeResponse(workerChannel, workerResponse(
         HttpResponseStatus.INTERNAL_SERVER_ERROR, TaskWorkerState.TERMINATING.name()));
 
-    assertFalse(pod.snapshot().isAvailableFor(null, clock.get()));
-    assertEquals(0, pod.getInflightRequests());
+    assertFalse(worker.snapshot().isAvailableFor(null, clock.get()));
+    assertEquals(0, worker.getInflightRequests());
     HttpResponse relayed = inboundClientChannel.readOutbound();
     assertEquals(HttpResponseStatus.INTERNAL_SERVER_ERROR, relayed.status());
     inboundClientChannel.finishAndReleaseAll();
@@ -999,8 +999,8 @@ public class TaskWorkerManagerHandlersTest {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 1, null, 0L);
-    leaseManager.getRegistry().put("worker1:8080", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 1, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
     EmbeddedChannel inboundClientChannel = new EmbeddedChannel();
     EmbeddedChannel workerChannel = backendChannel(inboundClientChannel, leaseManager);
     HttpResponse rejection =
@@ -1009,35 +1009,35 @@ public class TaskWorkerManagerHandlersTest {
 
     writeResponse(workerChannel, rejection);
 
-    TaskWorkerStatusSnapshot state = pod.snapshot();
+    TaskWorkerStatusSnapshot state = worker.snapshot();
     assertEquals("namespace-B", state.leasedNamespace);
     assertEquals(0, state.inflightRequests);
     assertEquals(0, state.failures);
     assertTrue(state.isAvailableFor("namespace-B", 0L));
     assertFalse(state.isAvailableFor("namespace-A", TaskWorkerStatus.REJECTION_SKIP_NANOS - 1));
-    assertFalse(pod.snapshot().isAvailableFor(null, TaskWorkerStatus.REJECTION_SKIP_NANOS - 1));
-    assertTrue(pod.snapshot().isAvailableFor(null, TaskWorkerStatus.REJECTION_SKIP_NANOS));
+    assertFalse(worker.snapshot().isAvailableFor(null, TaskWorkerStatus.REJECTION_SKIP_NANOS - 1));
+    assertTrue(worker.snapshot().isAvailableFor(null, TaskWorkerStatus.REJECTION_SKIP_NANOS));
     inboundClientChannel.finishAndReleaseAll();
   }
 
   @Test
-  public void testRunningSuccessKeepsPodInRotation() {
+  public void testRunningSuccessKeepsWorkerInRotation() {
     AtomicLong clock = new AtomicLong(100L);
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 1, null, 0L);
-    leaseManager.getRegistry().put("worker1:8080", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 1, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
     EmbeddedChannel inboundClientChannel = new EmbeddedChannel();
     EmbeddedChannel workerChannel = backendChannel(inboundClientChannel, leaseManager);
 
     writeResponse(workerChannel,
         workerResponse(HttpResponseStatus.OK, TaskWorkerState.RUNNING.name()));
 
-    TaskWorkerStatusSnapshot state = pod.snapshot();
+    TaskWorkerStatusSnapshot state = worker.snapshot();
     assertEquals("namespace-A", state.leasedNamespace);
     assertEquals(0, state.inflightRequests);
     assertEquals(100L, state.lastActivityTime);
-    assertTrue(pod.snapshot().isAvailableFor(null, clock.get()));
+    assertTrue(worker.snapshot().isAvailableFor(null, clock.get()));
     inboundClientChannel.finishAndReleaseAll();
   }
 
@@ -1046,17 +1046,17 @@ public class TaskWorkerManagerHandlersTest {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 1, null, 0L);
-    leaseManager.getRegistry().put("worker1:8080", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 1, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
     EmbeddedChannel inboundClientChannel = new EmbeddedChannel();
     EmbeddedChannel workerChannel = backendChannel(inboundClientChannel, leaseManager);
 
-    // Only the exact TERMINATING name takes a pod out of rotation.
+    // Only the exact TERMINATING name takes a worker out of rotation.
     writeResponse(workerChannel, workerResponse(HttpResponseStatus.OK, "terminating"));
 
-    assertTrue(pod.snapshot().isAvailableFor(null, clock.get()));
-    assertEquals("namespace-A", pod.getLeasedNamespace());
-    assertEquals(0, pod.getInflightRequests());
+    assertTrue(worker.snapshot().isAvailableFor(null, clock.get()));
+    assertEquals("namespace-A", worker.getLeasedNamespace());
+    assertEquals(0, worker.getInflightRequests());
     inboundClientChannel.finishAndReleaseAll();
   }
 
@@ -1086,7 +1086,7 @@ public class TaskWorkerManagerHandlersTest {
   }
 
   @Test
-  public void testFailedConnectBacksOffPodAndAnswers503() {
+  public void testFailedConnectBacksOffWorkerAndAnswers503() {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
@@ -1098,10 +1098,10 @@ public class TaskWorkerManagerHandlersTest {
     // fails at once and runs the failure path.
     channel.writeInbound(req);
 
-    TaskWorkerStatus pod = leaseManager.getRegistry().get("127.0.0.1:11015");
-    assertNotNull(pod);
-    assertFalse(pod.snapshot().isAvailableFor(null, clock.get()));
-    assertEquals(0, pod.getInflightRequests());
+    TaskWorkerStatus worker = leaseManager.getRegistry().get("127.0.0.1:11015");
+    assertNotNull(worker);
+    assertFalse(worker.snapshot().isAvailableFor(null, clock.get()));
+    assertEquals(0, worker.getInflightRequests());
     assertWorkerUnreachableResponse(channel.readOutbound());
     // Reads resume so the rest of the body drains, and the last chunk closes the connection.
     assertTrue(channel.config().isAutoRead());
@@ -1172,8 +1172,8 @@ public class TaskWorkerManagerHandlersTest {
   public void testBackendPropagatesChannelInactive() {
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), System::nanoTime);
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 1, null, 0L);
-    leaseManager.getRegistry().put("worker1:8080", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 1, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
     AtomicBoolean nextHandlerSawInactive = new AtomicBoolean();
 
     EmbeddedChannel inboundClientChannel = new EmbeddedChannel();
@@ -1189,37 +1189,37 @@ public class TaskWorkerManagerHandlersTest {
     workerChannel.close();
 
     assertTrue(nextHandlerSawInactive.get());
-    assertEquals(0, pod.getInflightRequests());
+    assertEquals(0, worker.getInflightRequests());
   }
 
   @Test
   public void testFreshClaimJoinsSameNamespaceWinner() {
-    // Another request for namespace-A claimed the fresh pod after this request's snapshot.
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 1, null, 0L);
+    // Another request for namespace-A claimed the fresh worker after this request's snapshot.
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 1, null, 0L);
 
-    assertTrue(pod.tryClaimFreshLease("namespace-A", 10, 1L));
-    assertEquals("namespace-A", pod.getLeasedNamespace());
-    assertEquals(2, pod.getInflightRequests());
+    assertTrue(worker.tryClaimFreshLease("namespace-A", 10, 1L));
+    assertEquals("namespace-A", worker.getLeasedNamespace());
+    assertEquals(2, worker.getInflightRequests());
 
-    // A different namespace or a full pod still fails.
-    assertFalse(pod.tryClaimFreshLease("namespace-B", 10, 2L));
-    TaskWorkerStatus fullPod = new TaskWorkerStatus("namespace-A", 10, null, 0L);
-    assertFalse(fullPod.tryClaimFreshLease("namespace-A", 10, 2L));
+    // A different namespace or a full worker still fails.
+    assertFalse(worker.tryClaimFreshLease("namespace-B", 10, 2L));
+    TaskWorkerStatus fullWorker = new TaskWorkerStatus("namespace-A", 10, null, 0L);
+    assertFalse(fullWorker.tryClaimFreshLease("namespace-A", 10, 2L));
   }
 
   @Test
   public void testIdleStealJoinsSameNamespaceWinner() {
-    // Another request for namespace-A stole the idle pod after this request's snapshot.
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 1, null, 0L);
+    // Another request for namespace-A stole the idle worker after this request's snapshot.
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 1, null, 0L);
 
-    assertTrue(pod.tryStealIdleLease("namespace-A", 10, 1L));
-    assertEquals("namespace-A", pod.getLeasedNamespace());
-    assertEquals(2, pod.getInflightRequests());
+    assertTrue(worker.tryStealIdleLease("namespace-A", 10, 1L));
+    assertEquals("namespace-A", worker.getLeasedNamespace());
+    assertEquals(2, worker.getInflightRequests());
 
-    // A different namespace or a full pod still fails.
-    assertFalse(pod.tryStealIdleLease("namespace-B", 10, 2L));
-    TaskWorkerStatus fullPod = new TaskWorkerStatus("namespace-A", 10, null, 0L);
-    assertFalse(fullPod.tryStealIdleLease("namespace-A", 10, 2L));
+    // A different namespace or a full worker still fails.
+    assertFalse(worker.tryStealIdleLease("namespace-B", 10, 2L));
+    TaskWorkerStatus fullWorker = new TaskWorkerStatus("namespace-A", 10, null, 0L);
+    assertFalse(fullWorker.tryStealIdleLease("namespace-A", 10, 2L));
   }
 
   @Test
@@ -1271,14 +1271,15 @@ public class TaskWorkerManagerHandlersTest {
           // Discard the TLS ClientHello until the manager closes the connection.
         }
       }
-      TaskWorkerStatus pod = leaseManager.getRegistry().get("127.0.0.1:" + worker.getLocalPort());
+      TaskWorkerStatus status =
+          leaseManager.getRegistry().get("127.0.0.1:" + worker.getLocalPort());
       long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-      while (pod.getInflightRequests() != 0 && System.nanoTime() < deadline) {
+      while (status.getInflightRequests() != 0 && System.nanoTime() < deadline) {
         TimeUnit.MILLISECONDS.sleep(20);
       }
-      assertEquals(0, pod.getInflightRequests());
-      assertTrue(pod.snapshot().isAvailableFor(null, clock.get()));
-      assertEquals("namespace-A", pod.getLeasedNamespace());
+      assertEquals(0, status.getInflightRequests());
+      assertTrue(status.snapshot().isAvailableFor(null, clock.get()));
+      assertEquals("namespace-A", status.getLeasedNamespace());
 
       client.close().sync();
       server.close().sync();
@@ -1361,12 +1362,12 @@ public class TaskWorkerManagerHandlersTest {
   }
 
   @Test
-  public void testHandshakeFailureBacksOffPodAndReleasesOneSlot() {
+  public void testHandshakeFailureBacksOffWorkerAndReleasesOneSlot() {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 2, null, 0L);
-    leaseManager.getRegistry().put("worker1:8080", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 2, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
     EmbeddedChannel workerChannel = new EmbeddedChannel(
         backendHandler(new EmbeddedChannel(), leaseManager, "worker1:8080"));
 
@@ -1375,8 +1376,8 @@ public class TaskWorkerManagerHandlersTest {
     // SslHandler raises the same failure through exceptionCaught right after the event.
     workerChannel.pipeline().fireExceptionCaught(cause);
 
-    assertFalse(pod.snapshot().isAvailableFor(null, clock.get()));
-    assertEquals("Only this request's slot is released", 1, pod.getInflightRequests());
+    assertFalse(worker.snapshot().isAvailableFor(null, clock.get()));
+    assertEquals("Only this request's slot is released", 1, worker.getInflightRequests());
   }
 
   @Test
@@ -1384,17 +1385,17 @@ public class TaskWorkerManagerHandlersTest {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 2, null, 0L);
-    leaseManager.getRegistry().put("worker1:8080", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 2, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
     leaseManager.markUnavailable("worker1:8080", "a failed connect");
-    assertFalse(pod.snapshot().isAvailableFor(null, clock.get()));
+    assertFalse(worker.snapshot().isAvailableFor(null, clock.get()));
     EmbeddedChannel workerChannel = new EmbeddedChannel(
         backendHandler(new EmbeddedChannel(), leaseManager, "worker1:8080"));
 
     workerChannel.pipeline().fireUserEventTriggered(SslHandshakeCompletionEvent.SUCCESS);
 
-    assertTrue(pod.snapshot().isAvailableFor(null, clock.get()));
-    assertEquals("A handshake doesn't release the slot", 1, pod.getInflightRequests());
+    assertTrue(worker.snapshot().isAvailableFor(null, clock.get()));
+    assertEquals("A handshake doesn't release the slot", 1, worker.getInflightRequests());
   }
 
   @Test
@@ -1402,8 +1403,8 @@ public class TaskWorkerManagerHandlersTest {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 1, null, 0L);
-    leaseManager.getRegistry().put("worker1:8080", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 1, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
     EmbeddedChannel inboundClientChannel = new EmbeddedChannel();
     EmbeddedChannel workerChannel = new EmbeddedChannel(
         backendHandler(inboundClientChannel, leaseManager, "worker1:8080"));
@@ -1414,17 +1415,17 @@ public class TaskWorkerManagerHandlersTest {
         new SslHandshakeCompletionEvent(new SSLException("SSLEngine closed already")));
     workerChannel.close();
 
-    assertTrue(pod.snapshot().isAvailableFor(null, clock.get()));
-    assertEquals(0, pod.getInflightRequests());
-    assertEquals("namespace-A", pod.getLeasedNamespace());
+    assertTrue(worker.snapshot().isAvailableFor(null, clock.get()));
+    assertEquals(0, worker.getInflightRequests());
+    assertEquals("namespace-A", worker.getLeasedNamespace());
   }
 
   @Test
   public void testHandshakeFailureHandsTheReplyToTheFrontend() {
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), System::nanoTime);
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 1, null, 0L);
-    leaseManager.getRegistry().put("worker1:8080", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 1, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
     AtomicInteger unreachableEvents = new AtomicInteger();
     EmbeddedChannel inboundClientChannel = new EmbeddedChannel(new ChannelInboundHandlerAdapter() {
       @Override
@@ -1443,7 +1444,7 @@ public class TaskWorkerManagerHandlersTest {
 
     assertEquals(1, unreachableEvents.get());
     assertTrue("The frontend closes the caller after its 503", inboundClientChannel.isActive());
-    assertEquals(0, pod.getInflightRequests());
+    assertEquals(0, worker.getInflightRequests());
   }
 
   @Test
@@ -1505,9 +1506,10 @@ public class TaskWorkerManagerHandlersTest {
       assertWorkerUnreachableResponse(callerResponse.get(10, TimeUnit.SECONDS));
       assertTrue("The caller's connection is closed",
           client.closeFuture().await(10, TimeUnit.SECONDS));
-      TaskWorkerStatus pod = leaseManager.getRegistry().get("127.0.0.1:" + worker.getLocalPort());
-      assertFalse(pod.snapshot().isAvailableFor(null, clock.get()));
-      assertEquals(0, pod.getInflightRequests());
+      TaskWorkerStatus status =
+          leaseManager.getRegistry().get("127.0.0.1:" + worker.getLocalPort());
+      assertFalse(status.snapshot().isAvailableFor(null, clock.get()));
+      assertEquals(0, status.getInflightRequests());
 
       server.close().sync();
     } finally {
@@ -1525,9 +1527,9 @@ public class TaskWorkerManagerHandlersTest {
       AtomicLong clock = new AtomicLong();
       TaskWorkerLeaseManager leaseManager =
           new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-      TaskWorkerStatus pod = new TaskWorkerStatus(null, 0, null, 0L);
-      leaseManager.getRegistry().put(workerAddress, pod);
-      // Put the pod in backoff and advance past the window so this request probes it.
+      TaskWorkerStatus status = new TaskWorkerStatus(null, 0, null, 0L);
+      leaseManager.getRegistry().put(workerAddress, status);
+      // Put the worker in backoff and advance past the window so this request probes it.
       leaseManager.markUnavailable(workerAddress, "a failed connect");
       clock.set(TimeUnit.SECONDS.toNanos(10));
 
@@ -1583,8 +1585,8 @@ public class TaskWorkerManagerHandlersTest {
       end.release();
       // Backoff was cleared on TCP connect and slot released on LastHttpContent.
       clock.set(TimeUnit.SECONDS.toNanos(11));
-      assertTrue(pod.snapshot().isAvailableFor(null, clock.get()));
-      assertEquals(0, pod.getInflightRequests());
+      assertTrue(status.snapshot().isAvailableFor(null, clock.get()));
+      assertEquals(0, status.getInflightRequests());
 
       client.close().sync();
       server.close().sync();
@@ -1594,19 +1596,19 @@ public class TaskWorkerManagerHandlersTest {
   }
 
   @Test
-  public void testSameNamespaceRejectionSkipsFullPod() {
+  public void testSameNamespaceRejectionSkipsFullWorker() {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    TaskWorkerStatus podA = new TaskWorkerStatus("ns-A", 1, null, 0L);
-    TaskWorkerStatus podB = new TaskWorkerStatus(null, 0, null, 0L);
-    leaseManager.getRegistry().put("10.0.0.1:11015", podA);
-    leaseManager.getRegistry().put("10.0.0.2:11015", podB);
+    TaskWorkerStatus workerA = new TaskWorkerStatus("ns-A", 1, null, 0L);
+    TaskWorkerStatus workerB = new TaskWorkerStatus(null, 0, null, 0L);
+    leaseManager.getRegistry().put("10.0.0.1:11015", workerA);
+    leaseManager.getRegistry().put("10.0.0.2:11015", workerB);
 
     relayRejection(leaseManager, "10.0.0.1:11015", "ns-A", "ns-A");
 
-    assertEquals("ns-A", podA.getLeasedNamespace());
-    assertEquals(0, podA.getInflightRequests());
+    assertEquals("ns-A", workerA.getLeasedNamespace());
+    assertEquals(0, workerA.getInflightRequests());
     assertEquals("10.0.0.2:11015", leaseManager.acquireSlot("ns-A"));
   }
 
@@ -1615,17 +1617,17 @@ public class TaskWorkerManagerHandlersTest {
     AtomicLong clock = new AtomicLong(1_000L);
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    TaskWorkerStatus podA = new TaskWorkerStatus("ns-A", 1, null, 500L);
-    leaseManager.getRegistry().put("10.0.0.1:11015", podA);
+    TaskWorkerStatus workerA = new TaskWorkerStatus("ns-A", 1, null, 500L);
+    leaseManager.getRegistry().put("10.0.0.1:11015", workerA);
 
     relayRejection(leaseManager, "10.0.0.1:11015", "ns-A", "ns-A");
 
     clock.set(1_000L + TaskWorkerStatus.REJECTION_SKIP_NANOS - 1L);
-    assertFalse(podA.snapshot().isAvailableFor(null, clock.get()));
+    assertFalse(workerA.snapshot().isAvailableFor(null, clock.get()));
     assertNull(leaseManager.acquireSlot("ns-A"));
 
     clock.set(1_000L + TaskWorkerStatus.REJECTION_SKIP_NANOS);
-    assertTrue(podA.snapshot().isAvailableFor(null, clock.get()));
+    assertTrue(workerA.snapshot().isAvailableFor(null, clock.get()));
     assertEquals("10.0.0.1:11015", leaseManager.acquireSlot("ns-A"));
   }
 
@@ -1634,13 +1636,13 @@ public class TaskWorkerManagerHandlersTest {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    TaskWorkerStatus podA = new TaskWorkerStatus("ns-A", 1, null, 0L);
-    leaseManager.getRegistry().put("10.0.0.1:11015", podA);
+    TaskWorkerStatus workerA = new TaskWorkerStatus("ns-A", 1, null, 0L);
+    leaseManager.getRegistry().put("10.0.0.1:11015", workerA);
 
     relayRejection(leaseManager, "10.0.0.1:11015", "ns-A", "ns-B");
 
-    assertEquals("ns-B", podA.getLeasedNamespace());
-    assertEquals(0, podA.getInflightRequests());
+    assertEquals("ns-B", workerA.getLeasedNamespace());
+    assertEquals(0, workerA.getInflightRequests());
     // The worker turned ns-A away for ns-B, so only ns-B is let in before the 5s pass.
     assertNull(leaseManager.acquireSlot("ns-A"));
     assertEquals("10.0.0.1:11015", leaseManager.acquireSlot("ns-B"));
@@ -1686,7 +1688,7 @@ public class TaskWorkerManagerHandlersTest {
     assertNull(emptyHeaderShared.getLeasedNamespace());
     assertEquals(0, emptyHeaderShared.getInflightRequests());
 
-    // A rejection arriving while the pod is already backing off keeps leasedNamespace null and
+    // A rejection arriving while the worker is already backing off keeps leasedNamespace null and
     // preserves the longer 10s unreachable backoff past the 5s rejection cooldown.
     leaseManager.markUnavailable("10.0.0.3:11015", "a failed connect");
     relayRejection(leaseManager, "10.0.0.3:11015", "ns-A", "ns-B");
@@ -1700,27 +1702,27 @@ public class TaskWorkerManagerHandlersTest {
 
   @Test
   public void testConcurrentBackoffDecrementDropsAdoptedNamespace() {
-    TaskWorkerStatus pod = new TaskWorkerStatus("ns-A", 3, null, 0L);
+    TaskWorkerStatus worker = new TaskWorkerStatus("ns-A", 3, null, 0L);
 
-    long expiry = pod.markUnavailable(0L);
+    long expiry = worker.markUnavailable(0L);
     assertEquals(TimeUnit.SECONDS.toNanos(10), expiry);
-    assertNull(pod.getLeasedNamespace());
-    assertEquals(2, pod.getInflightRequests());
+    assertNull(worker.getLeasedNamespace());
+    assertEquals(2, worker.getInflightRequests());
 
     // At expiry, a probe rejection adopts "ns-B" and starts a 5s rejection cooldown while
     // unavailableUntil is still stamped at expiry with failures == 1.
-    pod.markRejected("ns-B", "ns-A", expiry);
-    assertEquals("ns-B", pod.getLeasedNamespace());
-    assertEquals(1, pod.getInflightRequests());
+    worker.markRejected("ns-B", "ns-A", expiry);
+    assertEquals("ns-B", worker.getLeasedNamespace());
+    assertEquals(1, worker.getInflightRequests());
 
     // A concurrent failure timestamped 1ns before expiry enters the active-backoff CAS branch and
     // must drop the adopted "ns-B" lease while preserving the 5s rejection cooldown.
-    assertEquals(0L, pod.markUnavailable(expiry - 1L));
-    assertNull(pod.getLeasedNamespace());
-    assertEquals(0, pod.getInflightRequests());
-    assertFalse(pod.snapshot().isAvailableFor(null, expiry));
-    assertFalse(pod.snapshot().isAvailableFor(null, expiry + TaskWorkerStatus.REJECTION_SKIP_NANOS - 1L));
-    assertTrue(pod.snapshot().isAvailableFor(null, expiry + TaskWorkerStatus.REJECTION_SKIP_NANOS));
+    assertEquals(0L, worker.markUnavailable(expiry - 1L));
+    assertNull(worker.getLeasedNamespace());
+    assertEquals(0, worker.getInflightRequests());
+    assertFalse(worker.snapshot().isAvailableFor(null, expiry));
+    assertFalse(worker.snapshot().isAvailableFor(null, expiry + TaskWorkerStatus.REJECTION_SKIP_NANOS - 1L));
+    assertTrue(worker.snapshot().isAvailableFor(null, expiry + TaskWorkerStatus.REJECTION_SKIP_NANOS));
   }
 
   @Test
@@ -1728,8 +1730,8 @@ public class TaskWorkerManagerHandlersTest {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    TaskWorkerStatus podA = new TaskWorkerStatus("ns-A", 2, null, 0L);
-    leaseManager.getRegistry().put("10.0.0.1:11015", podA);
+    TaskWorkerStatus workerA = new TaskWorkerStatus("ns-A", 2, null, 0L);
+    leaseManager.getRegistry().put("10.0.0.1:11015", workerA);
 
     relayRejection(leaseManager, "10.0.0.1:11015", "ns-A", "ns-A");
     clock.set(TimeUnit.SECONDS.toNanos(3));
@@ -1737,11 +1739,11 @@ public class TaskWorkerManagerHandlersTest {
 
     long restartedExpiry = TimeUnit.SECONDS.toNanos(3) + TaskWorkerStatus.REJECTION_SKIP_NANOS;
     clock.set(restartedExpiry - 1L);
-    assertFalse(podA.snapshot().isAvailableFor(null, clock.get()));
+    assertFalse(workerA.snapshot().isAvailableFor(null, clock.get()));
     assertNull(leaseManager.acquireSlot("ns-A"));
 
     clock.set(restartedExpiry);
-    assertTrue(podA.snapshot().isAvailableFor(null, clock.get()));
+    assertTrue(workerA.snapshot().isAvailableFor(null, clock.get()));
     assertEquals("10.0.0.1:11015", leaseManager.acquireSlot("ns-A"));
   }
 
@@ -1750,8 +1752,8 @@ public class TaskWorkerManagerHandlersTest {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    TaskWorkerStatus pod = new TaskWorkerStatus("ns-A", 1, null, 0L);
-    leaseManager.getRegistry().put("worker1:8080", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("ns-A", 1, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
 
     // Start backoff at 0s (failures = 1, unavailableUntil = 10s).
     leaseManager.markUnavailable("worker1:8080", "a failed connect");
@@ -1767,11 +1769,11 @@ public class TaskWorkerManagerHandlersTest {
     secondWorkerChannel.pipeline().fireUserEventTriggered(SslHandshakeCompletionEvent.SUCCESS);
 
     clock.set(TimeUnit.SECONDS.toNanos(14));
-    assertFalse(pod.snapshot().isAvailableFor(null, clock.get()));
+    assertFalse(worker.snapshot().isAvailableFor(null, clock.get()));
     assertNull(leaseManager.acquireSlot("ns-A"));
 
     clock.set(TimeUnit.SECONDS.toNanos(15));
-    assertTrue(pod.snapshot().isAvailableFor(null, clock.get()));
+    assertTrue(worker.snapshot().isAvailableFor(null, clock.get()));
     assertEquals("worker1:8080", leaseManager.acquireSlot("ns-A"));
 
     // Repeat with failures == 0: 429 on channel 1 at 15s, TLS handshake on channel 2 at 16s.
@@ -1780,8 +1782,8 @@ public class TaskWorkerManagerHandlersTest {
     EmbeddedChannel thirdWorkerChannel = new EmbeddedChannel(
         backendHandler(new EmbeddedChannel(), leaseManager, "worker1:8080"));
     thirdWorkerChannel.pipeline().fireUserEventTriggered(SslHandshakeCompletionEvent.SUCCESS);
-    assertFalse(pod.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(19)));
-    assertTrue(pod.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(20)));
+    assertFalse(worker.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(19)));
+    assertTrue(worker.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(20)));
   }
 
   @Test
@@ -1789,12 +1791,12 @@ public class TaskWorkerManagerHandlersTest {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    TaskWorkerStatus pod = new TaskWorkerStatus("ns-A", 2, null, 0L);
-    leaseManager.getRegistry().put("worker1:8080", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("ns-A", 2, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
 
     // Request 1 is rejected with 429 at 0s; request 2 is still running on the worker.
     relayRejection(leaseManager, "worker1:8080", "ns-A", "ns-A");
-    assertEquals(1, pod.getInflightRequests());
+    assertEquals(1, worker.getInflightRequests());
 
     // At 1s request 2 finishes with 200 OK + LastHttpContent (recordActivity + releaseSlot).
     clock.set(TimeUnit.SECONDS.toNanos(1));
@@ -1806,40 +1808,40 @@ public class TaskWorkerManagerHandlersTest {
     workerChannel.writeInbound(LastHttpContent.EMPTY_LAST_CONTENT);
     assertNotNull(callerChannel.readOutbound());
     assertNotNull(callerChannel.readOutbound());
-    assertEquals(0, pod.getInflightRequests());
+    assertEquals(0, worker.getInflightRequests());
 
     clock.set(TaskWorkerStatus.REJECTION_SKIP_NANOS - 1L);
-    assertFalse(pod.snapshot().isAvailableFor(null, clock.get()));
+    assertFalse(worker.snapshot().isAvailableFor(null, clock.get()));
     assertNull(leaseManager.acquireSlot("ns-A"));
 
     clock.set(TaskWorkerStatus.REJECTION_SKIP_NANOS);
-    assertTrue(pod.snapshot().isAvailableFor(null, clock.get()));
+    assertTrue(worker.snapshot().isAvailableFor(null, clock.get()));
     assertEquals("worker1:8080", leaseManager.acquireSlot("ns-A"));
   }
 
   @Test
   public void testRejectionCooldownHandlesNegativeAndWrappingNanoTime() {
-    // Fresh pod at negative System.nanoTime() must be available (hasRejectionDeadline == false).
+    // Fresh worker at negative System.nanoTime() must be available (hasRejectionDeadline == false).
     long negStart = -TimeUnit.SECONDS.toNanos(100);
-    TaskWorkerStatus pod = new TaskWorkerStatus("ns-A", 1, null, negStart);
-    assertTrue(pod.snapshot().isAvailableFor(null, negStart));
-    assertTrue(pod.snapshot().isAvailableFor(null, 0L));
+    TaskWorkerStatus worker = new TaskWorkerStatus("ns-A", 1, null, negStart);
+    assertTrue(worker.snapshot().isAvailableFor(null, negStart));
+    assertTrue(worker.snapshot().isAvailableFor(null, 0L));
 
     // Rejection at -5s sets rejectedUntil == 0L exactly; unavailable at -1ns, available at 0ns.
-    pod.markRejected("ns-A", "ns-A", -TaskWorkerStatus.REJECTION_SKIP_NANOS);
-    assertFalse(pod.snapshot().isAvailableFor(null, -1L));
-    assertTrue(pod.snapshot().isAvailableFor(null, 0L));
+    worker.markRejected("ns-A", "ns-A", -TaskWorkerStatus.REJECTION_SKIP_NANOS);
+    assertFalse(worker.snapshot().isAvailableFor(null, -1L));
+    assertTrue(worker.snapshot().isAvailableFor(null, 0L));
 
     // Rejection at Long.MAX_VALUE - 2s wraps rejectedUntil into Long.MIN_VALUE + 3s - 1ns.
     long nearMax = Long.MAX_VALUE - TimeUnit.SECONDS.toNanos(2);
-    pod.markRejected("ns-A", "ns-A", nearMax);
-    assertFalse(pod.snapshot().isAvailableFor(null, Long.MAX_VALUE));
-    assertFalse(pod.snapshot().isAvailableFor(null, nearMax + TaskWorkerStatus.REJECTION_SKIP_NANOS - 1L));
-    assertTrue(pod.snapshot().isAvailableFor(null, nearMax + TaskWorkerStatus.REJECTION_SKIP_NANOS));
+    worker.markRejected("ns-A", "ns-A", nearMax);
+    assertFalse(worker.snapshot().isAvailableFor(null, Long.MAX_VALUE));
+    assertFalse(worker.snapshot().isAvailableFor(null, nearMax + TaskWorkerStatus.REJECTION_SKIP_NANOS - 1L));
+    assertTrue(worker.snapshot().isAvailableFor(null, nearMax + TaskWorkerStatus.REJECTION_SKIP_NANOS));
   }
 
   @Test
-  public void testCoolingDownPodStillCountsTowardNodeLoad() {
+  public void testCoolingDownWorkerStillCountsTowardNodeLoad() {
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), () -> 0L);
     leaseManager.getRegistry().put(
@@ -1856,12 +1858,12 @@ public class TaskWorkerManagerHandlersTest {
   }
 
   @Test
-  public void testEvictedPodRejectionAndFrontendAllCoolingDown429() {
+  public void testEvictedWorkerRejectionAndFrontendAllCoolingDown429() {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
 
-    // Part 1: 429 and 200 responses from a pod already evicted from podRegistry cause no NPE.
+    // Part 1: 429 and 200 responses from a worker already evicted from workerRegistry cause no NPE.
     relayRejection(leaseManager, "evicted:8080", "ns-A", "ns-A");
     EmbeddedChannel evictedCaller = new EmbeddedChannel();
     EmbeddedChannel evictedWorker = new EmbeddedChannel(
@@ -1877,9 +1879,9 @@ public class TaskWorkerManagerHandlersTest {
     assertNotNull(evictedEnd);
     evictedEnd.release();
 
-    // Part 2: When every discovered pod is cooling down, frontend answers 429.
-    TaskWorkerStatus coolingPod = new TaskWorkerStatus("ns-A", 1, null, 0L);
-    leaseManager.getRegistry().put("127.0.0.1:8080", coolingPod);
+    // Part 2: When every discovered worker is cooling down, frontend answers 429.
+    TaskWorkerStatus coolingWorker = new TaskWorkerStatus("ns-A", 1, null, 0L);
+    leaseManager.getRegistry().put("127.0.0.1:8080", coolingWorker);
     leaseManager.markRejected("127.0.0.1:8080", "ns-A", "ns-A");
 
     EmbeddedChannel channel = new EmbeddedChannel(new TaskWorkerManagerFrontendHandler(
@@ -1901,18 +1903,18 @@ public class TaskWorkerManagerHandlersTest {
     AtomicLong clock = new AtomicLong(1_000L);
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    // The manager speculatively leased the pod to ns-B, but the worker is running for ns-A.
-    TaskWorkerStatus pod = new TaskWorkerStatus("ns-B", 1, null, 500L);
+    // The manager speculatively leased the worker to ns-B, but the worker is running for ns-A.
+    TaskWorkerStatus worker = new TaskWorkerStatus("ns-B", 1, null, 500L);
     TaskWorkerStatus spare = new TaskWorkerStatus(null, 0, null, 500L);
-    leaseManager.getRegistry().put("10.0.0.1:11015", pod);
+    leaseManager.getRegistry().put("10.0.0.1:11015", worker);
     leaseManager.getRegistry().put("10.0.0.2:11015", spare);
 
     relayRejection(leaseManager, "10.0.0.1:11015", "ns-B", "ns-A");
 
-    // With no time passed, the holder goes back to its own pod instead of claiming the spare one.
+    // With no time passed, the holder goes back to its own worker instead of claiming the spare one.
     assertEquals("10.0.0.1:11015", leaseManager.acquireSlot("ns-A"));
-    assertEquals("ns-A", pod.getLeasedNamespace());
-    assertEquals(1, pod.getInflightRequests());
+    assertEquals("ns-A", worker.getLeasedNamespace());
+    assertEquals(1, worker.getInflightRequests());
     assertNull(spare.getLeasedNamespace());
     assertEquals(0, spare.getInflightRequests());
   }
@@ -1922,28 +1924,28 @@ public class TaskWorkerManagerHandlersTest {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    TaskWorkerStatus pod = new TaskWorkerStatus("ns-B", 1, null, 0L);
-    leaseManager.getRegistry().put("10.0.0.1:11015", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("ns-B", 1, null, 0L);
+    leaseManager.getRegistry().put("10.0.0.1:11015", worker);
 
     relayRejection(leaseManager, "10.0.0.1:11015", "ns-B", "ns-A");
 
-    // The pod is idle, so only the cooldown keeps the rejected namespace, and any other, off it.
+    // The worker is idle, so only the cooldown keeps the rejected namespace, and any other, off it.
     clock.set(TaskWorkerStatus.REJECTION_SKIP_NANOS - 1L);
     assertNull(leaseManager.acquireSlot("ns-B"));
     assertNull(leaseManager.acquireSlot("ns-C"));
-    assertFalse(pod.tryClaimFreshLease("ns-B", 10, clock.get()));
-    assertFalse(pod.tryStealIdleLease("ns-B", 10, clock.get()));
+    assertFalse(worker.tryClaimFreshLease("ns-B", 10, clock.get()));
+    assertFalse(worker.tryStealIdleLease("ns-B", 10, clock.get()));
 
-    // The holder using its pod in the meantime does not open it to the others.
+    // The holder using its worker in the meantime does not open it to the others.
     assertEquals("10.0.0.1:11015", leaseManager.acquireSlot("ns-A"));
     leaseManager.releaseSlot("10.0.0.1:11015");
-    assertEquals(0, pod.getInflightRequests());
+    assertEquals(0, worker.getInflightRequests());
     assertNull(leaseManager.acquireSlot("ns-B"));
 
-    // After 5s the idle pod is a steal candidate again.
+    // After 5s the idle worker is a steal candidate again.
     clock.set(TaskWorkerStatus.REJECTION_SKIP_NANOS);
     assertEquals("10.0.0.1:11015", leaseManager.acquireSlot("ns-B"));
-    assertEquals("ns-B", pod.getLeasedNamespace());
+    assertEquals("ns-B", worker.getLeasedNamespace());
   }
 
   @Test
@@ -1951,13 +1953,13 @@ public class TaskWorkerManagerHandlersTest {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    TaskWorkerStatus pod = new TaskWorkerStatus("ns-A", 1, null, 0L);
-    leaseManager.getRegistry().put("10.0.0.1:11015", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("ns-A", 1, null, 0L);
+    leaseManager.getRegistry().put("10.0.0.1:11015", worker);
 
     // The worker turns away its own holder, so it is full rather than leased to someone else.
     relayRejection(leaseManager, "10.0.0.1:11015", "ns-A", "ns-A");
 
-    assertEquals("ns-A", pod.getLeasedNamespace());
+    assertEquals("ns-A", worker.getLeasedNamespace());
     assertNull(leaseManager.acquireSlot("ns-A"));
     assertNull(leaseManager.acquireSlot("ns-B"));
     clock.set(TaskWorkerStatus.REJECTION_SKIP_NANOS - 1L);
@@ -1974,12 +1976,12 @@ public class TaskWorkerManagerHandlersTest {
       AtomicLong clock = new AtomicLong();
       TaskWorkerLeaseManager leaseManager =
           new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-      TaskWorkerStatus pod = new TaskWorkerStatus("ns-B", 1, null, 0L);
-      leaseManager.getRegistry().put("10.0.0.1:11015", pod);
+      TaskWorkerStatus worker = new TaskWorkerStatus("ns-B", 1, null, 0L);
+      leaseManager.getRegistry().put("10.0.0.1:11015", worker);
 
       relayRejection(leaseManager, "10.0.0.1:11015", "ns-B", header);
 
-      assertNull(pod.getLeasedNamespace());
+      assertNull(worker.getLeasedNamespace());
       clock.set(TaskWorkerStatus.REJECTION_SKIP_NANOS - 1L);
       assertNull(leaseManager.acquireSlot("ns-A"));
       assertNull(leaseManager.acquireSlot("ns-B"));
@@ -2010,8 +2012,8 @@ public class TaskWorkerManagerHandlersTest {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
-    TaskWorkerStatus pod = new TaskWorkerStatus("ns-B", 1, null, 0L);
-    leaseManager.getRegistry().put("10.0.0.1:11015", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("ns-B", 1, null, 0L);
+    leaseManager.getRegistry().put("10.0.0.1:11015", worker);
 
     // The worker is full of ns-A's tasks, which the manager can't tell from a lease mismatch.
     relayRejection(leaseManager, "10.0.0.1:11015", "ns-B", "ns-A");
@@ -2020,7 +2022,7 @@ public class TaskWorkerManagerHandlersTest {
     clock.set(TimeUnit.SECONDS.toNanos(1));
     assertEquals("10.0.0.1:11015", leaseManager.acquireSlot("ns-A"));
     relayRejection(leaseManager, "10.0.0.1:11015", "ns-A", "ns-A");
-    assertEquals(0, pod.getInflightRequests());
+    assertEquals(0, worker.getInflightRequests());
 
     // That restarts the window from 1s and no longer lets the holder through.
     assertNull(leaseManager.acquireSlot("ns-A"));
@@ -2039,8 +2041,8 @@ public class TaskWorkerManagerHandlersTest {
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
     // Two ns-B requests are in flight to a worker that is full of ns-A's tasks.
-    TaskWorkerStatus pod = new TaskWorkerStatus("ns-B", 2, null, 0L);
-    leaseManager.getRegistry().put("10.0.0.1:11015", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("ns-B", 2, null, 0L);
+    leaseManager.getRegistry().put("10.0.0.1:11015", worker);
 
     relayRejection(leaseManager, "10.0.0.1:11015", "ns-B", "ns-A");
     clock.set(TimeUnit.SECONDS.toNanos(1));
@@ -2051,8 +2053,8 @@ public class TaskWorkerManagerHandlersTest {
     // The second ns-B rejection arrives at 2s: it extends the cooldown but must not relax it.
     clock.set(TimeUnit.SECONDS.toNanos(2));
     relayRejection(leaseManager, "10.0.0.1:11015", "ns-B", "ns-A");
-    assertEquals("ns-A", pod.getLeasedNamespace());
-    assertEquals(0, pod.getInflightRequests());
+    assertEquals("ns-A", worker.getLeasedNamespace());
+    assertEquals(0, worker.getInflightRequests());
     assertNull(leaseManager.acquireSlot("ns-A"));
     long extendedExpiry = TimeUnit.SECONDS.toNanos(2) + TaskWorkerStatus.REJECTION_SKIP_NANOS;
     clock.set(extendedExpiry - 1L);
@@ -2067,7 +2069,7 @@ public class TaskWorkerManagerHandlersTest {
   }
 
   @Test
-  public void testRejectionRelayedByManagerOpensPodOnlyToAnotherHolder() throws Exception {
+  public void testRejectionRelayedByManagerOpensWorkerOnlyToAnotherHolder() throws Exception {
     NioEventLoopGroup group = new NioEventLoopGroup(1);
     try (ServerSocket worker = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
       // Fail rather than hang if the manager doesn't route a request to the worker.
@@ -2091,18 +2093,18 @@ public class TaskWorkerManagerHandlersTest {
       // The worker is full of ns-A's tasks that this manager doesn't know of, so ns-B claims it.
       assertEquals(HttpResponseStatus.TOO_MANY_REQUESTS,
           sendRequestRejectedByWorker(group, managerAddress, worker, "ns-B", "ns-A"));
-      TaskWorkerStatus pod = leaseManager.getRegistry().get(workerAddress);
-      assertEquals("ns-A", pod.getLeasedNamespace());
-      assertEquals(0, pod.getInflightRequests());
+      TaskWorkerStatus status = leaseManager.getRegistry().get(workerAddress);
+      assertEquals("ns-A", status.getLeasedNamespace());
+      assertEquals(0, status.getInflightRequests());
       assertNull(leaseManager.acquireSlot("ns-B"));
 
-      // ns-A is routed back to its pod at once, and the worker rejects it naming ns-A itself.
+      // ns-A is routed back to its worker at once, and the worker rejects it naming ns-A itself.
       assertEquals(HttpResponseStatus.TOO_MANY_REQUESTS,
           sendRequestRejectedByWorker(group, managerAddress, worker, "ns-A", "ns-A"));
-      assertEquals("ns-A", pod.getLeasedNamespace());
-      assertEquals(0, pod.getInflightRequests());
+      assertEquals("ns-A", status.getLeasedNamespace());
+      assertEquals(0, status.getInflightRequests());
 
-      // Now the pod is known to be full, so ns-A waits out the cooldown like everyone else.
+      // Now the worker is known to be full, so ns-A waits out the cooldown like everyone else.
       clock.set(TaskWorkerStatus.REJECTION_SKIP_NANOS - 1L);
       assertNull(leaseManager.acquireSlot("ns-A"));
       assertNull(leaseManager.acquireSlot("ns-B"));
@@ -2161,13 +2163,13 @@ public class TaskWorkerManagerHandlersTest {
 
   @Test
   public void testAtomicSnapshotPreventsTornCandidateUnderConcurrentContention() throws Exception {
-    TaskWorkerStatus pod = new TaskWorkerStatus(null, 0, null, 10L);
-    TaskWorkerStatusSnapshot initial = pod.snapshot();
-    assertTrue(pod.tryClaimFreshLease("ns-A", 10, 50L));
+    TaskWorkerStatus worker = new TaskWorkerStatus(null, 0, null, 10L);
+    TaskWorkerStatusSnapshot initial = worker.snapshot();
+    assertTrue(worker.tryClaimFreshLease("ns-A", 10, 50L));
     assertNull(initial.leasedNamespace);
     assertEquals(0, initial.inflightRequests);
     assertEquals(10L, initial.lastActivityTime);
-    TaskWorkerStatusSnapshot claimed = pod.snapshot();
+    TaskWorkerStatusSnapshot claimed = worker.snapshot();
     assertEquals("ns-A", claimed.leasedNamespace);
     assertEquals(1, claimed.inflightRequests);
     assertEquals(50L, claimed.lastActivityTime);
@@ -2179,8 +2181,8 @@ public class TaskWorkerManagerHandlersTest {
         for (int round = 0; round < 100; round++) {
           TaskWorkerLeaseManager leaseManager =
               new TaskWorkerLeaseManager(CConfiguration.create(), () -> 100L);
-          TaskWorkerStatus contendedPod = new TaskWorkerStatus(initialOwner, 0, null, 0L);
-          leaseManager.getRegistry().put("10.0.0.1:11015", contendedPod);
+          TaskWorkerStatus contendedWorker = new TaskWorkerStatus(initialOwner, 0, null, 0L);
+          leaseManager.getRegistry().put("10.0.0.1:11015", contendedWorker);
 
           CyclicBarrier startBarrier = new CyclicBarrier(threads);
           List<Future<String>> results = new ArrayList<>(threads);
@@ -2193,8 +2195,8 @@ public class TaskWorkerManagerHandlersTest {
           for (Future<String> result : results) {
             assertEquals("10.0.0.1:11015", result.get(5, TimeUnit.SECONDS));
           }
-          assertEquals(threads, contendedPod.getInflightRequests());
-          assertEquals("ns-A", contendedPod.getLeasedNamespace());
+          assertEquals(threads, contendedWorker.getInflightRequests());
+          assertEquals("ns-A", contendedWorker.getLeasedNamespace());
         }
       }
     } finally {
@@ -2248,8 +2250,8 @@ public class TaskWorkerManagerHandlersTest {
   public void testMalformedHttpFramesReleaseSlotAndBuffersAndCloseConnections() {
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), System::nanoTime);
-    TaskWorkerStatus pod = new TaskWorkerStatus("namespace-A", 1, null, 0L);
-    leaseManager.getRegistry().put("worker1:8080", pod);
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 1, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
 
     // Frontend pre-connect decode failure answers 400, releases buffer, and closes.
     EmbeddedChannel preConnect = new EmbeddedChannel(new TaskWorkerManagerFrontendHandler(
@@ -2275,7 +2277,7 @@ public class TaskWorkerManagerHandlersTest {
         new IllegalArgumentException("bad response")));
     workerChannel.writeInbound(badResp);
     assertEquals(0, badResp.refCnt());
-    assertEquals(0, pod.getInflightRequests());
+    assertEquals(0, worker.getInflightRequests());
     assertNull(callerChannel.readOutbound());
     assertFalse(workerChannel.isActive());
     assertFalse(callerChannel.isActive());
@@ -2362,12 +2364,13 @@ public class TaskWorkerManagerHandlersTest {
         }
       }
 
-      TaskWorkerStatus pod = leaseManager.getRegistry().get("127.0.0.1:" + worker.getLocalPort());
+      TaskWorkerStatus status =
+          leaseManager.getRegistry().get("127.0.0.1:" + worker.getLocalPort());
       long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-      while (pod.getInflightRequests() != 0 && System.nanoTime() < deadline) {
+      while (status.getInflightRequests() != 0 && System.nanoTime() < deadline) {
         TimeUnit.MILLISECONDS.sleep(20);
       }
-      assertEquals(0, pod.getInflightRequests());
+      assertEquals(0, status.getInflightRequests());
 
       client.close().sync();
       server.close().sync();

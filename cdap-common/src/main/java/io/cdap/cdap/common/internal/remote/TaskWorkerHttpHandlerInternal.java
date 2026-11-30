@@ -209,7 +209,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   @Path("/run")
   public void run(FullHttpRequest request, HttpResponder responder) {
     if (mustRestart.get()) {
-      // A TERMINATING status tells the manager to back off this pod instead of retrying it.
+      // A TERMINATING status tells the manager to back off this worker instead of retrying it.
       responder.sendStatus(HttpResponseStatus.TOO_MANY_REQUESTS,
           withStatus(new DefaultHttpHeaders(), TaskWorkerState.TERMINATING));
       return;
