@@ -587,6 +587,7 @@ public final class Constants {
     public static final String WORKER_THREADS = "system.worker.worker.threads";
     public static final String REQUEST_LIMIT = "system.worker.request.limit";
     public static final String METRIC_PREFIX = "task.worker.";
+    public static final String MESSAGING_TOPICS = "system.worker.messaging.topics";
   }
 
   /**

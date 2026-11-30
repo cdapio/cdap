@@ -2601,6 +2601,15 @@
   </property>
 
   <property>
+    <name>system.worker.messaging.topics</name>
+    <value>${metrics.topic.prefix}:${metrics.messaging.topic.num},${auditlog.event.topic}:${auditlog.event.topic.num.partitions},${preview.messaging.topic},previewlog0</value>
+    <description>
+      Comma-separated list of system-namespace topics (or prefix:count entries) that worker
+      containers without the internal signing key may publish to when internal auth is enabled.
+    </description>
+  </property>
+
+  <property>
     <name>messaging.http.server.worker.threads</name>
     <value>30</value>
     <description>
