@@ -188,4 +188,13 @@ public interface StageContext
   default FailureCollector getFailureCollector() {
     throw new UnsupportedOperationException("Getting failure collector is not supported.");
   }
+
+  /**
+   * Indicates whether the pipeline is running in preview mode.
+   *
+   * @return {@code true} if the pipeline is running in preview mode, {@code false} otherwise
+   */
+  default boolean isPreviewEnabled() {
+    return false;
+  }
 }

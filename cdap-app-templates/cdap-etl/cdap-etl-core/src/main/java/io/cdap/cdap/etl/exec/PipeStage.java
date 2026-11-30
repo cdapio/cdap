@@ -17,6 +17,7 @@
 package io.cdap.cdap.etl.exec;
 
 import com.google.common.base.Throwables;
+import io.cdap.cdap.api.exception.ProgramFailureException;
 import io.cdap.cdap.etl.api.Destroyable;
 
 
@@ -47,15 +48,24 @@ public abstract class PipeStage<T> implements Destroyable {
       // Another stage has already failed, just throw the exception as-is
       throw e;
     } catch (Exception e) {
-      Throwable rootCause = Throwables.getRootCause(e);
+      Throwable cause = Throwables.getRootCause(e);
+      String errorMessage = cause.getMessage();
+      for (Throwable t : Throwables.getCausalChain(e)) {
+        if (t instanceof ProgramFailureException) {
+          cause = e;
+          if (t.getMessage() != null) {
+            errorMessage = t.getMessage();
+          }
+          break;
+        }
+      }
       // Create StageFailureException to save the Stage information
       throw new StageFailureException(
           String.format(
               "Failed to execute pipeline stage '%s' with the error: %s. Please review your pipeline "
-
-                  + "configuration and check the system logs for more details.", stageName,
-              rootCause.getMessage()),
-          rootCause);
+                  + "configuration and check the system logs for more details.",
+              stageName, errorMessage),
+          cause);
     }
   }
 
