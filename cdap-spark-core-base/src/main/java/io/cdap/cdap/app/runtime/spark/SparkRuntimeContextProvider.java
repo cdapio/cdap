@@ -97,11 +97,9 @@ import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
-import java.net.Authenticator;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.MalformedURLException;
-import java.net.ProxySelector;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -125,6 +123,8 @@ public final class SparkRuntimeContextProvider {
   static final String PROGRAM_JAR_EXPANDED_NAME = "program.jar.expanded.zip";
   static final String PROGRAM_JAR_NAME = "program.jar";
   static final String EXECUTOR_CLASSLOADER_NAME = "org.apache.spark.repl.ExecutorClassLoader";
+  static final String SPARK_EXECUTOR_CLASSLOADER_NAME =
+      "org.apache.spark.executor.ExecutorClassLoader";
   public static final String ARTIFACTS_DIRECTORY_NAME = "artifacts_archive.jar";
 
   private static volatile SparkRuntimeContext sparkRuntimeContext;
@@ -148,9 +148,11 @@ public final class SparkRuntimeContextProvider {
     // Try to find it from the context classloader
     ClassLoader runtimeClassLoader = Thread.currentThread().getContextClassLoader();
 
-    // For interactive Spark, it uses ExecutorClassLoader, which doesn't follow normal classloader hierarchy.
-    // Since the presence of ExecutorClassLoader is optional in Spark, use reflection to gain access to the parentLoader
-    if (EXECUTOR_CLASSLOADER_NAME.equals(runtimeClassLoader.getClass().getName())) {
+    // Interactive Spark uses ExecutorClassLoader, which doesn't follow the normal classloader hierarchy.
+    // SPARK-43043 moved it from org.apache.spark.repl to org.apache.spark.executor in Spark 3.5; keep
+    // reflection instead of instanceof because Spark 3.3 (Dataproc 2.1) lacks the executor class.
+    String clName = runtimeClassLoader.getClass().getName();
+    if (EXECUTOR_CLASSLOADER_NAME.equals(clName) || SPARK_EXECUTOR_CLASSLOADER_NAME.equals(clName)) {
       try {
         Method getParentLoader = runtimeClassLoader.getClass().getDeclaredMethod("parentLoader");
         if (!getParentLoader.isAccessible()) {
@@ -160,7 +162,7 @@ public final class SparkRuntimeContextProvider {
       } catch (NoSuchMethodException | IllegalAccessException | InvocationTargetException | ClassCastException e) {
         LOG.warn("Unable to get the CDAP runtime classloader from {}. "
                    + "Spark program may not be running correctly if {} is being used.",
-                 EXECUTOR_CLASSLOADER_NAME, SparkInterpreter.class.getName(), e);
+                 clName, SparkInterpreter.class.getName(), e);
       }
     }
 
@@ -220,7 +222,6 @@ public final class SparkRuntimeContextProvider {
 
       SystemArguments.setLogLevel(programOptions.getUserArguments(), logAppenderInitializer);
 
-      ProxySelector oldProxySelector = ProxySelector.getDefault();
       if (clusterMode == ClusterMode.ISOLATED) {
         RuntimeMonitors.setupMonitoring(injector, programOptions);
       }
@@ -260,8 +261,6 @@ public final class SparkRuntimeContextProvider {
             LOG.warn("Exception raised when stopping service {} during program termination.", service, e);
           }
         }
-        Authenticator.setDefault(null);
-        ProxySelector.setDefault(oldProxySelector);
         LOG.debug("Spark runtime services shutdown completed");
       };
 

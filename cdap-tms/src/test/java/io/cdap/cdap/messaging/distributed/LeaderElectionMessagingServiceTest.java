@@ -265,6 +265,7 @@ public class LeaderElectionMessagingServiceTest {
         new ConfigModule(cConf),
         new ZkClientModule(),
         new ZkDiscoveryModule(),
+        new AuthenticationContextModules().getNoOpModule(),
         new AuthorizationEnforcementModule().getNoOpModules(),
         new DFSLocationModule(),
         new AbstractModule() {

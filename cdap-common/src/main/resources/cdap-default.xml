@@ -69,15 +69,6 @@
   </property>
 
   <property>
-    <name>network.proxy.address</name>
-    <value></value>
-    <description>
-      A SOCKS 5 proxy address for CDAP to proxy outgoing connections.
-      The address must be in the format of "host:port".
-    </description>
-  </property>
-
-  <property>
     <name>local.data.dir</name>
     <value>data</value>
     <description>
@@ -1632,14 +1623,6 @@
   </property>
 
   <property>
-    <name>dataset.custom.module.enabled</name>
-    <value>true</value>
-    <description>
-      Enable the support of custom dataset module
-    </description>
-  </property>
-
-  <property>
     <name>dataset.data.dir</name>
     <value>data</value>
     <description>
@@ -2610,6 +2593,15 @@
   </property>
 
   <property>
+    <name>system.worker.messaging.topics</name>
+    <value>${metrics.topic.prefix}:${metrics.messaging.topic.num},${auditlog.event.topic}:${auditlog.event.topic.num.partitions},${preview.messaging.topic},previewlog0</value>
+    <description>
+      Comma-separated list of system-namespace topics (or prefix:count entries) that worker
+      containers without the internal signing key may publish to when internal auth is enabled.
+    </description>
+  </property>
+
+  <property>
     <name>messaging.http.server.worker.threads</name>
     <value>30</value>
     <description>
@@ -3467,9 +3459,8 @@
     <name>app.program.runtime.monitor.server.ssl.enabled</name>
     <value>${ssl.internal.enabled}</value>
     <description>
-      Enable usage of SSL for the runtime monitor server. By default is
-      disabled.
-      This is because traffic is already encrypted through the SSH tunnel.
+      Enable usage of SSL for the runtime monitor server. Defaults to
+      ${ssl.internal.enabled}.
     </description>
   </property>
 

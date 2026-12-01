@@ -137,6 +137,9 @@ public class AuthorizationEnforcementModule extends RuntimeModule {
       @Override
       protected void configure() {
         bind(AccessEnforcer.class).to(NoOpAccessController.class).in(Scopes.SINGLETON);
+        bind(AccessEnforcer.class).annotatedWith(
+                Names.named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER))
+            .to(NoOpAccessController.class).in(Scopes.SINGLETON);
         bind(ContextAccessEnforcer.class).toInstance(new ContextAccessEnforcer() {
           @Override
           public void enforce(EntityId entity, Set<? extends Permission> permissions) {
