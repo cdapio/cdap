@@ -828,17 +828,23 @@ public class DataPipelineConnectionTest extends HydratorTestBase {
     getConnection(conn);
     expectedCode = HttpURLConnection.HTTP_OK;
 
-    // Grant Alice GET without USE: list and get return 200 with properties redacted
+    // Grant Alice GET without USE: list and get return 200 with properties redacted,
+    // while get with requireUse=true returns 403
     getPermissionManager().grant(Authorizable.fromEntityId(connectionEntityId),
                                 ALICE_PRINCIPAL,
                                 EnumSet.of(StandardPermission.GET));
     assertConnectionProperties(conn, Collections.emptyMap());
+    expectedCode = HttpURLConnection.HTTP_FORBIDDEN;
+    getConnection(conn, true);
+    expectedCode = HttpURLConnection.HTTP_OK;
 
     // Grant Alice permission to use connection: properties are returned and operations succeed
     getPermissionManager().grant(Authorizable.fromEntityId(connectionEntityId),
                                 ALICE_PRINCIPAL,
                                 EnumSet.of(StandardPermission.USE));
     assertConnectionProperties(conn, connProperties);
+    Connection requireUseConn = GSON.fromJson(getConnection(conn, true).getResponseBodyAsString(), Connection.class);
+    Assert.assertEquals(connProperties, requireUseConn.getPlugin().getProperties());
     browseConnection(conn, directory.getCanonicalPath(), 10);
     sampleConnection(conn, entities.get(1).getPath(), 100);
     getConnectionSpec(conn, directory.getCanonicalPath(), null, null);
@@ -922,9 +928,16 @@ public class DataPipelineConnectionTest extends HydratorTestBase {
   }
 
   private HttpResponse getConnection(String connection) throws IOException {
+    return getConnection(connection, false);
+  }
+
+  private HttpResponse getConnection(String connection, boolean requireUse) throws IOException {
     String url = URLEncoder.encode(
       String.format("v1/contexts/%s/connections/%s", NamespaceId.DEFAULT.getNamespace(),
                     connection), StandardCharsets.UTF_8.name());
+    if (requireUse) {
+      url += "?requireUse=true";
+    }
     URL validatePipelineURL = serviceURI.resolve(url).toURL();
     HttpResponse response = executeRequest(validatePipelineURL, HttpMethod.GET);
     Assert.assertEquals("Wrong answer: " + response.getResponseBodyAsString(),
