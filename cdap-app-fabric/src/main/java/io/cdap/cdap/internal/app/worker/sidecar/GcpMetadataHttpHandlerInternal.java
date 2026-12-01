@@ -238,18 +238,30 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
       throws ExecutionException {
     CachedToken cached = credentialLoadingCache.getIfPresent(key);
     if (cached != null) {
-      Instant now = clock.instant();
-      if (!cached.isExpired(now) && cached.isNearExpiry(now)) {
-        credentialLoadingCache.refresh(key);
-        now = clock.instant();
-      }
-      if (cached.isExpired(now)) {
-        // Remove only this expired entry, so a token loaded by the refresh or by a concurrent
-        // request is kept.
-        credentialLoadingCache.asMap().remove(key, cached);
-      }
+      refreshIfDue(key, cached);
+      removeIfExpired(key, cached);
     }
     return credentialLoadingCache.get(key).toResponse(clock.instant());
+  }
+
+  /**
+   * Refreshes a valid token that is close to expiry. A failed refresh keeps the cached token.
+   */
+  private void refreshIfDue(ProvisionedCredentialCacheKey key, CachedToken cached) {
+    if (cached.isDueForRefresh(clock.instant())) {
+      credentialLoadingCache.refresh(key);
+    }
+  }
+
+  /**
+   * Removes the token if it has expired, so that the next get loads a new one. This runs after
+   * the refresh because a failing refresh can block long enough for the token to expire. Only
+   * this entry is removed, so a token loaded by the refresh or by a concurrent request is kept.
+   */
+  private void removeIfExpired(ProvisionedCredentialCacheKey key, CachedToken cached) {
+    if (cached.isExpired(clock.instant())) {
+      credentialLoadingCache.asMap().remove(key, cached);
+    }
   }
 
   private CachedToken fetchTokenFromCredentialProvider(
@@ -378,6 +390,10 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
 
     private boolean isNearExpiry(Instant now) {
       return !now.isBefore(expiry.minus(TOKEN_REFRESH_BUFFER));
+    }
+
+    private boolean isDueForRefresh(Instant now) {
+      return !isExpired(now) && isNearExpiry(now);
     }
 
     private GcpTokenResponse toResponse(Instant now) {
