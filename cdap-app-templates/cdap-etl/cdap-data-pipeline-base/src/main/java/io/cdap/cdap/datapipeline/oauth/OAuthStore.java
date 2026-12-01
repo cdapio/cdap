@@ -41,7 +41,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import javax.annotation.Nullable;
 
 /**
  * Schema for OAuth store.
@@ -135,11 +134,8 @@ public class OAuthStore {
   public void writeProvider(OAuthProvider oauthProvider, boolean reuseClientCredentials) throws OAuthStoreException {
     String namespace = NamespaceId.SYSTEM.getNamespace();
     String name = getClientCredsKey(oauthProvider.getName());
-    byte[] previousCredentials = null;
 
     // Validate or persist client credentials in secure store before mutating the provider table.
-    // Note: in the reuse branch, the existence check and table upsert are separate steps
-    // (low risk of a concurrent DELETE removing the secret in between).
     if (reuseClientCredentials) {
       SecureStoreMetadata metadata;
       try {
@@ -147,31 +143,12 @@ public class OAuthStore {
       } catch (IOException e) {
         throw new OAuthStoreException("Failed to check existence of client credential in secure storage", e);
       } catch (Exception e) {
-        if (!isNotFound(e)) {
-          throw new OAuthStoreException("Failed to check existence of client credential in secure storage", e);
-        }
-        throw new IllegalArgumentException(
-            "Client credential for provider \"" + oauthProvider.getName() + "\" does not exist", e);
+        throw new OAuthStoreException("Namespace \"" + namespace + "\" or name \"" + name + "\" does not exist", e);
       }
       if (metadata == null) {
-        throw new IllegalArgumentException("Client credential should be present in the secure store");
+        throw new OAuthStoreException("Client credential should be present in the secure store", null);
       }
     } else {
-      if (oauthProvider.getClientCredentials() == null) {
-        throw new IllegalArgumentException(
-            "Client credentials must be specified when not reusing existing credentials");
-      }
-      try {
-        previousCredentials = secureStore.getData(namespace, name);
-      } catch (IOException e) {
-        throw new OAuthStoreException("Failed to read existing OAuth provider client credentials", e);
-      } catch (Exception e) {
-        // Only a missing key means this is a new provider. Any other failure must stop the write,
-        // otherwise rollback could delete an existing provider's credentials.
-        if (!isNotFound(e)) {
-          throw new OAuthStoreException("Failed to read existing OAuth provider client credentials", e);
-        }
-      }
       try {
         secureStoreManager.put(
             namespace,
@@ -192,45 +169,9 @@ public class OAuthStore {
         table.upsert(getRow(oauthProvider));
       }, TableNotFoundException.class, InvalidFieldException.class);
     } catch (TableNotFoundException e) {
-      OAuthStoreException storeException = new OAuthStoreException("OAuth provider table not found", e);
-      if (!reuseClientCredentials) {
-        rollbackClientCredentials(namespace, name, previousCredentials, storeException);
-      }
-      throw storeException;
+      throw new OAuthStoreException("OAuth provider table not found", e);
     } catch (InvalidFieldException e) {
-      OAuthStoreException storeException =
-          new OAuthStoreException("OAuth provider object fields do not match table", e);
-      if (!reuseClientCredentials) {
-        rollbackClientCredentials(namespace, name, previousCredentials, storeException);
-      }
-      throw storeException;
-    } catch (RuntimeException e) {
-      if (!reuseClientCredentials) {
-        rollbackClientCredentials(namespace, name, previousCredentials, e);
-      }
-      throw e;
-    }
-  }
-
-  private static boolean isNotFound(Exception e) {
-    return e.getClass().getName().contains("NotFoundException");
-  }
-
-  private void rollbackClientCredentials(String namespace, String name, @Nullable byte[] previousCredentials,
-                                         Throwable primaryException) {
-    try {
-      if (previousCredentials != null) {
-        secureStoreManager.put(
-            namespace,
-            name,
-            new String(previousCredentials, StandardCharsets.UTF_8),
-            "OAuth client creds",
-            Collections.emptyMap());
-      } else {
-        secureStoreManager.delete(namespace, name);
-      }
-    } catch (Exception rollbackException) {
-      primaryException.addSuppressed(rollbackException);
+      throw new OAuthStoreException("OAuth provider object fields do not match table", e);
     }
   }
 
