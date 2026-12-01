@@ -79,6 +79,7 @@ import java.lang.reflect.Type;
 import java.net.HttpURLConnection;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -131,7 +132,7 @@ public class ConnectionHandler extends AbstractDataPipelineHandler {
 
   @VisibleForTesting
   void initialize(SystemHttpServiceContext context, ConnectionStore store,
-                  @Nullable Metrics metrics) throws Exception {
+                  Metrics metrics) throws Exception {
     super.initialize(context);
     this.contextAccessEnforcer = context.getContextAccessEnforcer();
     this.store = store;
@@ -182,17 +183,19 @@ public class ConnectionHandler extends AbstractDataPipelineHandler {
       }
 
       ConnectionEntityId entityId = new ConnectionEntityId(namespace, ConnectionId.getConnectionId(connection));
-      contextAccessEnforcer.enforce(entityId, StandardPermission.GET);
       if (requireUse) {
-        contextAccessEnforcer.enforce(entityId, StandardPermission.USE);
+        contextAccessEnforcer.enforce(entityId, EnumSet.of(StandardPermission.GET, StandardPermission.USE));
+      } else {
+        contextAccessEnforcer.enforce(entityId, StandardPermission.GET);
       }
       Connection conn = store.getConnection(new ConnectionId(namespaceSummary, connection));
+      Connection responseConn = requireUse ? conn : redactPropertiesIfUnauthorizedToUse(namespace, conn);
       Metrics child = metrics.child(ImmutableMap.of(Constants.Metrics.Tag.APP_ENTITY_TYPE,
                                                     Constants.CONNECTION_SERVICE_NAME,
                                                     Constants.Metrics.Tag.APP_ENTITY_TYPE_NAME,
                                                     conn.getConnectionType()));
       child.count(Constants.Metrics.Connection.CONNECTION_GET_COUNT, 1);
-      responder.sendJson(requireUse ? conn : redactPropertiesIfUnauthorizedToUse(namespace, conn));
+      responder.sendJson(responseConn);
     });
   }
 

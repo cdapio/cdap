@@ -36,6 +36,7 @@ import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import java.net.HttpURLConnection;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import org.junit.Assert;
@@ -74,24 +75,32 @@ public class ConnectionHandlerTest {
   public void testGetConnectionRequireUseReturnsForbiddenWithoutUsePermission() throws Exception {
     ContextAccessEnforcer enforcer = Mockito.mock(ContextAccessEnforcer.class);
     ConnectionEntityId entityId = new ConnectionEntityId(NAMESPACE, "My_DB_1");
-    Mockito.doThrow(new UnauthorizedException("no use")).when(enforcer).enforce(entityId, StandardPermission.USE);
+    Mockito.doThrow(new UnauthorizedException("no use")).when(enforcer)
+      .enforce(entityId, EnumSet.of(StandardPermission.GET, StandardPermission.USE));
 
     ConnectionStore store = Mockito.mock(ConnectionStore.class);
-    ConnectionHandler handler = createHandler(enforcer, store);
+    Metrics metrics = Mockito.mock(Metrics.class);
+    ConnectionHandler handler = createHandler(enforcer, store, metrics);
     HttpServiceResponder responder = Mockito.mock(HttpServiceResponder.class);
     handler.getConnection(Mockito.mock(HttpServiceRequest.class), responder, NAMESPACE, "My DB-1", true);
 
+    Mockito.verify(enforcer).enforce(entityId, EnumSet.of(StandardPermission.GET, StandardPermission.USE));
     Mockito.verify(responder).sendError(HttpURLConnection.HTTP_FORBIDDEN, "no use");
     Mockito.verify(store, Mockito.never()).getConnection(Mockito.any());
     Mockito.verify(responder, Mockito.never()).sendJson(Mockito.any());
+    Mockito.verifyNoInteractions(metrics);
   }
 
   @Test
   public void testGetConnectionRequireUseReturnsFullConnectionWithUsePermission() throws Exception {
+    ContextAccessEnforcer enforcer = Mockito.mock(ContextAccessEnforcer.class);
+    ConnectionEntityId entityId = new ConnectionEntityId(NAMESPACE, "My_DB_1");
     Map<String, String> props = Collections.singletonMap("password", "secret");
     Connection stored = createConnection("My DB-1", "My_DB_1", props);
-    Connection returned = invokeGetConnection(Mockito.mock(ContextAccessEnforcer.class), stored, true);
+    Connection returned = invokeGetConnection(enforcer, stored, true);
     Assert.assertEquals(stored, returned);
+    Mockito.verify(enforcer).enforce(entityId, EnumSet.of(StandardPermission.GET, StandardPermission.USE));
+    Mockito.verifyNoMoreInteractions(enforcer);
   }
 
   @Test
@@ -147,12 +156,15 @@ public class ConnectionHandlerTest {
     Mockito.when(store.getConnection(new ConnectionId(NS_SUMMARY, "My DB-1"))).thenReturn(stored);
     Mockito.when(store.listConnections(NS_SUMMARY)).thenReturn(Collections.singletonList(stored));
 
-    ConnectionHandler handler = createHandler(enforcer, store);
+    Metrics metrics = Mockito.mock(Metrics.class);
+    Mockito.when(metrics.child(Mockito.anyMap())).thenReturn(metrics);
+    ConnectionHandler handler = createHandler(enforcer, store, metrics);
 
     HttpServiceResponder getResponder = Mockito.mock(HttpServiceResponder.class);
     handler.getConnection(Mockito.mock(HttpServiceRequest.class), getResponder, NAMESPACE, "My DB-1", false);
     Mockito.verify(getResponder).sendError(HttpURLConnection.HTTP_INTERNAL_ERROR, "auth backend unavailable");
     Mockito.verify(getResponder, Mockito.never()).sendJson(Mockito.any());
+    Mockito.verify(metrics, Mockito.never()).count(Mockito.anyString(), Mockito.anyInt());
 
     HttpServiceResponder listResponder = Mockito.mock(HttpServiceResponder.class);
     handler.listConnections(Mockito.mock(HttpServiceRequest.class), listResponder, NAMESPACE);
@@ -215,6 +227,14 @@ public class ConnectionHandlerTest {
 
   private static ConnectionHandler createHandler(ContextAccessEnforcer enforcer,
                                                  ConnectionStore store) throws Exception {
+    Metrics metrics = Mockito.mock(Metrics.class);
+    Mockito.when(metrics.child(Mockito.anyMap())).thenReturn(metrics);
+    return createHandler(enforcer, store, metrics);
+  }
+
+  private static ConnectionHandler createHandler(ContextAccessEnforcer enforcer,
+                                                 ConnectionStore store,
+                                                 Metrics metrics) throws Exception {
     SystemHttpServiceContext context = Mockito.mock(SystemHttpServiceContext.class);
     Admin admin = Mockito.mock(Admin.class);
     Mockito.when(admin.getNamespaceSummary(NAMESPACE)).thenReturn(NS_SUMMARY);
@@ -226,9 +246,6 @@ public class ConnectionHandlerTest {
       Collections.singletonMap("disabledTypes", "[]"),
       Collections.emptySet(), Collections.emptyList());
     Mockito.when(context.getSpecification()).thenReturn(spec);
-
-    Metrics metrics = Mockito.mock(Metrics.class);
-    Mockito.when(metrics.child(Mockito.anyMap())).thenReturn(metrics);
 
     ConnectionHandler handler = new ConnectionHandler(null);
     handler.initialize(context, store, metrics);
