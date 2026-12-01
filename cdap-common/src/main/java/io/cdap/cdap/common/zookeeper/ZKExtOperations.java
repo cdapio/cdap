@@ -32,6 +32,7 @@ import org.apache.twill.common.Threads;
 import org.apache.twill.zookeeper.NodeData;
 import org.apache.twill.zookeeper.OperationFuture;
 import org.apache.twill.zookeeper.ZKClient;
+import org.apache.twill.zookeeper.ZKOperations;
 import org.apache.zookeeper.CreateMode;
 import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.data.ACL;
@@ -472,8 +473,13 @@ public final class ZKExtOperations {
             public void onFailure(Throwable t) {
               if (t instanceof KeeperException.NoNodeException) {
                 // If failed with NoNode, it means parent path doesn't exist. Create the parent path first and retry
-                OperationFuture<String> createParentFuture = zkClient.create(getParent(path), null,
-                    CreateMode.PERSISTENT);
+                // With ACLs, create the parent with the same ACLs so it is never left open, and
+                // tolerate another client creating it at the same time.
+                OperationFuture<String> createParentFuture = (acls == null)
+                    ? zkClient.create(getParent(path), null, CreateMode.PERSISTENT)
+                    : ZKOperations.ignoreError(
+                        zkClient.create(getParent(path), null, CreateMode.PERSISTENT, acls),
+                        KeeperException.NodeExistsException.class, null);
                 Futures.addCallback(createParentFuture, new FutureCallback<String>() {
                   @Override
                   public void onSuccess(String result) {

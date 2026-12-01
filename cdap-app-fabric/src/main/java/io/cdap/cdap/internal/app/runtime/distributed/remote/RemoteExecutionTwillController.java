@@ -133,7 +133,8 @@ class RemoteExecutionTwillController implements TwillController {
       // early while the job is finishing, it can transition the Dataproc job to an ERROR state .
       long startTime = System.currentTimeMillis();
       while ((status = Retries.callWithRetries(
-          remoteProcessController::getStatus, retryStrategy, Exception.class::isInstance))
+          remoteProcessController::getStatus, retryStrategy,
+          e -> e instanceof Exception && !(e instanceof UnsupportedOperationException)))
           == RuntimeJobStatus.RUNNING) {
         if (System.currentTimeMillis() - startTime >= stopDelayMillis) {
           throw new IllegalStateException(
@@ -142,6 +143,9 @@ class RemoteExecutionTwillController implements TwillController {
         TimeUnit.SECONDS.sleep(1);
       }
       remoteProcessController.kill(status);
+    } catch (UnsupportedOperationException e) {
+      LOG.warn("Cannot complete remote process for program run {}: {}",
+          programRunId, e.getMessage());
     } catch (Exception e) {
       // If there is exception, use the remote execution controller to try killing the remote process
       try {
