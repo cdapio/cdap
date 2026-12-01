@@ -85,7 +85,7 @@ public abstract class AbstractDataprocProvisioner implements Provisioner {
    * #createContextProperties(ProvisionerContext)}.
    */
   private static final Set<String> SYSTEM_ONLY_PROPERTIES =
-      Collections.singleton(DataprocConf.TOKEN_ENDPOINT_KEY);
+      ImmutableSet.of(DataprocConf.TOKEN_ENDPOINT_KEY, DataprocConf.ROOT_URL);
 
   private final ProvisionerSpecification spec;
   private ProvisionerSystemContext systemContext;
