@@ -21,9 +21,7 @@ import com.google.common.base.Strings;
 import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
-import com.google.gson.JsonElement;
 import com.google.gson.JsonParseException;
-import com.google.gson.JsonParser;
 import com.google.gson.JsonSyntaxException;
 import io.cdap.cdap.api.common.HttpErrorStatusProvider;
 import io.cdap.cdap.api.security.store.SecureStoreInfo;
@@ -58,16 +56,11 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
-import java.util.Arrays;
 import java.util.Base64;
-import java.util.Collections;
-import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import javax.annotation.Nullable;
 import javax.ws.rs.DELETE;
 import javax.ws.rs.DefaultValue;
 import javax.ws.rs.GET;
@@ -91,14 +84,6 @@ public class OAuthHandler extends AbstractSystemHttpServiceHandler {
     .registerTypeAdapterFactory(new ErrorHandlingGsonTypeAdapterFactory())
     .create();
   private static final SecureRandom SECURE_RANDOM = new SecureRandom();
-  private static final Set<String> OAUTH_ERROR_CODES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
-      "invalid_request",
-      "invalid_client",
-      "invalid_grant",
-      "unauthorized_client",
-      "unsupported_grant_type",
-      "invalid_scope"
-  )));
 
 
   // The following OAuth settings can be configured via the system configuration(Cconf)
@@ -277,15 +262,12 @@ public class OAuthHandler extends AbstractSystemHttpServiceHandler {
       }
 
       if (response.getResponseCode() != HttpURLConnection.HTTP_OK) {
-        String oauthError = extractOAuthErrorCode(response);
-        LOG.warn("Request for refresh token for provider {} failed with status {}, contentType={}, bodyBytes={}",
-            provider, response.getResponseCode(), getContentType(response), getBodyLength(response));
-        String message = "Request for refresh token did not return 200. Response code: " + response.getResponseCode()
-            + (oauthError != null ? ", error: " + oauthError : "");
-        throw new OAuthServiceException(HttpURLConnection.HTTP_BAD_REQUEST, message);
+        LOG.warn("Refresh token request for provider {} failed with status {}", provider, response.getResponseCode());
+        throw new OAuthServiceException(HttpURLConnection.HTTP_BAD_REQUEST,
+            "Request for refresh token did not return 200. Response code: " + response.getResponseCode());
       }
 
-      RefreshTokenResponse refreshTokenResponse = tryParseTokenResponse(response, provider, "refresh token");
+      RefreshTokenResponse refreshTokenResponse = tryParseTokenResponse(response);
       boolean hasRefreshToken = refreshTokenResponse != null
           && !Strings.isNullOrEmpty(refreshTokenResponse.getRefreshToken());
       boolean hasAccessToken = refreshTokenResponse != null
@@ -354,15 +336,13 @@ public class OAuthHandler extends AbstractSystemHttpServiceHandler {
     }
 
     if (response.getResponseCode() != HttpURLConnection.HTTP_OK) {
-      String oauthError = extractOAuthErrorCode(response);
-      LOG.warn("Request for access token for provider {} failed with status {}, contentType={}, bodyBytes={}",
-          provider, response.getResponseCode(), getContentType(response), getBodyLength(response));
-      String message = "Request for access token did not return 200. Response code: " + response.getResponseCode()
-          + (oauthError != null ? ", error: " + oauthError : "");
-      throw new OAuthServiceException(HttpURLConnection.HTTP_BAD_REQUEST, message, null, true);
+      LOG.warn("Access token request for provider {} failed with status {}", provider, response.getResponseCode());
+      throw new OAuthServiceException(HttpURLConnection.HTTP_BAD_REQUEST,
+          "Request for access token did not return 200. Response code: " + response.getResponseCode(),
+          null, true);
     }
 
-    RefreshTokenResponse tokenResponse = tryParseTokenResponse(response, provider, "access token");
+    RefreshTokenResponse tokenResponse = tryParseTokenResponse(response);
 
     if (tokenResponse == null || Strings.isNullOrEmpty(tokenResponse.getAccessToken())) {
       throw new OAuthServiceException(HttpURLConnection.HTTP_BAD_REQUEST,
@@ -687,55 +667,12 @@ public class OAuthHandler extends AbstractSystemHttpServiceHandler {
     }
   }
 
-  @Nullable
-  private RefreshTokenResponse tryParseTokenResponse(HttpResponse response, String provider, String tokenType) {
+  private RefreshTokenResponse tryParseTokenResponse(HttpResponse response) {
     try {
       return GSON.fromJson(response.getResponseBodyAsString(), RefreshTokenResponse.class);
     } catch (JsonParseException e) {
-      LOG.warn("Failed to parse {} response for provider {}: status={}, contentType={}, bodyBytes={}, error={}",
-          tokenType, provider, response.getResponseCode(), getContentType(response), getBodyLength(response),
-          e.getClass().getSimpleName());
       return null;
     }
-  }
-
-  @Nullable
-  private static String extractOAuthErrorCode(HttpResponse response) {
-    String body = response.getResponseBodyAsString();
-    if (Strings.isNullOrEmpty(body)) {
-      return null;
-    }
-    try {
-      JsonElement element = JsonParser.parseString(body);
-      if (element != null && element.isJsonObject()) {
-        JsonElement errorElement = element.getAsJsonObject().get("error");
-        if (errorElement != null && errorElement.isJsonPrimitive() && errorElement.getAsJsonPrimitive().isString()) {
-          String error = errorElement.getAsString();
-          if (OAUTH_ERROR_CODES.contains(error)) {
-            return error;
-          }
-        }
-      }
-    } catch (JsonParseException e) {
-      // Ignore malformed non-200 bodies; caller logs metadata and returns a sanitized message.
-    }
-    return null;
-  }
-
-  private static String getContentType(HttpResponse response) {
-    if (response.getHeaders() != null) {
-      for (Map.Entry<String, String> entry : response.getHeaders().entries()) {
-        if (HttpHeaders.CONTENT_TYPE.equalsIgnoreCase(entry.getKey())) {
-          return entry.getValue();
-        }
-      }
-    }
-    return "unknown";
-  }
-
-  private static int getBodyLength(HttpResponse response) {
-    byte[] body = response.getResponseBody();
-    return body == null ? 0 : body.length;
   }
 
   private String getBasicAuthHeader(OAuthClientCredentials clientCreds) {
