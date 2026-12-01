@@ -77,6 +77,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
@@ -477,7 +478,7 @@ public class TaskWorkerManagerHandlersTest {
             leaseManager, mockDiscovery, true));
     // The readiness probe sends no namespace header; a query string must not defeat the match.
     channel.writeInbound(new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET,
-        TaskWorkerManagerFrontendHandler.PING_PATH + "?probe=readiness"));
+        "/ping?probe=readiness"));
 
     FullHttpResponse response = channel.readOutbound();
     assertEquals(HttpResponseStatus.OK, response.status());
@@ -503,7 +504,7 @@ public class TaskWorkerManagerHandlersTest {
         new TaskWorkerManagerFrontendHandler(
             leaseManager, mockDiscovery, true));
     channel.writeInbound(new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST,
-        TaskWorkerManagerFrontendHandler.PING_PATH));
+        "/ping"));
 
     // A task request to the same path still needs a namespace.
     FullHttpResponse response = channel.readOutbound();
@@ -766,10 +767,22 @@ public class TaskWorkerManagerHandlersTest {
 
   @Test
   public void testBackoffDoublesThenCaps() {
-    assertEquals(TimeUnit.SECONDS.toNanos(10), TaskWorkerStatus.backoffNanos(1));
-    assertEquals(TimeUnit.SECONDS.toNanos(20), TaskWorkerStatus.backoffNanos(2));
-    assertEquals(TimeUnit.SECONDS.toNanos(30), TaskWorkerStatus.backoffNanos(3));
-    assertEquals(TimeUnit.SECONDS.toNanos(30), TaskWorkerStatus.backoffNanos(1000));
+    TaskWorkerStatus worker = new TaskWorkerStatus(null, 0, null, 0L);
+    long now = 0L;
+
+    // Each failure lands exactly when the previous backoff ends, so it starts the next one.
+    long backoff = worker.markUnavailable(now);
+    assertEquals(TimeUnit.SECONDS.toNanos(10), backoff);
+    now += backoff;
+    backoff = worker.markUnavailable(now);
+    assertEquals(TimeUnit.SECONDS.toNanos(20), backoff);
+
+    // The third failure reaches the cap, and a long outage stays there without overflowing.
+    for (int failure = 3; failure <= 100; failure++) {
+      now += backoff;
+      backoff = worker.markUnavailable(now);
+      assertEquals(TimeUnit.SECONDS.toNanos(30), backoff);
+    }
   }
 
   @Test
@@ -963,10 +976,10 @@ public class TaskWorkerManagerHandlersTest {
     // The restart wipes the lease, so the worker's namespace isn't adopted, and the worker backs off
     // for a restart (10s) rather than cooling down for a rejection (5s).
     TaskWorkerStatusSnapshot state = worker.snapshot();
-    assertNull(state.leasedNamespace);
+    assertFalse(state.getLeasedNamespace().isPresent());
     assertEquals(0, state.inflightRequests);
     assertEquals(1, state.failures);
-    assertFalse(state.hasRejectionDeadline);
+    assertFalse(state.isCoolingDownFor("namespace-B", 0L));
     assertFalse(state.isAvailableFor("namespace-B", 0L));
     assertFalse(worker.snapshot().isAvailableFor(null, TaskWorkerStatus.REJECTION_SKIP_NANOS));
     assertTrue(worker.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(10)));
@@ -1010,7 +1023,7 @@ public class TaskWorkerManagerHandlersTest {
     writeResponse(workerChannel, rejection);
 
     TaskWorkerStatusSnapshot state = worker.snapshot();
-    assertEquals("namespace-B", state.leasedNamespace);
+    assertEquals(Optional.of("namespace-B"), state.getLeasedNamespace());
     assertEquals(0, state.inflightRequests);
     assertEquals(0, state.failures);
     assertTrue(state.isAvailableFor("namespace-B", 0L));
@@ -1034,7 +1047,7 @@ public class TaskWorkerManagerHandlersTest {
         workerResponse(HttpResponseStatus.OK, TaskWorkerState.RUNNING.name()));
 
     TaskWorkerStatusSnapshot state = worker.snapshot();
-    assertEquals("namespace-A", state.leasedNamespace);
+    assertEquals(Optional.of("namespace-A"), state.getLeasedNamespace());
     assertEquals(0, state.inflightRequests);
     assertEquals(100L, state.lastActivityTime);
     assertTrue(worker.snapshot().isAvailableFor(null, clock.get()));
@@ -1674,7 +1687,7 @@ public class TaskWorkerManagerHandlersTest {
     assertEquals(0, unconfirmed.getInflightRequests());
     assertFalse(unconfirmed.snapshot().isAvailableFor(null, clock.get()));
 
-    // Headerless 429 when sibling requests remain in flight preserves current.leasedNamespace.
+    // Headerless 429 when sibling requests remain in flight preserves the current lease.
     relayRejection(leaseManager, "10.0.0.2:11015", "ns-B", null);
     assertEquals("ns-B", sharedInflight.getLeasedNamespace());
     assertEquals(1, sharedInflight.getInflightRequests());
@@ -1821,18 +1834,18 @@ public class TaskWorkerManagerHandlersTest {
 
   @Test
   public void testRejectionCooldownHandlesNegativeAndWrappingNanoTime() {
-    // Fresh worker at negative System.nanoTime() must be available (hasRejectionDeadline == false).
+    // Fresh worker at negative System.nanoTime() must be available (no rejection deadline is set).
     long negStart = -TimeUnit.SECONDS.toNanos(100);
     TaskWorkerStatus worker = new TaskWorkerStatus("ns-A", 1, null, negStart);
     assertTrue(worker.snapshot().isAvailableFor(null, negStart));
     assertTrue(worker.snapshot().isAvailableFor(null, 0L));
 
-    // Rejection at -5s sets rejectedUntil == 0L exactly; unavailable at -1ns, available at 0ns.
+    // Rejection at -5s sets the cooldown deadline to exactly 0L; unavailable at -1ns, available at 0ns.
     worker.markRejected("ns-A", "ns-A", -TaskWorkerStatus.REJECTION_SKIP_NANOS);
     assertFalse(worker.snapshot().isAvailableFor(null, -1L));
     assertTrue(worker.snapshot().isAvailableFor(null, 0L));
 
-    // Rejection at Long.MAX_VALUE - 2s wraps rejectedUntil into Long.MIN_VALUE + 3s - 1ns.
+    // Rejection at Long.MAX_VALUE - 2s wraps the cooldown deadline into Long.MIN_VALUE + 3s - 1ns.
     long nearMax = Long.MAX_VALUE - TimeUnit.SECONDS.toNanos(2);
     worker.markRejected("ns-A", "ns-A", nearMax);
     assertFalse(worker.snapshot().isAvailableFor(null, Long.MAX_VALUE));
@@ -2166,11 +2179,11 @@ public class TaskWorkerManagerHandlersTest {
     TaskWorkerStatus worker = new TaskWorkerStatus(null, 0, null, 10L);
     TaskWorkerStatusSnapshot initial = worker.snapshot();
     assertTrue(worker.tryClaimFreshLease("ns-A", 10, 50L));
-    assertNull(initial.leasedNamespace);
+    assertFalse(initial.getLeasedNamespace().isPresent());
     assertEquals(0, initial.inflightRequests);
     assertEquals(10L, initial.lastActivityTime);
     TaskWorkerStatusSnapshot claimed = worker.snapshot();
-    assertEquals("ns-A", claimed.leasedNamespace);
+    assertEquals(Optional.of("ns-A"), claimed.getLeasedNamespace());
     assertEquals(1, claimed.inflightRequests);
     assertEquals(50L, claimed.lastActivityTime);
 

@@ -16,6 +16,7 @@
 
 package io.cdap.cdap.internal.app.worker.manager;
 
+import java.util.Optional;
 import javax.annotation.Nullable;
 
 /**
@@ -24,7 +25,7 @@ import javax.annotation.Nullable;
  */
 public final class TaskWorkerStatusSnapshot {
   @Nullable
-  public final String leasedNamespace;
+  private final String leasedNamespace;
   public final int inflightRequests;
   /** Clock timestamp in nanos of the last state change, used to pick idle workers to steal. */
   public final long lastActivityTime;
@@ -33,9 +34,9 @@ public final class TaskWorkerStatusSnapshot {
   /** Clock timestamp in nanos until which the worker is skipped, if {@code failures > 0}. */
   public final long unavailableUntil;
   /** Whether {@link #rejectedUntil} is set, since {@code 0L} is a valid nanoTime deadline. */
-  public final boolean hasRejectionDeadline;
+  private final boolean hasRejectionDeadline;
   /** Clock timestamp in nanos until which the worker is skipped after a 429. */
-  public final long rejectedUntil;
+  private final long rejectedUntil;
   /** Whether the cooldown lets {@link #leasedNamespace} through, as the worker is not full. */
   public final boolean cooldownExemptsHolder;
 
@@ -56,6 +57,22 @@ public final class TaskWorkerStatusSnapshot {
       long nowNanos) {
     return new TaskWorkerStatusSnapshot(leasedNamespace, inflightRequests, nowNanos, 0, 0L, false,
         0L, false);
+  }
+
+  /** Returns the namespace the worker is leased to, or empty if it has never been leased. */
+  public Optional<String> getLeasedNamespace() {
+    return Optional.ofNullable(leasedNamespace);
+  }
+
+  /** Returns whether the worker is leased to {@code namespace}. */
+  public boolean isLeasedTo(String namespace) {
+    return namespace.equals(leasedNamespace);
+  }
+
+  /** Returns a copy with a new in-flight count and the same lease, backoff and cooldown. */
+  public TaskWorkerStatusSnapshot withInflightRequests(int inflightRequests,
+      long lastActivityTime) {
+    return withLease(leasedNamespace, inflightRequests, lastActivityTime);
   }
 
   /** Returns a copy with new lease fields and the same backoff and rejection cooldown. */

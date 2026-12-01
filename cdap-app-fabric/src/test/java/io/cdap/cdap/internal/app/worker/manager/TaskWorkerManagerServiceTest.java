@@ -122,7 +122,7 @@ public class TaskWorkerManagerServiceTest {
       Assert.assertEquals(URIScheme.HTTPS, URIScheme.getScheme(discoverable));
 
       URL pingUrl =
-          URIScheme.createURI(discoverable, "%s", TaskWorkerManagerFrontendHandler.PING_PATH).toURL();
+          URIScheme.createURI(discoverable, "%s", "/ping").toURL();
       HttpsURLConnection conn = (HttpsURLConnection) pingUrl.openConnection();
       new HttpsEnabler().setTrustAll(true).enable(conn);
       try {

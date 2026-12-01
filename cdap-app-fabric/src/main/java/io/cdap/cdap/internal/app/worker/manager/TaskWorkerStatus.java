@@ -63,7 +63,7 @@ public class TaskWorkerStatus {
   /** Returns the namespace the worker is leased to, or {@code null} if it has never been leased. */
   @Nullable
   public String getLeasedNamespace() {
-    return stateRef.get().leasedNamespace;
+    return stateRef.get().getLeasedNamespace().orElse(null);
   }
 
   /** Returns the number of requests this manager has routed to the worker and not yet released. */
@@ -79,9 +79,9 @@ public class TaskWorkerStatus {
    */
   public boolean tryAcquireWarmLease(String namespace, int maxConcurrency, long nowNanos) {
     return update(current -> current.isAvailableFor(namespace, nowNanos)
-        && namespace.equals(current.leasedNamespace)
+        && current.isLeasedTo(namespace)
         && current.inflightRequests < maxConcurrency
-        ? current.withLease(current.leasedNamespace, current.inflightRequests + 1, nowNanos)
+        ? current.withInflightRequests(current.inflightRequests + 1, nowNanos)
         : null) != null;
   }
 
@@ -93,7 +93,7 @@ public class TaskWorkerStatus {
    */
   public boolean tryClaimFreshLease(String namespace, int maxConcurrency, long nowNanos) {
     return update(current -> {
-      boolean isUnleased = current.leasedNamespace == null || current.leasedNamespace.isEmpty();
+      boolean isUnleased = !current.getLeasedNamespace().filter(ns -> !ns.isEmpty()).isPresent();
       boolean isFresh = isUnleased && current.inflightRequests == 0;
       return current.isAvailableFor(namespace, nowNanos)
           && (isFresh || hasRoomFor(current, namespace, maxConcurrency))
@@ -117,8 +117,8 @@ public class TaskWorkerStatus {
 
   /** Releases one slot. The count never drops below zero, so late releases are harmless. */
   public void decrementInflightRequests(long nowNanos) {
-    update(current -> current.withLease(
-        current.leasedNamespace, Math.max(0, current.inflightRequests - 1), nowNanos));
+    update(current -> current.withInflightRequests(
+        Math.max(0, current.inflightRequests - 1), nowNanos));
   }
 
   /**
@@ -141,7 +141,7 @@ public class TaskWorkerStatus {
           resolveRejectedNamespace(current, leasedNamespace, nextInflight, nowNanos);
       // Nobody is exempt while the worker backs off or a cooldown already keeps its holder out.
       boolean exemptsHolder = namesOtherHolder && leasedNamespace.equals(nextNamespace)
-          && !current.isCoolingDownFor(current.leasedNamespace, nowNanos);
+          && !current.isCoolingDownFor(current.getLeasedNamespace().orElse(null), nowNanos);
       return current.withRejection(
           nextNamespace, nextInflight, nowNanos, nowNanos + REJECTION_SKIP_NANOS, exemptsHolder);
     });
@@ -157,7 +157,7 @@ public class TaskWorkerStatus {
       return leasedNamespace;
     }
     if (nextInflight > 0) {
-      return current.leasedNamespace;
+      return current.getLeasedNamespace().orElse(null);
     }
     return null;
   }
@@ -165,7 +165,7 @@ public class TaskWorkerStatus {
   /** Marks the worker as recently used, so it is less likely to be stolen. */
   public void recordActivity(long nowNanos) {
     update(current ->
-        current.withLease(current.leasedNamespace, current.inflightRequests, nowNanos));
+        current.withInflightRequests(current.inflightRequests, nowNanos));
   }
 
   /**
@@ -202,7 +202,7 @@ public class TaskWorkerStatus {
   }
 
   /** Returns the backoff after {@code failures} consecutive failures: 10s, 20s, then 30s. */
-  static long backoffNanos(int failures) {
+  private static long backoffNanos(int failures) {
     // Clamp the shift so a long outage can't overflow it.
     int shift = Math.min(Math.max(failures, 1) - 1, 2);
     return Math.min(BACKOFF_BASE_NANOS << shift, BACKOFF_MAX_NANOS);
@@ -210,7 +210,7 @@ public class TaskWorkerStatus {
 
   private static boolean hasRoomFor(TaskWorkerStatusSnapshot current, String namespace,
       int maxConcurrency) {
-    return namespace.equals(current.leasedNamespace) && current.inflightRequests < maxConcurrency;
+    return current.isLeasedTo(namespace) && current.inflightRequests < maxConcurrency;
   }
 
   /**

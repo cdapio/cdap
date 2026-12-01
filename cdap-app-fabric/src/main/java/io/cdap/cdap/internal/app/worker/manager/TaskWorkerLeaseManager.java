@@ -206,8 +206,8 @@ public class TaskWorkerLeaseManager {
     private Candidate(String address, TaskWorkerStatus status, TaskWorkerStatusSnapshot snapshot) {
       this.address = address;
       this.status = status;
-      String namespace = snapshot.leasedNamespace;
-      this.leasedNamespace = namespace == null || namespace.isEmpty() ? null : namespace;
+      this.leasedNamespace =
+          snapshot.getLeasedNamespace().filter(ns -> !ns.isEmpty()).orElse(null);
       this.workerInflight = snapshot.inflightRequests;
       this.lastActivityTime = snapshot.lastActivityTime;
       this.nodeKey = status.getNodeName() == null ? address : status.getNodeName();
@@ -240,7 +240,7 @@ public class TaskWorkerLeaseManager {
     LOG.debug("Cooling down task worker {} for {}s after it rejected namespace {}. Lease "
             + "attributed to namespace {}, occupancy {}, open to the lease holder: {}.",
         workerAddress, TimeUnit.NANOSECONDS.toSeconds(TaskWorkerStatus.REJECTION_SKIP_NANOS),
-        requestNamespace, updated.leasedNamespace, updated.inflightRequests,
+        requestNamespace, updated.getLeasedNamespace().orElse(null), updated.inflightRequests,
         updated.cooldownExemptsHolder);
   }
 

@@ -64,7 +64,7 @@ import org.slf4j.LoggerFactory;
 public class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapter {
 
   /** Answered by the manager itself; the launcher uses it as the readiness probe. */
-  public static final String PING_PATH = "/ping";
+  private static final String PING_PATH = "/ping";
 
   private static final Logger LOG = LoggerFactory.getLogger(TaskWorkerManagerFrontendHandler.class);
 
