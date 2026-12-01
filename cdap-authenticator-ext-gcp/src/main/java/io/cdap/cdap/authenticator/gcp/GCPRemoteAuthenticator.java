@@ -86,8 +86,10 @@ public class GCPRemoteAuthenticator implements RemoteAuthenticator {
   public Credential getCredentials() throws IOException {
     AccessToken token = accessToken;
     Instant now = clock.instant();
-    if (token == null || isNearExpiry(token, now)) {
-      token = refreshToken(token, now);
+    if (token == null || isExpired(token, now)) {
+      token = reloadToken(token);
+    } else if (isNearExpiry(token, now)) {
+      token = tryRefreshToken(token);
     }
     return toCredential(token);
   }
@@ -105,32 +107,43 @@ public class GCPRemoteAuthenticator implements RemoteAuthenticator {
         GoogleCredentials.getApplicationDefault().createScoped(scopes).refreshAccessToken());
   }
 
-  private AccessToken refreshToken(@Nullable AccessToken cached, Instant now) throws IOException {
-    boolean stillValid = cached != null && !isExpired(cached, now);
+  /** Blocks until a valid token is available; propagates any refresh failure. */
+  private AccessToken reloadToken(@Nullable AccessToken stale) throws IOException {
+    refreshLock.lock();
+    try {
+      return refreshUnderLock(stale);
+    } finally {
+      refreshLock.unlock();
+    }
+  }
+
+  /**
+   * Refreshes a still-valid token if no other thread is already refreshing. On contention or
+   * refresh failure, keeps serving {@code cached}.
+   */
+  private AccessToken tryRefreshToken(AccessToken cached) {
     if (!refreshLock.tryLock()) {
-      if (stillValid) {
-        return cached;
-      }
-      refreshLock.lock();
+      return cached;
     }
     try {
-      AccessToken current = accessToken;
-      if (current != cached && current != null && !isExpired(current, clock.instant())) {
-        return current;
-      }
-      AccessToken refreshed = googleCredentials.refreshAccessToken();
-      accessToken = refreshed;
-      return refreshed;
+      return refreshUnderLock(cached);
     } catch (IOException e) {
-      if (!stillValid) {
-        throw e;
-      }
       LOG.warn("Failed to refresh the GCP access token; keeping cached token (expires at {})",
           cached.getExpirationTime().toInstant(), e);
       return cached;
     } finally {
       refreshLock.unlock();
     }
+  }
+
+  private AccessToken refreshUnderLock(@Nullable AccessToken seen) throws IOException {
+    AccessToken current = accessToken;
+    if (current != seen && current != null && !isExpired(current, clock.instant())) {
+      return current;
+    }
+    AccessToken refreshed = googleCredentials.refreshAccessToken();
+    accessToken = refreshed;
+    return refreshed;
   }
 
   private static boolean isNearExpiry(AccessToken token, Instant now) {
