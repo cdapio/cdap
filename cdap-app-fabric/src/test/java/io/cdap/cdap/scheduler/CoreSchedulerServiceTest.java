@@ -583,6 +583,31 @@ public class CoreSchedulerServiceTest extends AppFabricTestBase {
     waitForCompleteRuns(runs + 1, workflow2);
   }
 
+  @Test
+  public void testListSchedulesSuspended() throws Exception {
+    long beforeAdd = System.currentTimeMillis();
+    ProgramSchedule suspendedSched = new ProgramSchedule(
+        "suspended_list_sched", "suspended schedule", PROG1_ID,
+        ImmutableMap.of("prop", "val"), new TimeTrigger("* * ? * 1"), Collections.emptyList());
+    scheduler.addSchedule(suspendedSched);
+    long afterAdd = System.currentTimeMillis() + 1;
+
+    List<ProgramSchedule> suspended =
+        scheduler.listSchedulesSuspended(NS_ID, beforeAdd, afterAdd);
+    Assert.assertEquals(Collections.singletonList(suspendedSched), suspended);
+
+    enableSchedule(APP1_ID, "suspended_list_sched");
+    Assert.assertTrue(scheduler.listSchedulesSuspended(NS_ID, beforeAdd, afterAdd).isEmpty());
+
+    long beforeDisable = System.currentTimeMillis();
+    disableSchedule(APP1_ID, "suspended_list_sched");
+    long afterDisable = System.currentTimeMillis() + 1;
+    Assert.assertEquals(Collections.singletonList(suspendedSched),
+        scheduler.listSchedulesSuspended(NS_ID, beforeDisable, afterDisable));
+
+    scheduler.deleteSchedule(APP1_ID.schedule("suspended_list_sched"));
+  }
+
   private void enableSchedule(ApplicationId appId, String name) throws NotFoundException, ConflictException {
     ScheduleId scheduleId = appId.schedule(name);
     scheduler.enableSchedule(scheduleId);

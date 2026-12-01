@@ -37,6 +37,7 @@ import io.cdap.cdap.internal.capability.CapabilityReader;
 import io.cdap.cdap.pipeline.Pipeline;
 import io.cdap.cdap.pipeline.PipelineFactory;
 import io.cdap.cdap.security.impersonation.OwnerAdmin;
+import io.cdap.cdap.security.impersonation.RuntimeImpersonationAuthorizer;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 
@@ -57,6 +58,7 @@ public class PreviewApplicationManager<I, O> implements Manager<I, O> {
   private final UsageRegistry usageRegistry;
   private final AuthenticationContext authenticationContext;
   private final AccessEnforcer accessEnforcer;
+  private final RuntimeImpersonationAuthorizer runtimeImpersonationAuthorizer;
   private final CapabilityReader capabilityReader;
   private final ConfiguratorFactory configuratorFactory;
 
@@ -66,6 +68,7 @@ public class PreviewApplicationManager<I, O> implements Manager<I, O> {
       @Named("datasetMDS") DatasetFramework inMemoryDatasetFramework,
       UsageRegistry usageRegistry, AuthenticationContext authenticationContext,
       AccessEnforcer accessEnforcer,
+      RuntimeImpersonationAuthorizer runtimeImpersonationAuthorizer,
       CapabilityReader capabilityReader,
       ConfiguratorFactory configuratorFactory) {
     this.cConf = cConf;
@@ -77,6 +80,7 @@ public class PreviewApplicationManager<I, O> implements Manager<I, O> {
     this.authenticationContext = authenticationContext;
     this.ownerAdmin = ownerAdmin;
     this.accessEnforcer = accessEnforcer;
+    this.runtimeImpersonationAuthorizer = runtimeImpersonationAuthorizer;
     this.capabilityReader = capabilityReader;
     this.configuratorFactory = configuratorFactory;
   }
@@ -88,7 +92,7 @@ public class PreviewApplicationManager<I, O> implements Manager<I, O> {
         new LocalArtifactLoaderStage(cConf, store, accessEnforcer, authenticationContext,
             capabilityReader, configuratorFactory));
     pipeline.addLast(new ApplicationVerificationStage(store, datasetFramework, ownerAdmin,
-        authenticationContext));
+        authenticationContext, runtimeImpersonationAuthorizer));
     pipeline.addLast(new ValidateDatasetTypesStage(inMemoryDatasetFramework, datasetFramework));
     pipeline.addLast(new CreateDatasetInstancesStage(cConf, datasetFramework, ownerAdmin,
         authenticationContext));
