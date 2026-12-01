@@ -366,21 +366,21 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
     private final String accessToken;
     private final Instant expiry;
 
-    CachedToken(String tokenType, String accessToken, Instant expiry) {
+    private CachedToken(String tokenType, String accessToken, Instant expiry) {
       this.tokenType = tokenType;
       this.accessToken = accessToken;
       this.expiry = expiry;
     }
 
-    boolean isExpired(Instant now) {
+    private boolean isExpired(Instant now) {
       return !now.isBefore(expiry);
     }
 
-    boolean isNearExpiry(Instant now) {
+    private boolean isNearExpiry(Instant now) {
       return !now.isBefore(expiry.minus(TOKEN_REFRESH_BUFFER));
     }
 
-    GcpTokenResponse toResponse(Instant now) {
+    private GcpTokenResponse toResponse(Instant now) {
       long expiresInSecs = Math.max(0, Duration.between(now, expiry).getSeconds());
       return new GcpTokenResponse(tokenType, accessToken, expiresInSecs);
     }
