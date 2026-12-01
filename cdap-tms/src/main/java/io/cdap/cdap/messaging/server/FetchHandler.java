@@ -18,6 +18,7 @@ package io.cdap.cdap.messaging.server;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
+import com.google.inject.name.Named;
 import io.cdap.cdap.api.common.Bytes;
 import io.cdap.cdap.api.dataset.lib.CloseableIterator;
 import io.cdap.cdap.api.messaging.TopicNotFoundException;
@@ -28,11 +29,16 @@ import io.cdap.cdap.common.io.ByteBuffers;
 import io.cdap.cdap.common.logging.LogSamplers;
 import io.cdap.cdap.common.logging.Loggers;
 import io.cdap.cdap.messaging.DefaultMessageFetchRequest;
-import io.cdap.cdap.messaging.spi.MessagingService;
+import io.cdap.cdap.messaging.MessagingServiceUtils;
 import io.cdap.cdap.messaging.Schemas;
+import io.cdap.cdap.messaging.spi.MessagingService;
 import io.cdap.cdap.messaging.spi.RawMessage;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.TopicId;
+import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
+import io.cdap.cdap.security.impersonation.SecurityUtil;
+import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
+import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.BodyProducer;
 import io.cdap.http.HttpResponder;
@@ -85,12 +91,23 @@ public final class FetchHandler extends AbstractHttpHandler {
   );
 
   private final MessagingService messagingService;
-  private int messageChunkSize;
+  private final int messageChunkSize;
+  private final boolean internalAuthEnabled;
+  private final AuthenticationContext authenticationContext;
+  private final AccessEnforcer internalAccessEnforcer;
 
+  /**
+   * Creates a {@link FetchHandler} for TMS message polling endpoints.
+   */
   @Inject
-  FetchHandler(CConfiguration cConf, MessagingService messagingService) {
+  public FetchHandler(CConfiguration cConf, MessagingService messagingService,
+      AuthenticationContext authenticationContext,
+      @Named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER) AccessEnforcer internalAccessEnforcer) {
     this.messagingService = messagingService;
     this.messageChunkSize = cConf.getInt(Constants.MessagingSystem.HTTP_SERVER_CONSUME_CHUNK_SIZE);
+    this.internalAuthEnabled = SecurityUtil.isInternalAuthEnabled(cConf);
+    this.authenticationContext = authenticationContext;
+    this.internalAccessEnforcer = internalAccessEnforcer;
   }
 
   @POST
@@ -98,7 +115,8 @@ public final class FetchHandler extends AbstractHttpHandler {
   public void poll(FullHttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace,
       @PathParam("topic") String topic) throws Exception {
-
+    MessagingServiceUtils.enforceInternalAuth(
+        internalAuthEnabled, internalAccessEnforcer, authenticationContext);
     TopicId topicId = new NamespaceId(namespace).topic(topic);
 
     // Currently only support avro

@@ -148,26 +148,26 @@
     <log4j2.slf4j.version>2.26.1</log4j2.slf4j.version>
     <pragmatists.version>1.0.5</pragmatists.version>
     <kafka.version>0.10.2.2</kafka.version>
+    <kerby.version>2.1.2</kerby.version>
     <leveldb.version>0.12</leveldb.version>
-    <logback.version>1.2.13</logback.version>
+    <logback.version>1.6.8</logback.version>
     <mockftp.version>2.6</mockftp.version>
     <mockito.version>3.9.0</mockito.version>
     <mysql.version>5.1.21</mysql.version>
     <netty.http.version>1.8.0</netty.http.version>
     <netty.version>4.1.141.Final</netty.version>
     <powermock.version>2.0.9</powermock.version>
-    <quartz.version>2.2.0</quartz.version>
-    <resteasy.version>3.0.26.Final</resteasy.version>
-    <rs-api.version>2.0</rs-api.version>
+    <quartz.version>2.4.1</quartz.version>
+    <resteasy.version>3.15.6.Final</resteasy.version>
+    <rs-api.version>2.1.1</rs-api.version>
     <!-- Please keep consistent with the one in Spark 3 -->
-    <scala2.12.version>2.12.15</scala2.12.version>
+    <scala2.12.version>2.12.18</scala2.12.version>
     <servlet.api.version>3.1.0</servlet.api.version>
-    <slf4j.version>1.7.15</slf4j.version>
+    <slf4j.version>2.0.20</slf4j.version>
     <snappy.version>1.1.1.7</snappy.version>
     <snakeyaml.version>2.5</snakeyaml.version>
     <spark3.artifacts.dir>spark3_2.12</spark3.artifacts.dir>
-    <spark3.version>3.3.2</spark3.version>
-    <sshd.version>1.7.0</sshd.version>
+    <spark3.version>3.5.8</spark3.version>
     <tephra.version>0.15.0-incubating</tephra.version>
     <!-- Tephra classes copied into cdap-data-fabric and compiled with Guava 32. Removed from the staged tephra-core jar. -->
     <tephra.forked.class.excludes>co/cask/tephra/persist/TransactionEdit.class,co/cask/tephra/persist/TransactionEdit$*.class,org/apache/tephra/DefaultTransactionExecutor.class,org/apache/tephra/DefaultTransactionExecutor$*.class,org/apache/tephra/TransactionAdmin.class,org/apache/tephra/TransactionAdmin$*.class,org/apache/tephra/TransactionManager.class,org/apache/tephra/TransactionManager$*.class,org/apache/tephra/TransactionServiceMain.class,org/apache/tephra/TransactionServiceMain$*.class,org/apache/tephra/coprocessor/ReferenceCountedSupplier.class,org/apache/tephra/coprocessor/ReferenceCountedSupplier$*.class,org/apache/tephra/coprocessor/TransactionStateCache.class,org/apache/tephra/coprocessor/TransactionStateCache$*.class,org/apache/tephra/distributed/TransactionService.class,org/apache/tephra/distributed/TransactionService$*.class,org/apache/tephra/distributed/TransactionServiceClient.class,org/apache/tephra/distributed/TransactionServiceClient$*.class,org/apache/tephra/distributed/TransactionServiceThriftHandler.class,org/apache/tephra/distributed/TransactionServiceThriftHandler$*.class,org/apache/tephra/inmemory/InMemoryTransactionService.class,org/apache/tephra/inmemory/InMemoryTransactionService$*.class,org/apache/tephra/persist/AbstractTransactionLog.class,org/apache/tephra/persist/AbstractTransactionLog$*.class,org/apache/tephra/persist/HDFSTransactionStateStorage.class,org/apache/tephra/persist/HDFSTransactionStateStorage$*.class,org/apache/tephra/persist/LocalFileTransactionStateStorage.class,org/apache/tephra/persist/LocalFileTransactionStateStorage$*.class,org/apache/tephra/persist/TransactionEdit.class,org/apache/tephra/persist/TransactionEdit$*.class,org/apache/tephra/persist/TransactionSnapshot.class,org/apache/tephra/persist/TransactionSnapshot$*.class,org/apache/tephra/runtime/DiscoveryModules.class,org/apache/tephra/runtime/DiscoveryModules$*.class,org/apache/tephra/visibility/DefaultFenceWait.class,org/apache/tephra/visibility/DefaultFenceWait$*.class,org/apache/tephra/zookeeper/TephraZKClientService.class,org/apache/tephra/zookeeper/TephraZKClientService$*.class</tephra.forked.class.excludes>
@@ -385,6 +385,12 @@
         <groupId>org.jboss.resteasy</groupId>
         <artifactId>resteasy-servlet-initializer</artifactId>
         <version>${resteasy.version}</version>
+        <exclusions>
+          <exclusion>
+            <groupId>org.jboss.spec.javax.ws.rs</groupId>
+            <artifactId>jboss-jaxrs-api_2.1_spec</artifactId>
+          </exclusion>
+        </exclusions>
       </dependency>
       <dependency>
         <groupId>org.jboss.resteasy</groupId>
@@ -395,7 +401,102 @@
             <groupId>com.google.inject</groupId>
             <artifactId>guice</artifactId>
           </exclusion>
+          <exclusion>
+            <groupId>org.jboss.spec.javax.ws.rs</groupId>
+            <artifactId>jboss-jaxrs-api_2.1_spec</artifactId>
+          </exclusion>
+          <exclusion>
+            <groupId>jakarta.inject</groupId>
+            <artifactId>jakarta.inject-api</artifactId>
+          </exclusion>
         </exclusions>
+      </dependency>
+      <!-- Pin Apache Kerby transitive dependencies from Hadoop to 2.1.2 for CVE remediation -->
+      <dependency>
+        <groupId>org.apache.kerby</groupId>
+        <artifactId>kerb-admin</artifactId>
+        <version>${kerby.version}</version>
+        <exclusions>
+          <exclusion>
+            <groupId>org.jline</groupId>
+            <artifactId>jline</artifactId>
+          </exclusion>
+          <exclusion>
+            <groupId>org.jboss.xnio</groupId>
+            <artifactId>xnio-api</artifactId>
+          </exclusion>
+        </exclusions>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.kerby</groupId>
+        <artifactId>kerb-client</artifactId>
+        <version>${kerby.version}</version>
+        <exclusions>
+          <exclusion>
+            <groupId>org.apache.kerby</groupId>
+            <artifactId>token-provider</artifactId>
+          </exclusion>
+        </exclusions>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.kerby</groupId>
+        <artifactId>kerb-common</artifactId>
+        <version>${kerby.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.kerby</groupId>
+        <artifactId>kerb-core</artifactId>
+        <version>${kerby.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.kerby</groupId>
+        <artifactId>kerb-crypto</artifactId>
+        <version>${kerby.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.kerby</groupId>
+        <artifactId>kerb-identity</artifactId>
+        <version>${kerby.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.kerby</groupId>
+        <artifactId>kerb-server</artifactId>
+        <version>${kerby.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.kerby</groupId>
+        <artifactId>kerb-simplekdc</artifactId>
+        <version>${kerby.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.kerby</groupId>
+        <artifactId>kerb-util</artifactId>
+        <version>${kerby.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.kerby</groupId>
+        <artifactId>kerby-asn1</artifactId>
+        <version>${kerby.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.kerby</groupId>
+        <artifactId>kerby-config</artifactId>
+        <version>${kerby.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.kerby</groupId>
+        <artifactId>kerby-pkix</artifactId>
+        <version>${kerby.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.kerby</groupId>
+        <artifactId>kerby-util</artifactId>
+        <version>${kerby.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.kerby</groupId>
+        <artifactId>kerby-xdr</artifactId>
+        <version>${kerby.version}</version>
       </dependency>
       <dependency>
         <groupId>org.xerial.snappy</groupId>
@@ -1146,23 +1247,6 @@
         <groupId>org.quartz-scheduler</groupId>
         <artifactId>quartz</artifactId>
         <version>${quartz.version}</version>
-        <exclusions>
-          <exclusion>
-            <groupId>c3p0</groupId>
-            <artifactId>c3p0</artifactId>
-          </exclusion>
-        </exclusions>
-      </dependency>
-      <dependency>
-        <groupId>org.quartz-scheduler</groupId>
-        <artifactId>quartz-jobs</artifactId>
-        <version>${quartz.version}</version>
-        <exclusions>
-          <exclusion>
-            <groupId>c3p0</groupId>
-            <artifactId>c3p0</artifactId>
-          </exclusion>
-        </exclusions>
       </dependency>
       <dependency>
         <groupId>com.ning</groupId>
@@ -1414,12 +1498,24 @@
             <artifactId>slf4j-log4j12</artifactId>
           </exclusion>
           <exclusion>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-reload4j</artifactId>
+          </exclusion>
+          <exclusion>
+            <groupId>ch.qos.reload4j</groupId>
+            <artifactId>reload4j</artifactId>
+          </exclusion>
+          <exclusion>
             <groupId>log4j</groupId>
             <artifactId>log4j</artifactId>
           </exclusion>
           <exclusion>
             <groupId>org.apache.logging.log4j</groupId>
             <artifactId>log4j-slf4j-impl</artifactId>
+          </exclusion>
+          <exclusion>
+            <groupId>org.apache.logging.log4j</groupId>
+            <artifactId>log4j-slf4j2-impl</artifactId>
           </exclusion>
           <exclusion>
             <groupId>org.apache.hadoop</groupId>
@@ -1572,12 +1668,6 @@
         <groupId>org.mockftpserver</groupId>
         <artifactId>MockFtpServer</artifactId>
         <version>${mockftp.version}</version>
-        <scope>test</scope>
-      </dependency>
-      <dependency>
-        <groupId>org.apache.sshd</groupId>
-        <artifactId>sshd-core</artifactId>
-        <version>${sshd.version}</version>
         <scope>test</scope>
       </dependency>
       <dependency>
@@ -2782,8 +2872,6 @@
         <module>cdap-proto</module>
         <module>cdap-credential-ext-gcp-wi</module>
         <module>cdap-runtime-ext-dataproc</module>
-        <module>cdap-runtime-ext-emr</module>
-        <module>cdap-runtime-ext-remote-hadoop</module>
         <module>cdap-runtime-spi</module>
         <module>cdap-securestore-ext-cloudkms</module>
         <module>cdap-securestore-ext-gcp-secretstore</module>
