@@ -80,7 +80,6 @@ import io.cdap.cdap.proto.RunRecord;
 import io.cdap.cdap.proto.id.ApplicationId;
 import io.cdap.cdap.proto.id.ApplicationReference;
 import io.cdap.cdap.proto.id.EntityId;
-import io.cdap.cdap.proto.id.KerberosPrincipalId;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.ProfileId;
 import io.cdap.cdap.proto.id.ProgramId;
@@ -88,12 +87,12 @@ import io.cdap.cdap.proto.id.ProgramReference;
 import io.cdap.cdap.proto.id.ProgramRunId;
 import io.cdap.cdap.proto.profile.Profile;
 import io.cdap.cdap.proto.provisioner.ProvisionerDetail;
-import io.cdap.cdap.proto.security.AccessPermission;
 import io.cdap.cdap.proto.security.ApplicationPermission;
 import io.cdap.cdap.proto.security.Principal;
 import io.cdap.cdap.proto.security.StandardPermission;
 import io.cdap.cdap.runtime.spi.RuntimeMonitorType;
 import io.cdap.cdap.runtime.spi.profile.ProfileStatus;
+import io.cdap.cdap.security.impersonation.RuntimeImpersonationAuthorizer;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
@@ -153,6 +152,7 @@ public class ProgramLifecycleService {
   private final ProvisionerNotifier provisionerNotifier;
   private final ProvisioningService provisioningService;
   private final FlowControlService flowControlService;
+  private final RuntimeImpersonationAuthorizer runtimeImpersonationAuthorizer;
   private final int maxConcurrentRuns;
   private final int maxConcurrentLaunching;
   private final int defaultStopTimeoutSecs;
@@ -170,7 +170,8 @@ public class ProgramLifecycleService {
       ProgramStateWriter programStateWriter, CapabilityReader capabilityReader,
       ArtifactRepository artifactRepository,
       FlowControlService flowControlService,
-      ConnectionPropertiesFetcher connectionPropertiesFetcher) {
+      ConnectionPropertiesFetcher connectionPropertiesFetcher,
+      RuntimeImpersonationAuthorizer runtimeImpersonationAuthorizer) {
     this.cConf = cConf;
     this.featureFlagsProvider = new DefaultFeatureFlagsProvider(cConf);
     this.connectionPropertiesFetcher = connectionPropertiesFetcher;
@@ -192,6 +193,7 @@ public class ProgramLifecycleService {
     this.provisionerNotifier = provisionerNotifier;
     this.provisioningService = provisioningService;
     this.flowControlService = flowControlService;
+    this.runtimeImpersonationAuthorizer = runtimeImpersonationAuthorizer;
   }
 
   /**
@@ -640,7 +642,9 @@ public class ProgramLifecycleService {
    * Runs a Program without authorization.
    *
    * <p>Note that this method should only be called through internal service, it does not have auth
-   * check for starting the program.
+   * check for starting the program. Callers (interactive start paths and schedule/preference/deploy
+   * write and enable paths) must enforce runtime impersonation under the initiating user's
+   * {@link AuthenticationContext} before invoking or scheduling execution.
    *
    * @param programId the {@link ProgramId program} to run
    * @param userArgs user arguments
@@ -1053,6 +1057,7 @@ public class ProgramLifecycleService {
       throws Exception {
     accessEnforcer.enforce(programId, authenticationContext.getPrincipal(),
         StandardPermission.UPDATE);
+    authorizePipelineRuntimeImpersonation(runtimeArgs);
     ensureProgramExists(programId);
     preferencesService.setProperties(programId, runtimeArgs);
   }
@@ -1326,16 +1331,8 @@ public class ProgramLifecycleService {
     }
   }
 
-  private void authorizePipelineRuntimeImpersonation(Map<String, String> userArgs) {
-    if ((userArgs.containsKey(SystemArguments.RUNTIME_PRINCIPAL_NAME))
-        && (userArgs.containsKey(SystemArguments.RUNTIME_KEYTAB_PATH))) {
-      String principal = userArgs.get(SystemArguments.RUNTIME_PRINCIPAL_NAME);
-      LOG.debug("Checking authorisation for user: {}, using runtime config principal: {}",
-          authenticationContext.getPrincipal(), principal);
-      KerberosPrincipalId kid = new KerberosPrincipalId(principal);
-      accessEnforcer.enforce(kid, authenticationContext.getPrincipal(),
-          AccessPermission.IMPERSONATE);
-    }
+  private void authorizePipelineRuntimeImpersonation(@Nullable Map<String, String> userArgs) {
+    runtimeImpersonationAuthorizer.authorize(userArgs);
   }
 
   private static boolean isConcurrentRunsInSameAppForbidden(ProgramType type) {

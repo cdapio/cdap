@@ -134,6 +134,12 @@ public class NoOpScheduler implements Scheduler {
   }
 
   @Override
+  public List<ProgramSchedule> listSchedulesSuspended(NamespaceId namespaceId,
+      long startTimeMillis, long endTimeMillis) {
+    return Collections.emptyList();
+  }
+
+  @Override
   public void reEnableSchedules(NamespaceId namesapceId, long startTime, long endTime) {
 
   }
