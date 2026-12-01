@@ -3396,8 +3396,9 @@
       runtime callback allowlist. Each rule object specifies "service", "methods", and
       "pathTemplate", plus "namespaceRule" (required when {namespace} appears in
       "pathTemplate"), "applicationRule" (required when {app} appears in "pathTemplate"),
-      and optional "bodyRule". Leave empty unless temporary additional rules are needed.
-      An invalid value is ignored and logged at ERROR, and only the bundled rules apply.
+      and optional "bodyRule" and "scopeKind". Leave empty unless temporary additional
+      rules are needed. An invalid value is ignored and logged at ERROR, and only the
+      bundled rules apply.
     </description>
   </property>
 
