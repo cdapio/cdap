@@ -17,18 +17,23 @@
 package io.cdap.cdap.security.impersonation;
 
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.io.Files;
 import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.app.store.Store;
+import io.cdap.cdap.common.app.RunIds;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.namespace.InMemoryNamespaceAdmin;
+import io.cdap.cdap.internal.app.runtime.SystemArguments;
 import io.cdap.cdap.internal.app.services.http.AppFabricTestBase;
 import io.cdap.cdap.internal.app.store.DefaultStore;
+import io.cdap.cdap.internal.app.store.RunRecordDetail;
 import io.cdap.cdap.proto.NamespaceMeta;
 import io.cdap.cdap.proto.id.DatasetId;
 import io.cdap.cdap.proto.id.KerberosPrincipalId;
 import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.proto.id.ProgramRunId;
 import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -45,6 +50,7 @@ import org.junit.BeforeClass;
 import org.junit.ClassRule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.mockito.Mockito;
 
 /**
  * Unit tests for {@link UGIProvider}.
@@ -214,6 +220,29 @@ public class DefaultUGIProviderTest extends AppFabricTestBase {
     // cleanup
     ownerAdmin.delete(aliceEntity);
     ownerAdmin.delete(bobEntity);
+  }
+
+  @Test
+  public void testDefaultUGIProviderWithRuntimeArgs() throws Exception {
+    File runtimeKeytab = createPrincipal(localKeytabDirPath, "runtimeuser");
+    String runtimePrincipal = getPrincipal("runtimeuser");
+    ProgramRunId runId = namespaceId.app("app").workflow("wf").run(RunIds.generate());
+
+    Store mockStore = Mockito.mock(Store.class);
+    RunRecordDetail runRecord = Mockito.mock(RunRecordDetail.class);
+    Mockito.when(runRecord.getUserArgs()).thenReturn(ImmutableMap.of(
+        SystemArguments.RUNTIME_PRINCIPAL_NAME, runtimePrincipal,
+        SystemArguments.RUNTIME_KEYTAB_PATH, runtimeKeytab.getAbsolutePath()));
+    Mockito.when(mockStore.getRun(runId)).thenReturn(runRecord);
+
+    DefaultUGIProvider provider = new DefaultUGIProvider(
+        cConf, locationFactory, getOwnerAdmin(), namespaceClient, mockStore);
+    ImpersonationRequest request = new ImpersonationRequest(
+        runId, ImpersonatedOpType.OTHER, aliceKerberosPrincipalId.getPrincipal(), null);
+
+    UGIWithPrincipal result = provider.createUGI(request);
+    Assert.assertEquals(runtimePrincipal, result.getPrincipal());
+    Assert.assertTrue(result.getUGI().hasKerberosCredentials());
   }
 
   private void verifyCaching(DefaultUGIProvider provider, ImpersonationRequest aliceImpRequest,

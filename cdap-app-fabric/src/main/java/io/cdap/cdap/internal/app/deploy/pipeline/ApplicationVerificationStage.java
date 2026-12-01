@@ -48,6 +48,7 @@ import io.cdap.cdap.proto.id.KerberosPrincipalId;
 import io.cdap.cdap.proto.id.NamespacedEntityId;
 import io.cdap.cdap.security.authorization.AuthorizationUtil;
 import io.cdap.cdap.security.impersonation.OwnerAdmin;
+import io.cdap.cdap.security.impersonation.RuntimeImpersonationAuthorizer;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
@@ -75,14 +76,17 @@ public class ApplicationVerificationStage extends AbstractStage<ApplicationDeplo
   private final Store store;
   private final OwnerAdmin ownerAdmin;
   private final AuthenticationContext authenticationContext;
+  private final RuntimeImpersonationAuthorizer runtimeImpersonationAuthorizer;
 
   public ApplicationVerificationStage(Store store, DatasetFramework dsFramework,
-      OwnerAdmin ownerAdmin, AuthenticationContext authenticationContext) {
+      OwnerAdmin ownerAdmin, AuthenticationContext authenticationContext,
+      RuntimeImpersonationAuthorizer runtimeImpersonationAuthorizer) {
     super(TypeToken.of(ApplicationDeployable.class));
     this.store = store;
     this.dsFramework = dsFramework;
     this.ownerAdmin = ownerAdmin;
     this.authenticationContext = authenticationContext;
+    this.runtimeImpersonationAuthorizer = runtimeImpersonationAuthorizer;
   }
 
   /**
@@ -116,6 +120,11 @@ public class ApplicationVerificationStage extends AbstractStage<ApplicationDeplo
     // and the failed because some dataset already exists and have different owner
     verifyData(appId, specification, input.getOwnerPrincipal());
     verifyPrograms(appId, specification);
+    if (input.canUpdateSchedules()) {
+      for (ScheduleCreationSpec spec : specification.getProgramSchedules().values()) {
+        runtimeImpersonationAuthorizer.authorize(spec.getProperties());
+      }
+    }
 
     // Emit the input to next stage.
     emit(input);

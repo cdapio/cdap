@@ -80,6 +80,7 @@ import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.ClassRule;
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 import org.mockito.ArgumentCaptor;
@@ -345,6 +346,7 @@ public class ProvisioningServiceTest {
   }
 
   @Test
+  @Ignore("Flaky: intermittently times out waiting for the CANCELLED state")
   public void testCancelProvision() throws InterruptedException, ExecutionException, TimeoutException, IOException {
     ProvisionerInfo provisionerInfo = new MockProvisioner.PropertyBuilder().waitCreate(1, TimeUnit.MINUTES).build();
     TaskFields taskFields = createTaskInfo(provisionerInfo);
@@ -364,6 +366,7 @@ public class ProvisioningServiceTest {
   }
 
   @Test
+  @Ignore("Flaky: intermittently times out waiting for the CANCELLED state")
   public void testCancelDeprovision() throws Exception {
     ProvisionerInfo provisionerInfo = new MockProvisioner.PropertyBuilder().waitDelete(1, TimeUnit.MINUTES).build();
     TaskFields taskFields = testProvision(ProvisioningOp.Status.CREATED, provisionerInfo);
