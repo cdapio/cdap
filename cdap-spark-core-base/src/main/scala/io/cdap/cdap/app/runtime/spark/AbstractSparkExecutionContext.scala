@@ -47,6 +47,7 @@ import io.cdap.cdap.app.runtime.spark.preview.SparkDataTracer
 import io.cdap.cdap.app.runtime.spark.service.DefaultSparkHttpServiceContext
 import io.cdap.cdap.app.runtime.spark.service.SparkHttpServiceServer
 import io.cdap.cdap.common.conf.ConfigurationUtil
+import io.cdap.cdap.common.conf.Constants
 import io.cdap.cdap.data.LineageDatasetContext
 import io.cdap.cdap.data2.metadata.lineage.AccessType
 import io.cdap.cdap.internal.app.runtime.DefaultTaskLocalizationContext
@@ -99,8 +100,14 @@ abstract class AbstractSparkExecutionContext(sparkClassLoader: SparkClassLoader,
   private val transactional = new SparkTransactional(runtimeContext)
   private val workflowInfo = Option(runtimeContext.getWorkflowInfo)
   private val sparkTxHandler = new SparkTransactionHandler(runtimeContext.getTransactionSystemClient)
+  private val sparkRuntimeToken = Option(runtimeContext.getCConfiguration.get(Constants.Security.Authentication.SPARK_RUNTIME_TOKEN))
+    .filter(_.nonEmpty)
+    .orElse(Option(System.getenv("CDAP_SPARK_RUNTIME_TOKEN")))
+    .orNull
   private val sparkDriveHttpService = new SparkDriverHttpService(runtimeContext.getProgramName,
                                                                  runtimeContext.getHostname,
+                                                                 runtimeContext.getCommonNettyHttpServiceFactory,
+                                                                 sparkRuntimeToken,
                                                                  sparkTxHandler)
   private val applicationEndLatch = new CountDownLatch(1)
   private val accessEnforcer = runtimeContext.getAccessEnforcer
@@ -482,9 +489,14 @@ abstract class AbstractSparkExecutionContext(sparkClassLoader: SparkClassLoader,
 
     sc.runJob(rdd, (context: TaskContext, itor: Iterator[T]) => {
       // This executes in the Exeuctor
-      val sparkTxClient = new SparkTransactionClient(txServiceBaseURI.value)
+      val runtimeCtx = SparkRuntimeContextProvider.get()
+      val txToken = Option(runtimeCtx.getCConfiguration.get(Constants.Security.Authentication.SPARK_RUNTIME_TOKEN))
+        .filter(_.nonEmpty)
+        .orElse(Option(System.getenv("CDAP_SPARK_RUNTIME_TOKEN")))
+        .orNull
+      val sparkTxClient = new SparkTransactionClient(txServiceBaseURI.value, txToken)
       val metricsWriter = metricsWriterFactory(context)
-      val datasetCache = SparkRuntimeContextProvider.get().getDatasetCache
+      val datasetCache = runtimeCtx.getDatasetCache
       val dataset: Dataset = datasetCache.getDataset(namespace, datasetName,
                                                      arguments, true, AccessType.WRITE)
       try {

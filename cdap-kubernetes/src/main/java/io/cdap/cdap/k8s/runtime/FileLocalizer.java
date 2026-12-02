@@ -150,8 +150,18 @@ public class FileLocalizer implements MasterEnvironmentRunnable {
     };
   }
 
+  /**
+   * Formats the single-slash internal location download URL path for the given URI.
+   *
+   * @param uri file URI whose path should be fetched
+   * @return relative single-slash URL path under {@code v3Internal/location/}
+   */
   private String fileDownloadURLPath(URI uri) {
-    return String.format("%s/%s", "v3Internal/location", uri.getPath());
+    String path = uri.getPath();
+    while (path.startsWith("/")) {
+      path = path.substring(1);
+    }
+    return String.format("%s/%s", "v3Internal/location", path);
   }
 
   private void copy(URI uri, InputStream inputStream, Path target) throws IOException {

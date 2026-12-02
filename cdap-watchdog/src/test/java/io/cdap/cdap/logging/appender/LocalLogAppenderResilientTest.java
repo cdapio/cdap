@@ -122,6 +122,9 @@ public class LocalLogAppenderResilientTest {
         new LocalLogAppenderModule(),
         new NamespaceAdminTestModule(),
         new AuthorizationTestModule(),
+        new io.cdap.cdap.security.guice.CoreSecurityRuntimeModule().getInMemoryModules(),
+        new io.cdap.cdap.security.guice.HttpServerSecurityModule(
+            io.cdap.cdap.security.guice.HttpServerSecurityModule.Profile.STRICT),
         new AuthorizationEnforcementModule().getInMemoryModules(),
         new AuthenticationContextModules().getMasterModule(),
         new AbstractModule() {

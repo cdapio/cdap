@@ -180,6 +180,9 @@ public abstract class DatasetServiceTestBase {
       new AuthorizationTestModule(),
       new StorageModule(),
       new AuthorizationEnforcementModule().getInMemoryModules(),
+      new io.cdap.cdap.security.guice.CoreSecurityRuntimeModule().getInMemoryModules(),
+      new io.cdap.cdap.security.guice.HttpServerSecurityModule(
+          io.cdap.cdap.security.guice.HttpServerSecurityModule.Profile.STRICT),
       new AuthenticationContextModules().getMasterModule(),
       new AbstractModule() {
         @Override
@@ -223,7 +226,9 @@ public abstract class DatasetServiceTestBase {
     DiscoveryService discoveryService = injector.getInstance(DiscoveryService.class);
 
     opExecutorService = new DatasetOpExecutorService(cConf, SConfiguration.create(),
-                                                     discoveryService, commonNettyHttpServiceFactory, handlers);
+                                                     discoveryService, commonNettyHttpServiceFactory,
+                                                     io.cdap.cdap.common.security.auth.ChannelAuthenticationMode.STRICT,
+                                                     handlers);
     opExecutorService.startAsync().awaitRunning();
 
     ImmutableMap<String, DatasetModule> modules = ImmutableMap.<String, DatasetModule>builder()
@@ -264,6 +269,7 @@ public abstract class DatasetServiceTestBase {
 
     service = new DatasetService(cConf, SConfiguration.create(),
                                  discoveryService, discoveryServiceClient, commonNettyHttpServiceFactory,
+                                 io.cdap.cdap.common.security.auth.ChannelAuthenticationMode.STRICT,
                                  new HashSet<>(), typeService, instanceService);
 
     // Start dataset service, wait for it to be discoverable

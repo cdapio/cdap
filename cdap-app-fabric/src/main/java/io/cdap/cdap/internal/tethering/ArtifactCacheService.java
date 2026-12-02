@@ -23,6 +23,7 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.discovery.ResolvingDiscoverable;
 import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.internal.app.worker.sidecar.ArtifactLocalizerCleaner;
 import io.cdap.cdap.security.spi.authenticator.RemoteAuthenticator;
 import io.cdap.http.NettyHttpService;
@@ -61,7 +62,8 @@ public class ArtifactCacheService extends AbstractIdleService {
       DiscoveryService discoveryService,
       CommonNettyHttpServiceFactory commonNettyHttpServiceFactory) {
     this.discoveryService = discoveryService;
-    httpService = commonNettyHttpServiceFactory.builder("artifact.cache")
+    httpService = commonNettyHttpServiceFactory.builder("artifact.cache",
+            ChannelAuthenticationMode.STRICT)
         .setHttpHandlers(new ArtifactCacheHttpHandlerInternal(cache, store, remoteAuthenticator))
         .setHost(cConf.get(Constants.ArtifactCache.ADDRESS))
         .setPort(cConf.getInt(Constants.ArtifactCache.PORT))

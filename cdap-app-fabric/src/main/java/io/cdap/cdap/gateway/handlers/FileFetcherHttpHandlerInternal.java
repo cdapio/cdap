@@ -87,7 +87,8 @@ public class FileFetcherHttpHandlerInternal extends AbstractHttpHandler {
           "Only CDAP system services can download files from this endpoint");
     }
     String prefix = String.format("%s/location/", Constants.Gateway.INTERNAL_API_VERSION_3);
-    String path = request.uri().substring(prefix.length());
+    String rawPath = request.uri().substring(prefix.length());
+    String path = rawPath.startsWith("/") ? rawPath : "/" + rawPath;
     Location location = Locations.getLocationFromAbsolutePath(locationFactory, path);
 
     if (!location.exists()) {

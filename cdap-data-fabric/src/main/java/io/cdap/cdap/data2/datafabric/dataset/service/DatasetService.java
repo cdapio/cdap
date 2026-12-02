@@ -22,6 +22,7 @@ import com.google.common.util.concurrent.AbstractService;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.inject.Inject;
+import com.google.inject.name.Named;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
@@ -30,6 +31,7 @@ import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.data2.metrics.DatasetMetricsReporter;
 import io.cdap.http.ChannelPipelineModifier;
@@ -74,6 +76,7 @@ public class DatasetService extends AbstractService {
       DiscoveryService discoveryService,
       DiscoveryServiceClient discoveryServiceClient,
       CommonNettyHttpServiceFactory commonNettyHttpServiceFactory,
+      @Named(Constants.Service.DATASET_MANAGER) ChannelAuthenticationMode authenticationMode,
       Set<DatasetMetricsReporter> metricReporters,
       DatasetTypeService datasetTypeService,
       DatasetInstanceService datasetInstanceService) {
@@ -83,7 +86,7 @@ public class DatasetService extends AbstractService {
     DatasetInstanceHandler datasetInstanceHandler = new DatasetInstanceHandler(
         datasetInstanceService);
     CommonNettyHttpServiceBuilder builder = commonNettyHttpServiceFactory.builder(
-        Constants.Service.DATASET_MANAGER);
+        Constants.Service.DATASET_MANAGER, authenticationMode);
     if (LOG.isTraceEnabled()) {
       builder.addChannelPipelineModifier(new ChannelPipelineModifier() {
         @Override

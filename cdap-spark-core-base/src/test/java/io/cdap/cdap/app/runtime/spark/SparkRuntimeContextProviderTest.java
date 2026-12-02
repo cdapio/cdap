@@ -169,7 +169,8 @@ public class SparkRuntimeContextProviderTest {
             Mockito.mock(FieldLineageWriter.class),
             Mockito.mock(RemoteClientFactory.class),
             Mockito.mock(Closeable.class),
-            Mockito.mock(AppStateStoreProvider.class));
+            Mockito.mock(AppStateStoreProvider.class),
+            Mockito.mock(io.cdap.cdap.common.http.CommonNettyHttpServiceFactory.class));
     return new SparkClassLoader(runtimeContext);
   }
 

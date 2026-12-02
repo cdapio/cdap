@@ -37,6 +37,7 @@ import io.cdap.cdap.common.logging.LoggingContextAccessor;
 import io.cdap.cdap.common.logging.ServiceLoggingContext;
 import io.cdap.cdap.common.metrics.MetricsReporterHook;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.features.Feature;
 import io.cdap.cdap.internal.app.store.AppMetadataStore;
@@ -179,7 +180,7 @@ public class AppFabricServer extends AbstractIdleService {
 
     // Run http service on random port
     NettyHttpService.Builder httpServiceBuilder = commonNettyHttpServiceFactory
-        .builder(Constants.Service.APP_FABRIC_HTTP)
+        .builder(Constants.Service.APP_FABRIC_HTTP, ChannelAuthenticationMode.STRICT)
         .setHost(hostname.getCanonicalHostName())
         .setHandlerHooks(handlerHooks)
         .setHttpHandlers(handlers)

@@ -93,6 +93,9 @@ public class TransactionServiceTwillRunnable extends AbstractMasterTwillRunnable
 
   @Override
   public void addServices(List<? super Service> services) {
+    if (io.cdap.cdap.security.impersonation.SecurityUtil.isInternalAuthEnabled(getCConfiguration())) {
+      services.add(injector.getInstance(io.cdap.cdap.security.auth.TokenManager.class));
+    }
     services.add(injector.getInstance(TransactionService.class));
     services.add(injector.getInstance(TransactionHttpService.class));
   }
@@ -117,9 +120,12 @@ public class TransactionServiceTwillRunnable extends AbstractMasterTwillRunnable
         new AuditModule(),
         // needed by RemoteDatasetFramework while making an HTTP call to DatasetService
         new AuthorizationEnforcementModule().getDistributedModules(),
+        io.cdap.cdap.security.guice.CoreSecurityRuntimeModule.getDistributedModule(cConf),
         new AuthenticationContextModules().getMasterModule(),
         new AuditLogWriterModule(cConf).getDistributedModules(),
         new UserCredentialAeadEncryptionModule(),
+        new io.cdap.cdap.security.guice.HttpServerSecurityModule(
+            io.cdap.cdap.security.guice.HttpServerSecurityModule.Profile.STRICT),
         new AbstractModule() {
           @Override
           protected void configure() {

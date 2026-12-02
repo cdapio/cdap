@@ -84,6 +84,8 @@ import org.slf4j.LoggerFactory;
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
+import java.security.SecureRandom;
+import java.util.Base64;
 import java.util.Deque;
 import java.util.LinkedList;
 import java.util.concurrent.TimeUnit;
@@ -97,6 +99,7 @@ public final class SparkProgramRunner extends AbstractProgramRunnerWithPlugin
   implements ProgramClassLoaderProvider, Closeable {
 
   private static final Logger LOG = LoggerFactory.getLogger(SparkProgramRunner.class);
+  private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
   private final CConfiguration cConf;
   private final Configuration hConf;
@@ -197,8 +200,17 @@ public final class SparkProgramRunner extends AbstractProgramRunnerWithPlugin
         closeables.addFirst(pluginInstantiator);
       }
 
-      SparkRuntimeContext runtimeContext = new SparkRuntimeContext(new Configuration(hConf), program, options, cConf,
-                                                                   host, txClient, programDatasetFramework,
+      CConfiguration sparkCConf = CConfiguration.copy(cConf);
+      String sparkToken = sparkCConf.get(Constants.Security.Authentication.SPARK_RUNTIME_TOKEN);
+      if (sparkToken == null || sparkToken.trim().isEmpty()) {
+        byte[] randomBytes = new byte[32];
+        SECURE_RANDOM.nextBytes(randomBytes);
+        sparkToken = Base64.getUrlEncoder().withoutPadding().encodeToString(randomBytes);
+        sparkCConf.set(Constants.Security.Authentication.SPARK_RUNTIME_TOKEN, sparkToken);
+      }
+
+      SparkRuntimeContext runtimeContext = new SparkRuntimeContext(new Configuration(hConf), program, options,
+                                                                   sparkCConf, host, txClient, programDatasetFramework,
                                                                    metricsCollectionService, workflowInfo,
                                                                    pluginInstantiator, secureStore, secureStoreManager,
                                                                    accessEnforcer, authenticationContext,
@@ -206,7 +218,8 @@ public final class SparkProgramRunner extends AbstractProgramRunnerWithPlugin
                                                                    locationFactory, metadataReader, metadataPublisher,
                                                                    namespaceQueryAdmin, fieldLineageWriter,
                                                                    remoteClientFactory, () -> { },
-                                                                   appStateStoreProvider);
+                                                                   appStateStoreProvider,
+                                                                   commonNettyHttpServiceFactory);
       closeables.addFirst(runtimeContext);
 
       Spark spark;
@@ -221,9 +234,9 @@ public final class SparkProgramRunner extends AbstractProgramRunnerWithPlugin
       SparkSubmitter submitter;
       // If MasterEnvironment is not available, use non-master env spark submitters
       MasterEnvironment masterEnv = MasterEnvironments.getMasterEnvironment();
-      if (masterEnv != null && cConf.getBoolean(Constants.Environment.PROGRAM_SUBMISSION_MASTER_ENV_ENABLED, true)) {
-        submitter = new MasterEnvironmentSparkSubmitter(cConf, locationFactory, host, runtimeContext,
-                                                        masterEnv, options);
+      if (masterEnv != null && sparkCConf.getBoolean(Constants.Environment.PROGRAM_SUBMISSION_MASTER_ENV_ENABLED, true)) {
+        submitter = new MasterEnvironmentSparkSubmitter(sparkCConf, locationFactory, host, runtimeContext,
+                                                        masterEnv, options, commonNettyHttpServiceFactory);
       } else {
         String launchModeStr = options.getArguments()
             .getOption(ProgramOptionConstants.LAUNCH_MODE, LaunchMode.CLUSTER.name());
@@ -232,11 +245,11 @@ public final class SparkProgramRunner extends AbstractProgramRunnerWithPlugin
         submitter = isLocal
           ? new LocalSparkSubmitter()
           : new DistributedSparkSubmitter(hConf, locationFactory, host, runtimeContext,
-                                          schedulerQueue, launchMode);
+                                          schedulerQueue, launchMode, commonNettyHttpServiceFactory);
       }
 
       String jvmOpts = options.getUserArguments().getOption(SystemArguments.JVM_OPTS);
-      SparkRuntimeService sparkRuntimeService = new SparkRuntimeService(cConf, spark, getPluginArchive(options),
+      SparkRuntimeService sparkRuntimeService = new SparkRuntimeService(sparkCConf, spark, getPluginArchive(options),
                                                                         jvmOpts, runtimeContext, submitter,
                                                                         locationFactory, isLocal,
                                                                         fieldLineageWriter, masterEnv,

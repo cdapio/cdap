@@ -18,6 +18,8 @@ package io.cdap.cdap.gateway.handlers;
 
 import com.google.gson.JsonObject;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HttpResponder;
 import io.netty.handler.codec.http.HttpRequest;
@@ -42,6 +44,7 @@ public class PingHandler extends AbstractHttpHandler {
 
   @Path("/ping")
   @GET
+  @EndpointAuth(allowAnonymous = true)
   public void ping(@SuppressWarnings("UnusedParameters") HttpRequest request,
       HttpResponder responder) {
     LOG.trace("Ping request received");
@@ -50,6 +53,7 @@ public class PingHandler extends AbstractHttpHandler {
 
   @Path(Constants.Gateway.API_VERSION_3 + "/system/services/{service-name}/status")
   @GET
+  @EndpointAuth(tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER})
   public void status(HttpRequest request, HttpResponder responder) {
     // ignore the service-name, since we don't need it. its only used for routing
     responder.sendJson(HttpResponseStatus.OK, OK_JSON.toString());

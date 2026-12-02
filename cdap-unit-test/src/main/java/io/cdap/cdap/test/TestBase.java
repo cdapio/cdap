@@ -228,6 +228,7 @@ public class TestBase {
   private static PreviewRunnerManager previewRunnerManager;
   private static MetadataService metadataService;
   private static MetadataSubscriberService metadataSubscriberService;
+  private static io.cdap.cdap.security.auth.TokenManager tokenManager;
   private static MetadataStorage metadataStorage;
   private static MetadataAdmin metadataAdmin;
   private static FieldLineageAdmin fieldLineageAdmin;
@@ -328,6 +329,9 @@ public class TestBase {
         new MockProvisionerModule(),
         new NoOpAuditLogModule(),
         new UserCredentialAeadEncryptionModule(),
+        new io.cdap.cdap.security.guice.CoreSecurityRuntimeModule().getInMemoryModules(),
+        new io.cdap.cdap.security.guice.HttpServerSecurityModule(
+            io.cdap.cdap.security.guice.HttpServerSecurityModule.Profile.STRICT),
         new AbstractModule() {
           @Override
           protected void configure() {
@@ -346,6 +350,14 @@ public class TestBase {
           }
         }
     );
+
+    if (cConf.getBoolean(Constants.Security.ENABLED)
+        || io.cdap.cdap.security.impersonation.SecurityUtil.isInternalAuthEnabled(cConf)) {
+      tokenManager = injector.getInstance(io.cdap.cdap.security.auth.TokenManager.class);
+      Services.startAndWait(tokenManager);
+    } else {
+      tokenManager = null;
+    }
 
     messagingService = injector.getInstance(MessagingService.class);
     if (messagingService instanceof Service) {
@@ -653,6 +665,10 @@ public class TestBase {
     }
     Services.stopAndWait(appFabricServer);
     Services.stopAndWait(appFabricProcessorService);
+    if (tokenManager != null) {
+      Services.stopAndWait(tokenManager);
+      tokenManager = null;
+    }
   }
 
   protected MetricsManager getMetricsManager() {

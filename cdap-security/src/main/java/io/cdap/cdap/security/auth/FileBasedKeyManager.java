@@ -44,23 +44,46 @@ public class FileBasedKeyManager extends MapBackedKeyManager {
 
   private final Path keyFile;
   private final Codec<KeyIdentifier> keyIdentifierCodec;
+  private final boolean mustExist;
   private ScheduledExecutorService scheduler;
   private long keyFileLastModified;
 
   /**
-   * Create a new FileBasedKeyManager instance that persists keys in a local file.
+   * Create a new FileBasedKeyManager instance that persists or loads keys from a local file.
+   *
+   * @param conf cluster configuration
+   * @param keyIdentifierCodec codec for serializing and deserializing {@link KeyIdentifier}
    */
   @Inject
   public FileBasedKeyManager(CConfiguration conf, Codec<KeyIdentifier> keyIdentifierCodec) {
+    this(conf, keyIdentifierCodec,
+        conf.getBoolean(Constants.Security.CFG_FILE_BASED_KEYFILE_MUST_EXIST, false));
+  }
+
+  /**
+   * Creates a new {@link FileBasedKeyManager} with explicit control over whether the key file must
+   * already exist at startup.
+   *
+   * @param conf cluster configuration
+   * @param keyIdentifierCodec codec for {@link KeyIdentifier}
+   * @param mustExist when {@code true}, fail startup instead of generating a new local key if the
+   *     file is absent
+   */
+  public FileBasedKeyManager(CConfiguration conf, Codec<KeyIdentifier> keyIdentifierCodec,
+      boolean mustExist) {
     super(conf);
     this.keyFile = Paths.get(conf.get(Constants.Security.CFG_FILE_BASED_KEYFILE_PATH));
     this.keyIdentifierCodec = keyIdentifierCodec;
+    this.mustExist = mustExist;
   }
 
   @Override
   public void doInit() throws IOException {
-    // Create directory for keyfile if it doesn't exist already.
-    if (!DirUtils.mkdirs(keyFile.toFile().getParentFile())) {
+    if (mustExist && !Files.exists(keyFile)) {
+      throw new IOException("Required security key file does not exist: " + keyFile);
+    }
+    // Create directory for keyfile if it doesn't exist already and creation is permitted.
+    if (!mustExist && !DirUtils.mkdirs(keyFile.toFile().getParentFile())) {
       throw new IOException(
           "Failed to create directory " + keyFile.getParent() + " for key file storage.");
     }
@@ -82,7 +105,7 @@ public class FileBasedKeyManager extends MapBackedKeyManager {
   }
 
   /**
-   * Reloads the key from the configured key file.
+   * Reloads the key from the configured key file, or generates one when {@code mustExist} is false.
    */
   private void reloadKeyFile() throws IOException {
     if (Files.exists(keyFile)) {
@@ -92,6 +115,8 @@ public class FileBasedKeyManager extends MapBackedKeyManager {
       allKeys.put(key.getKeyId(), key);
 
       LOG.debug("Key {} read from file {}", key.getKeyId(), keyFile);
+    } else if (mustExist) {
+      throw new IOException("Required security key file is missing: " + keyFile);
     } else {
       // Create a new key and write to the file.
       KeyIdentifier key = generateKey();
