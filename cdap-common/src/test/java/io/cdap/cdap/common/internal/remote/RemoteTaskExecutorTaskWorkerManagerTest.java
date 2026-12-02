@@ -33,7 +33,6 @@ import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.cdap.security.spi.encryption.CipherException;
-import io.cdap.common.http.HttpRequest;
 import io.cdap.common.http.HttpRequestConfig;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HttpResponder;
@@ -46,7 +45,6 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -266,10 +264,6 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
     newExecutor(managerEnabledConf()).runTask(systemWrappingNullNamespace);
 
     Assert.assertEquals(Arrays.asList((String) null, null), workerHandler.getNamespaceHeaders());
-    Assert.assertNull(new TaskDetails(new NoOpMetricsCollectionService(), 0L, false, null)
-        .getNamespace());
-    Assert.assertNull(new TaskDetails(new NoOpMetricsCollectionService(), 0L, false,
-        systemWrappingNullNamespace).getNamespace());
   }
 
   @Test
@@ -478,46 +472,6 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
   }
 
   @Test
-  public void testSystemWorkerConnectionResetIsNotRetried() throws Exception {
-    // Develop behaviour: a reset may come after the system worker started the task.
-    try (ServerSocket resettingWorker = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
-      AtomicInteger connections = new AtomicInteger();
-      Thread acceptor = new Thread(() -> {
-        while (!resettingWorker.isClosed()) {
-          try (Socket socket = resettingWorker.accept()) {
-            connections.incrementAndGet();
-            // Reset only once the request is in, as a write that fails is not a SocketException.
-            readRequest(socket);
-            socket.setSoLinger(true, 0);
-          } catch (IOException e) {
-            return;
-          }
-        }
-      });
-      acceptor.setDaemon(true);
-      acceptor.start();
-      registrations.add(discoveryService.register(new Discoverable(Constants.Service.SYSTEM_WORKER,
-          new InetSocketAddress(InetAddress.getLoopbackAddress(), resettingWorker.getLocalPort()))));
-      CConfiguration cConf = flagOffConf();
-      RemoteTaskExecutor executor = new RemoteTaskExecutor(cConf,
-          new NoOpMetricsCollectionService(), newClientFactory(cConf),
-          RemoteTaskExecutor.Type.SYSTEM_WORKER, mockAeadCipher);
-
-      try {
-        executor.runTask(taskRequest(TENANT_NAMESPACE));
-        Assert.fail("Expected the reset to surface");
-      } catch (SocketException expected) {
-        // The develop predicate doesn't retry SocketException for system workers.
-      }
-
-      // HttpURLConnection itself may resend a POST once on a reset (sun.net.http.retryPost);
-      // anything more would come from the executor's retry loop.
-      Assert.assertTrue("Expected at most 2 connections, got " + connections.get(),
-          connections.get() <= 2);
-    }
-  }
-
-  @Test
   public void testManagerConnectionResetIsDeliveredOnce() throws Exception {
     // On the manager path, fixed-length streaming (threshold 0) prevents HttpURLConnection from
     // silently resending a POST after a post-send reset.
@@ -658,69 +612,6 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
   }
 
   @Test
-  public void testManagerConnectTimeoutIsRetried() throws Exception {
-    register(Constants.Service.TASK_WORKER_MANAGER);
-    CConfiguration cConf = withBoundedRetries(managerEnabledConf(), 2);
-    AtomicInteger executeCalls = new AtomicInteger();
-    Credential original = new Credential(PLAIN_TOKEN, Credential.CredentialType.EXTERNAL);
-    SecurityRequestContext.setUserCredential(original);
-    RecordingAeadCipher cipher = new RecordingAeadCipher();
-
-    byte[] result = newExecutor(cConf, cipher, failingClientFactory(cConf,
-        new SocketTimeoutException("connect timed out"), 1, executeCalls, new ArrayList<>()))
-        .runTask(taskRequest(TENANT_NAMESPACE));
-
-    Assert.assertEquals(TASK_RESULT, new String(result, StandardCharsets.UTF_8));
-    Assert.assertEquals(2, executeCalls.get());
-    // The failed attempt never connected, so only the retry reached the worker.
-    Assert.assertEquals(1, workerHandler.getRequestCount());
-    Assert.assertEquals(Arrays.asList(PLAIN_TOKEN, PLAIN_TOKEN), cipher.getEncryptedValues());
-    Assert.assertSame(original, SecurityRequestContext.getUserCredential());
-  }
-
-  @Test
-  public void testConnectTimeoutIsNotRetriedWhenManagerDisabled() {
-    CConfiguration cConf = managerEnabledConf();
-    cConf.setBoolean(featureFlagKey(), false);
-    register(Constants.Service.TASK_WORKER);
-    AtomicInteger executeCalls = new AtomicInteger();
-
-    try {
-      newExecutor(cConf, mockAeadCipher, failingClientFactory(cConf,
-          new SocketTimeoutException("connect timed out"), Integer.MAX_VALUE, executeCalls,
-          new ArrayList<>())).runTask(taskRequest(TENANT_NAMESPACE));
-      Assert.fail("Expected the connect timeout to surface");
-    } catch (Exception e) {
-      // Same as before the manager existed: a direct task worker call fails on the first timeout.
-      Assert.assertTrue("Expected SocketTimeoutException but got " + e.getClass(),
-          e instanceof SocketTimeoutException);
-    }
-    Assert.assertEquals(1, executeCalls.get());
-  }
-
-  @Test
-  public void testManagerConnectTimeoutFailsAsUnreachableOnceRetriesRunOut() {
-    register(Constants.Service.TASK_WORKER_MANAGER);
-    CConfiguration cConf = withBoundedRetries(managerEnabledConf(), 2);
-    AtomicInteger executeCalls = new AtomicInteger();
-
-    try {
-      newExecutor(cConf, mockAeadCipher, failingClientFactory(cConf,
-          new SocketTimeoutException("connect timed out"), Integer.MAX_VALUE, executeCalls,
-          new ArrayList<>())).runTask(taskRequest(TENANT_NAMESPACE));
-      Assert.fail("Expected the run to fail once the retry budget was exhausted");
-    } catch (ServiceException e) {
-      Assert.assertEquals(HttpResponseStatus.SERVICE_UNAVAILABLE.code(), e.getStatusCode());
-      Assert.assertTrue(e.getMessage(), e.getMessage().startsWith(
-          "Could not reach the " + Constants.Service.TASK_WORKER_MANAGER + " service"));
-    } catch (Exception e) {
-      Assert.fail("Expected ServiceException but got " + e);
-    }
-    Assert.assertTrue("Expected retries, got " + executeCalls.get(), executeCalls.get() > 1);
-    Assert.assertEquals(0, workerHandler.getRequestCount());
-  }
-
-  @Test
   public void testManagerConnectTimeoutIsCappedOnlyWhenManagerEnabled() throws Exception {
     register(Constants.Service.TASK_WORKER_MANAGER);
     register(Constants.Service.TASK_WORKER);
@@ -730,7 +621,7 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
     managerConf.setInt(Constants.TaskWorkerManager.CLIENT_CONNECT_TIMEOUT_MS, 5000);
     List<HttpRequestConfig> managerConfigs = new ArrayList<>();
     new RemoteTaskExecutor(managerConf, new NoOpMetricsCollectionService(),
-        failingClientFactory(managerConf, null, 0, new AtomicInteger(), managerConfigs),
+        recordingClientFactory(managerConf, managerConfigs),
         RemoteTaskExecutor.Type.TASK_WORKER, callerConfig, mockAeadCipher);
     HttpRequestConfig capped = managerConfigs.get(0);
     Assert.assertEquals(5000, capped.getConnectTimeout());
@@ -741,7 +632,7 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
     directConf.setBoolean(featureFlagKey(), false);
     List<HttpRequestConfig> directConfigs = new ArrayList<>();
     new RemoteTaskExecutor(directConf, new NoOpMetricsCollectionService(),
-        failingClientFactory(directConf, null, 0, new AtomicInteger(), directConfigs),
+        recordingClientFactory(directConf, directConfigs),
         RemoteTaskExecutor.Type.TASK_WORKER, callerConfig, mockAeadCipher);
     Assert.assertSame(callerConfig, directConfigs.get(0));
 
@@ -750,7 +641,7 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
     HttpRequestConfig shortConfig = new HttpRequestConfig(2000, 120000, true, 512);
     List<HttpRequestConfig> shortConfigs = new ArrayList<>();
     new RemoteTaskExecutor(managerConf, new NoOpMetricsCollectionService(),
-        failingClientFactory(managerConf, null, 0, new AtomicInteger(), shortConfigs),
+        recordingClientFactory(managerConf, shortConfigs),
         RemoteTaskExecutor.Type.TASK_WORKER, shortConfig, mockAeadCipher);
     HttpRequestConfig shortResult = shortConfigs.get(0);
     Assert.assertEquals(2000, shortResult.getConnectTimeout());
@@ -762,7 +653,7 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
     HttpRequestConfig unboundedConfig = new HttpRequestConfig(0, 120000, true, 512);
     List<HttpRequestConfig> unboundedConfigs = new ArrayList<>();
     new RemoteTaskExecutor(managerConf, new NoOpMetricsCollectionService(),
-        failingClientFactory(managerConf, null, 0, new AtomicInteger(), unboundedConfigs),
+        recordingClientFactory(managerConf, unboundedConfigs),
         RemoteTaskExecutor.Type.TASK_WORKER, unboundedConfig, mockAeadCipher);
     Assert.assertEquals(5000, unboundedConfigs.get(0).getConnectTimeout());
 
@@ -772,43 +663,13 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
       invalidConf.setInt(Constants.TaskWorkerManager.CLIENT_CONNECT_TIMEOUT_MS, invalidCap);
       try {
         new RemoteTaskExecutor(invalidConf, new NoOpMetricsCollectionService(),
-            failingClientFactory(invalidConf, null, 0, new AtomicInteger(), new ArrayList<>()),
+            recordingClientFactory(invalidConf, new ArrayList<>()),
             RemoteTaskExecutor.Type.TASK_WORKER, callerConfig, mockAeadCipher);
         Assert.fail("Expected IllegalArgumentException for connect timeout cap " + invalidCap);
       } catch (IllegalArgumentException expected) {
         Assert.assertTrue(expected.getMessage().contains(
             Constants.TaskWorkerManager.CLIENT_CONNECT_TIMEOUT_MS));
       }
-    }
-  }
-
-  @Test
-  public void testManagerCapitalizedConnectTimeoutRetriesWhileReadTimeoutsFailFast()
-      throws Exception {
-    register(Constants.Service.TASK_WORKER_MANAGER);
-    CConfiguration cConf = withBoundedRetries(managerEnabledConf(), 2);
-    AtomicInteger connectCalls = new AtomicInteger();
-
-    // JDK 13+ uses capitalized "Connect timed out"; must still be treated as retryable.
-    byte[] result = newExecutor(cConf, mockAeadCipher, failingClientFactory(cConf,
-        new SocketTimeoutException("Connect timed out"), 1, connectCalls, new ArrayList<>()))
-        .runTask(taskRequest(TENANT_NAMESPACE));
-    Assert.assertEquals(TASK_RESULT, new String(result, StandardCharsets.UTF_8));
-    Assert.assertEquals(2, connectCalls.get());
-
-    // Read timeout and message-less SocketTimeoutException must fail on the first call, because the
-    // task may already be running on a worker.
-    for (SocketTimeoutException nonConnect : Arrays.asList(
-        new SocketTimeoutException("Read timed out"), new SocketTimeoutException())) {
-      AtomicInteger readCalls = new AtomicInteger();
-      try {
-        newExecutor(cConf, mockAeadCipher, failingClientFactory(cConf, nonConnect,
-            Integer.MAX_VALUE, readCalls, new ArrayList<>())).runTask(taskRequest(TENANT_NAMESPACE));
-        Assert.fail("Expected non-connect timeout to fail without retry");
-      } catch (SocketTimeoutException expected) {
-        Assert.assertSame(nonConnect, expected);
-      }
-      Assert.assertEquals(1, readCalls.get());
     }
   }
 
@@ -874,23 +735,13 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
         RemoteTaskExecutor.Type.TASK_WORKER, aeadCipher);
   }
 
-  /**
-   * A client factory whose clients throw {@code failure} on the first {@code failures} calls,
-   * counting the calls and recording each requested {@link HttpRequestConfig}.
-   */
-  private RemoteClientFactory failingClientFactory(CConfiguration cConf, IOException failure,
-      int failures, AtomicInteger executeCalls, List<HttpRequestConfig> configs) {
+  /** A client factory that records the {@link HttpRequestConfig} of each client it creates. */
+  private RemoteClientFactory recordingClientFactory(CConfiguration cConf,
+      List<HttpRequestConfig> configs) {
     RemoteClientFactory factory = Mockito.spy(newClientFactory(cConf));
     Mockito.doAnswer(createCall -> {
       configs.add(createCall.getArgument(1));
-      RemoteClient client = Mockito.spy((RemoteClient) createCall.callRealMethod());
-      Mockito.doAnswer(executeCall -> {
-        if (executeCalls.getAndIncrement() < failures) {
-          throw failure;
-        }
-        return executeCall.callRealMethod();
-      }).when(client).execute(Mockito.any(HttpRequest.class));
-      return client;
+      return createCall.callRealMethod();
     }).when(factory).createRemoteClient(Mockito.anyString(), Mockito.any(HttpRequestConfig.class),
         Mockito.anyString());
     return factory;

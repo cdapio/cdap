@@ -37,7 +37,6 @@ import io.cdap.cdap.common.http.HttpCodes;
 import io.cdap.cdap.common.service.Retries;
 import io.cdap.cdap.common.service.RetryStrategies;
 import io.cdap.cdap.common.service.RetryStrategy;
-import io.cdap.cdap.features.Feature;
 import io.cdap.cdap.internal.io.ExposedByteArrayOutputStream;
 import io.cdap.cdap.proto.BasicThrowable;
 import io.cdap.cdap.proto.security.Credential;
@@ -58,23 +57,17 @@ import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
-import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import java.util.zip.DeflaterInputStream;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * Helper class for executing a {@link RunnableTaskRequest} on a remote worker.
  */
 public class RemoteTaskExecutor {
 
-  private static final Logger LOG = LoggerFactory.getLogger(RemoteTaskExecutor.class);
   private static final Gson GSON = new Gson();
   private static final String TASK_WORKER_URL = "/worker/run";
   private static final String SYSTEM_WORKER_URL = "/system/run";
@@ -85,13 +78,6 @@ public class RemoteTaskExecutor {
           || (throwable instanceof SocketTimeoutException);
   private static final Predicate<Throwable> RETRYABLE_PREDICATE_TASK_WORKER = throwable ->
       (throwable instanceof RetryableException);
-  private static final String FEATURE_FLAG_KEY =
-      "feature." + Feature.TASK_WORKER_MANAGER.getFeatureFlagString();
-  /**
-   * Guards the unreachable manager warning so it is logged once per unreachable episode rather
-   * than per task.
-   */
-  private static final AtomicBoolean MANAGER_UNREACHABLE_WARNING_LOGGED = new AtomicBoolean();
   private final boolean compression;
   private final RemoteClient remoteClient;
   private final RetryStrategy retryStrategy;
@@ -100,7 +86,6 @@ public class RemoteTaskExecutor {
   private final AeadCipher userEncryptionAeadCipher;
   private final String workerUrl;
   private final boolean isWorkerEncryptionRequired;
-  private final String serviceName;
   private final boolean taskWorkerManagerEnabled;
 
   public RemoteTaskExecutor(CConfiguration cConf, MetricsCollectionService metricsCollectionService,
@@ -118,10 +103,11 @@ public class RemoteTaskExecutor {
     this.compression = cConf.getBoolean(Constants.TaskWorker.COMPRESSION_ENABLED);
     this.metricsCollectionService = metricsCollectionService;
     this.userEncryptionAeadCipher = aeadCipher;
+    this.taskWorkerManagerEnabled =
+        workerType == Type.TASK_WORKER && TaskWorkerManagerUtil.isEnabled(cConf);
+    String serviceName;
     if (workerType == Type.TASK_WORKER) {
-      // System worker traffic never goes through the manager.
-      this.taskWorkerManagerEnabled = TaskWorkerManagerUtil.isEnabled(cConf);
-      this.serviceName = taskWorkerManagerEnabled
+      serviceName = taskWorkerManagerEnabled
           ? Constants.Service.TASK_WORKER_MANAGER : Constants.Service.TASK_WORKER;
       this.workerUrl = TASK_WORKER_URL;
       this.retryStrategy = RetryStrategies.fromConfiguration(cConf,
@@ -129,8 +115,7 @@ public class RemoteTaskExecutor {
       this.retryablePredicate = RETRYABLE_PREDICATE_TASK_WORKER;
       this.isWorkerEncryptionRequired = true;
     } else {
-      this.taskWorkerManagerEnabled = false;
-      this.serviceName = Constants.Service.SYSTEM_WORKER;
+      serviceName = Constants.Service.SYSTEM_WORKER;
       this.workerUrl = SYSTEM_WORKER_URL;
       this.retryStrategy = RetryStrategies.fromConfiguration(cConf,
           Constants.Service.SYSTEM_WORKER + ".");
@@ -138,9 +123,9 @@ public class RemoteTaskExecutor {
       this.isWorkerEncryptionRequired = false;
     }
 
-    // Cap connect timeout so a hung connect during a singleton manager restart retries quickly,
-    // and force fixed-length streaming (threshold 0) so HttpURLConnection never silently resends
-    // a POST after a post-send socket reset (sun.net.http.retryPost).
+    // Cap the connect timeout so a hung connect to the manager fails quickly, and force
+    // fixed-length streaming (threshold 0) so HttpURLConnection never silently resends a POST
+    // after a post-send socket reset (sun.net.http.retryPost).
     HttpRequestConfig clientConfig = taskWorkerManagerEnabled
         ? managerHttpRequestConfig(httpRequestConfig,
             cConf.getInt(Constants.TaskWorkerManager.CLIENT_CONNECT_TIMEOUT_MS))
@@ -161,9 +146,6 @@ public class RemoteTaskExecutor {
     //initialize start time for collecting latency metric
     long startTime = System.currentTimeMillis();
     ByteBuffer requestBody = encodeTaskRequest(runnableTaskRequest);
-    // Tells the task worker manager which namespace's leased worker the request belongs to.
-    String namespace =
-        taskWorkerManagerEnabled ? TaskDetails.getNamespace(runnableTaskRequest) : null;
 
     try {
       return Retries.callWithRetries((retryContext) -> {
@@ -171,7 +153,9 @@ public class RemoteTaskExecutor {
           HttpRequest.Builder requestBuilder = remoteClient
               .requestBuilder(HttpMethod.POST, workerUrl)
               .withBody(requestBody.duplicate());
-          if (namespace != null) {
+          // Tells the task worker manager which namespace's leased worker the request belongs to.
+          String namespace = getTaskNamespace(runnableTaskRequest);
+          if (taskWorkerManagerEnabled && namespace != null) {
             requestBuilder.addHeader(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, namespace);
           }
           if (compression) {
@@ -180,7 +164,6 @@ public class RemoteTaskExecutor {
           }
           HttpRequest httpRequest = requestBuilder.build();
 
-          long requestStartTime = System.currentTimeMillis();
           Credential currentCredential = SecurityRequestContext.getUserCredential();
           HttpResponse httpResponse;
           try {
@@ -193,16 +176,6 @@ public class RemoteTaskExecutor {
                   new Credential(encryptedValue, currentCredential.getType()));
             }
             httpResponse = remoteClient.execute(httpRequest);
-            if (taskWorkerManagerEnabled) {
-              MANAGER_UNREACHABLE_WARNING_LOGGED.set(false);
-            }
-          } catch (SocketTimeoutException e) {
-            // Not connected means not sent, so a retry can't run the task twice; treat it like a
-            // refused connection. A read timeout stays fatal: the worker may be running the task.
-            if (taskWorkerManagerEnabled && isConnectTimeout(e)) {
-              throw new ServiceUnavailableException(Constants.Service.TASK_WORKER_MANAGER, e);
-            }
-            throw e;
           } finally {
             // Restore even on failure, or the next retry would encrypt the ciphertext again and
             // the worker would reject it.
@@ -210,10 +183,6 @@ public class RemoteTaskExecutor {
               SecurityRequestContext.setUserCredential(currentCredential);
             }
           }
-          long executionDurationMs = System.currentTimeMillis() - requestStartTime;
-
-          LOG.trace("Received response from {} with status code {} in {} ms", serviceName,
-              httpResponse.getResponseCode(), executionDurationMs);
 
           if (httpResponse.getResponseCode() == HttpResponseStatus.TOO_MANY_REQUESTS.code()) {
             String message = String.format("Received response code %s for %s",
@@ -233,12 +202,11 @@ public class RemoteTaskExecutor {
             if (basicThrowable == null || basicThrowable.getClassName() == null
                 || basicThrowable.getStackTraces() == null) {
               String message = responseBody == null || responseBody.isEmpty()
-                  ? String.format("Request to %s for %s failed with status %d",
-                      serviceName, runnableTaskRequest.getClassName(),
-                      httpResponse.getResponseCode())
-                  : String.format("Request to %s for %s failed with status %d: %s",
-                      serviceName, runnableTaskRequest.getClassName(),
-                      httpResponse.getResponseCode(), responseBody);
+                  ? String.format("Request for %s failed with status %d",
+                      runnableTaskRequest.getClassName(), httpResponse.getResponseCode())
+                  : String.format("Request for %s failed with status %d: %s",
+                      runnableTaskRequest.getClassName(), httpResponse.getResponseCode(),
+                      responseBody);
               throw new ServiceException(message, null,
                   HttpResponseStatus.valueOf(httpResponse.getResponseCode()));
             }
@@ -263,13 +231,13 @@ public class RemoteTaskExecutor {
       //emit metrics with failed result
       emitMetrics(startTime, false, runnableTaskRequest, getAttempts(e));
       if (taskWorkerManagerEnabled && e instanceof ServiceUnavailableException) {
-        throw managerUnreachableException((ServiceUnavailableException) e, startTime);
+        throw managerUnreachableException((ServiceUnavailableException) e);
       }
       if (taskWorkerManagerEnabled && e instanceof TaskWorkerSaturatedRetryException) {
         throw new ServiceException(
             String.format("Task worker pool is saturated for namespace '%s' (HTTP 429); "
                     + "request for %s timed out after retries.",
-                namespace, runnableTaskRequest.getClassName()),
+                getTaskNamespace(runnableTaskRequest), runnableTaskRequest.getClassName()),
             e, HttpResponseStatus.TOO_MANY_REQUESTS);
       }
       throw e;
@@ -295,43 +263,20 @@ public class RemoteTaskExecutor {
   }
 
   /**
-   * Returns whether {@code e} was raised while connecting rather than while reading the response.
-   * {@code HttpURLConnection} tells the two apart only by the message.
-   */
-  private static boolean isConnectTimeout(SocketTimeoutException e) {
-    String message = e.getMessage();
-    return message != null && message.toLowerCase(Locale.ROOT).contains("connect timed out");
-  }
-
-  /**
    * Builds the error for a task the manager path never ran: the manager answered that no task
    * worker was reachable, or the manager itself was refused or not discovered.
    */
-  private ServiceException managerUnreachableException(ServiceUnavailableException cause,
-      long startTime) {
-    long elapsedSeconds = TimeUnit.MILLISECONDS.toSeconds(System.currentTimeMillis() - startTime);
+  private ServiceException managerUnreachableException(ServiceUnavailableException cause) {
     if (Constants.TaskWorkerManager.WORKER_UNREACHABLE_BODY.equals(cause.getMessage())) {
       return new ServiceException(
-          String.format("The %s service could not reach a task worker for %d seconds, so the task "
-                  + "was not run.", Constants.Service.TASK_WORKER_MANAGER, elapsedSeconds),
+          String.format("The %s service could not reach a task worker, so the task was not run.",
+              Constants.Service.TASK_WORKER_MANAGER),
           cause, HttpResponseStatus.SERVICE_UNAVAILABLE);
     }
-    warnOnceAboutUnreachableManager();
     return new ServiceException(
-        String.format("Could not reach the %s service after %d seconds, so the task was not run.",
-            Constants.Service.TASK_WORKER_MANAGER, elapsedSeconds),
+        String.format("Could not reach the %s service, so the task was not run.",
+            Constants.Service.TASK_WORKER_MANAGER),
         cause, HttpResponseStatus.SERVICE_UNAVAILABLE);
-  }
-
-  /** Logs once per unreachable episode so repeated task failures do not flood the log. */
-  private static void warnOnceAboutUnreachableManager() {
-    if (Thread.currentThread().isInterrupted()
-        || !MANAGER_UNREACHABLE_WARNING_LOGGED.compareAndSet(false, true)) {
-      return;
-    }
-    LOG.warn("The {} service could not be reached and {} is enabled; task worker requests will "
-            + "fail until it is reachable.", Constants.Service.TASK_WORKER_MANAGER,
-        FEATURE_FLAG_KEY);
   }
 
   private Exception getTaskException(ServiceException e) {
@@ -384,6 +329,15 @@ public class RemoteTaskExecutor {
       return runnableTaskRequest.getClassName();
     }
     return runnableTaskRequest.getParam().getEmbeddedTaskRequest().getClassName();
+  }
+
+  private String getTaskNamespace(RunnableTaskRequest runnableTaskRequest) {
+    if (runnableTaskRequest.getParam() == null
+        || runnableTaskRequest.getParam().getEmbeddedTaskRequest() == null) {
+      return runnableTaskRequest.getNamespace();
+    }
+    // System app tasks carry the real namespace on the embedded request.
+    return runnableTaskRequest.getParam().getEmbeddedTaskRequest().getNamespace();
   }
 
   private ByteBuffer encodeTaskRequest(RunnableTaskRequest request) throws IOException {
