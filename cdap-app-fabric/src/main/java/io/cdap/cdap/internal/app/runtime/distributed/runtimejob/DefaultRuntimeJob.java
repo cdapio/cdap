@@ -17,7 +17,6 @@
 package io.cdap.cdap.internal.app.runtime.distributed.runtimejob;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.util.concurrent.AbstractIdleService;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.Service;
 import com.google.common.util.concurrent.Uninterruptibles;
@@ -25,7 +24,6 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.inject.AbstractModule;
 import com.google.inject.Guice;
-import com.google.inject.Inject;
 import com.google.inject.Injector;
 import com.google.inject.Module;
 import com.google.inject.Scopes;
@@ -55,19 +53,15 @@ import io.cdap.cdap.app.runtime.ProgramRuntimeProvider.Mode;
 import io.cdap.cdap.app.runtime.ProgramStateWriter;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
-import io.cdap.cdap.common.discovery.ResolvingDiscoverable;
 import io.cdap.cdap.common.io.Closeables;
 import io.cdap.cdap.common.io.Locations;
 import io.cdap.cdap.common.lang.jar.BundleJarUtil;
 import io.cdap.cdap.common.lang.jar.ClassLoaderFolder;
-import io.cdap.cdap.common.logging.LogSamplers;
-import io.cdap.cdap.common.logging.Loggers;
 import io.cdap.cdap.common.logging.LoggingContextAccessor;
 import io.cdap.cdap.common.logging.common.UncaughtExceptionHandler;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.utils.DirUtils;
 import io.cdap.cdap.common.utils.ImmutablePair;
-import io.cdap.cdap.common.utils.Networks;
 import io.cdap.cdap.internal.app.ApplicationSpecificationAdapter;
 import io.cdap.cdap.internal.app.deploy.ConfiguratorFactory;
 import io.cdap.cdap.internal.app.deploy.InMemoryConfigurator;
@@ -96,8 +90,6 @@ import io.cdap.cdap.internal.app.runtime.distributed.DistributedWorkflowProgramR
 import io.cdap.cdap.internal.app.runtime.monitor.ProgramRunCompletionDetails;
 import io.cdap.cdap.internal.app.runtime.monitor.RuntimeClientService;
 import io.cdap.cdap.internal.app.runtime.monitor.RuntimeMonitors;
-import io.cdap.cdap.internal.app.runtime.monitor.ServiceSocksProxyInfo;
-import io.cdap.cdap.internal.app.runtime.monitor.TrafficRelayServer;
 import io.cdap.cdap.internal.app.runtime.workflow.WorkflowProgramRunner;
 import io.cdap.cdap.internal.profile.ProfileMetricService;
 import io.cdap.cdap.logging.appender.LogAppenderInitializer;
@@ -110,22 +102,21 @@ import io.cdap.cdap.proto.ProgramType;
 import io.cdap.cdap.proto.id.ProfileId;
 import io.cdap.cdap.proto.id.ProgramId;
 import io.cdap.cdap.proto.id.ProgramRunId;
-import io.cdap.cdap.runtime.spi.RuntimeMonitorType;
 import io.cdap.cdap.runtime.spi.provisioner.Cluster;
 import io.cdap.cdap.runtime.spi.runtimejob.LaunchMode;
 import io.cdap.cdap.runtime.spi.runtimejob.ProgramRunFailureException;
 import io.cdap.cdap.runtime.spi.runtimejob.RuntimeJob;
 import io.cdap.cdap.runtime.spi.runtimejob.RuntimeJobEnvironment;
+import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
+import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
+import io.cdap.cdap.security.spi.authorization.NoOpAccessController;
 import java.io.BufferedReader;
 import java.io.Closeable;
 import java.io.File;
 import java.io.FileReader;
 import java.io.IOException;
 import java.io.Reader;
-import java.net.Authenticator;
 import java.net.InetAddress;
-import java.net.InetSocketAddress;
-import java.net.ProxySelector;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -142,6 +133,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
@@ -163,8 +155,6 @@ import org.slf4j.bridge.SLF4JBridgeHandler;
 public class DefaultRuntimeJob implements RuntimeJob {
 
   private static final Logger LOG = LoggerFactory.getLogger(DefaultRuntimeJob.class);
-  private static final Logger OUTAGE_LOG = Loggers.sampling(LOG,
-      LogSamplers.limitRate(TimeUnit.SECONDS.toMillis(30)));
   private static final long STOP_PROPAGATION_DELAY_SECS = 30L;
 
   private static final Gson GSON =
@@ -220,7 +210,7 @@ public class DefaultRuntimeJob implements RuntimeJob {
 
     // Create injector and get program runner
     Injector injector = Guice.createInjector(
-        createModules(runtimeJobEnv, createCconf(runtimeJobEnv, programOpts),
+        createModules(runtimeJobEnv, createCconf(runtimeJobEnv),
             programRunId, programOpts));
     CConfiguration cConf = injector.getInstance(CConfiguration.class);
 
@@ -230,7 +220,6 @@ public class DefaultRuntimeJob implements RuntimeJob {
     logAppenderInitializer.initialize();
     SystemArguments.setLogLevel(programOpts.getUserArguments(), logAppenderInitializer);
 
-    ProxySelector oldProxySelector = ProxySelector.getDefault();
     RuntimeMonitors.setupMonitoring(injector, programOpts);
 
     Deque<Service> coreServices = createCoreServices(injector, systemArgs, cluster);
@@ -251,6 +240,7 @@ public class DefaultRuntimeJob implements RuntimeJob {
     ProgramStateWriter programStateWriter = injector.getInstance(ProgramStateWriter.class);
     CompletableFuture<ProgramController.State> programCompletion = new CompletableFuture<>();
     try {
+      verifyCoreServicesRunning(programId, coreServices);
       ProgramRunner programRunner = injector.getInstance(ProgramRunnerFactory.class)
           .create(programId.getType());
 
@@ -258,6 +248,10 @@ public class DefaultRuntimeJob implements RuntimeJob {
       try (Program program = createProgram(cConf, programRunner, programDescriptor, programOpts)) {
         ProgramController controller = programRunner.run(program, programOpts);
         controllerFuture.complete(controller);
+
+        controller.addListener(
+            new ProgramStateListener(programCompletion, programStateWriter,
+                programRunId), Threads.SAME_THREAD_EXECUTOR);
 
         monitorServicesHealth(programRunId, coreServices, programStateWriter,
             programCompletion, controller);
@@ -279,10 +273,6 @@ public class DefaultRuntimeJob implements RuntimeJob {
             controller.stop(timeout, TimeUnit.MILLISECONDS);
           }
         });
-
-        controller.addListener(
-            new ProgramStateListener(programCompletion, programStateWriter,
-                programRunId), Threads.SAME_THREAD_EXECUTOR);
 
         if (stopRequested) {
           controller.stop();
@@ -311,12 +301,13 @@ public class DefaultRuntimeJob implements RuntimeJob {
       throw t;
     } finally {
       stopCoreServices(coreServices, logAppenderInitializer);
-      ProxySelector.setDefault(oldProxySelector);
-      Authenticator.setDefault(null);
       runCompletedLatch.countDown();
     }
 
-    verifySuccessfulProgramCompletion(programId, runtimeClientService::getProgramCompletionDetails);
+    verifySuccessfulProgramCompletion(programId,
+        runtimeClientService::getProgramCompletionDetails,
+        runtimeClientService.state(),
+        runtimeClientService.getFailureCause());
   }
 
   @Override
@@ -340,8 +331,7 @@ public class DefaultRuntimeJob implements RuntimeJob {
    * by the {@link RuntimeJobEnvironment#getProperties()} will be set into the returned {@link
    * CConfiguration} instance.
    */
-  private CConfiguration createCconf(RuntimeJobEnvironment runtimeJobEnv,
-      ProgramOptions programOpts) throws IOException {
+  private CConfiguration createCconf(RuntimeJobEnvironment runtimeJobEnv) throws IOException {
     CConfiguration cConf = CConfiguration.create();
     cConf.clear();
     cConf.addResource(new File(DistributedProgramRunner.CDAP_CONF_FILE_NAME).toURI().toURL());
@@ -352,16 +342,6 @@ public class DefaultRuntimeJob implements RuntimeJob {
 
     String hostName = InetAddress.getLocalHost().getCanonicalHostName();
     cConf.set(Constants.Service.MASTER_SERVICES_BIND_ADDRESS, hostName);
-
-    // If using SSH for monitoring and if the service proxy password file exists,
-    // set the password into the cConf so that it can be used in the distributed jobs launched by this process.
-    if (SystemArguments.getRuntimeMonitorType(cConf, programOpts) == RuntimeMonitorType.SSH) {
-      Path serviceProxySecretFile = Paths.get(Constants.RuntimeMonitor.SERVICE_PROXY_PASSWORD_FILE);
-      if (Files.exists(serviceProxySecretFile)) {
-        cConf.set(Constants.RuntimeMonitor.SERVICE_PROXY_PASSWORD,
-            new String(Files.readAllBytes(serviceProxySecretFile), StandardCharsets.UTF_8));
-      }
-    }
 
     // Pass runtime token to distributed jobs
     Path tokenFile = Paths.get(Constants.Security.Authentication.RUNTIME_TOKEN_FILE);
@@ -439,6 +419,10 @@ public class DefaultRuntimeJob implements RuntimeJob {
       @Override
       protected void configure() {
         bind(ClusterMode.class).toInstance(ClusterMode.ISOLATED);
+        // Local TMS on the execution driver serves only the program running in this process.
+        bind(AccessEnforcer.class)
+            .annotatedWith(Names.named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER))
+            .to(NoOpAccessController.class).in(Scopes.SINGLETON);
 
         // Bindings from the environment for program runners
         bind(TwillRunner.class).annotatedWith(Constants.AppFabric.ProgramRunner.class)
@@ -506,10 +490,6 @@ public class DefaultRuntimeJob implements RuntimeJob {
         MetricsCollectionService.class);
     services.add(metricsCollectionService);
 
-    // Starts the traffic relay if monitoring is done through SSH tunnel
-    if (injector.getInstance(RuntimeMonitorType.class) == RuntimeMonitorType.SSH) {
-      services.add(injector.getInstance(TrafficRelayService.class));
-    }
     runtimeClientService = injector.getInstance(RuntimeClientService.class);
     services.add(runtimeClientService);
 
@@ -614,38 +594,75 @@ public class DefaultRuntimeJob implements RuntimeJob {
   }
 
   /**
-   * Failure of any core service can leave the program in an orphaned state One
-   * example is RuntimeClientService failure when CDAP instance is deleted In
+   * Failure of any core service can leave the program in an orphaned state. One
+   * example is RuntimeClientService failure when CDAP instance is deleted. In
    * such situations runtime job should be stopped to free up resources
-   * (CDAP-20216)
+   * (CDAP-20216).
    */
-  private void monitorServicesHealth(ProgramRunId programRunId,
+  @VisibleForTesting
+  void monitorServicesHealth(ProgramRunId programRunId,
       Deque<Service> services, ProgramStateWriter programStateWriter,
       CompletableFuture<State> programCompletion,
       ProgramController controller) {
 
     for (Service service : services) {
+      AtomicBoolean failureHandled = new AtomicBoolean(false);
       service.addListener(new ServiceListenerAdapter() {
         @Override
         public void failed(Service.State from, Throwable failure) {
-          LOG.error(
-              "Core service {} failed, prev state {}, terminating program run",
-              service, from, failure);
-          try {
-            LOG.error("Forcefully terminating program run {}", programRunId);
-            controller.kill();
-          } catch (Exception e) {
-            LOG.error("Error in terminating program run", e);
-            // Fallback in case controller could not be stopped
-            try {
-              programStateWriter.error(programRunId, failure);
-            } catch (Exception ex) {
-              LOG.error("Error in updating program state to error", ex);
-            }
-            programCompletion.completeExceptionally(failure);
+          if (failureHandled.compareAndSet(false, true)) {
+            handleCoreServiceFailure(programRunId, service, from, failure,
+                programStateWriter, programCompletion, controller);
           }
         }
       }, Threads.SAME_THREAD_EXECUTOR);
+      // Guava 13.0.1 silently ignores listeners added after a service already reached FAILED.
+      if (service.state() == Service.State.FAILED && failureHandled.compareAndSet(false, true)) {
+        Throwable failure = service instanceof RuntimeClientService
+            ? ((RuntimeClientService) service).getFailureCause() : null;
+        handleCoreServiceFailure(programRunId, service, Service.State.FAILED, failure,
+            programStateWriter, programCompletion, controller);
+      }
+    }
+  }
+
+  private void handleCoreServiceFailure(ProgramRunId programRunId, Service service,
+      Service.State from, @Nullable Throwable failure, ProgramStateWriter programStateWriter,
+      CompletableFuture<State> programCompletion, ProgramController controller) {
+    LOG.error(
+        "Core service {} failed, prev state {}, terminating program run",
+        service, from, failure);
+    try {
+      LOG.error("Forcefully terminating program run {}", programRunId);
+      controller.kill();
+    } catch (Exception e) {
+      LOG.error("Error in terminating program run", e);
+      Throwable cause = failure != null ? failure
+          : new IllegalStateException("Core service " + service + " failed", e);
+      // Fallback in case controller could not be stopped
+      try {
+        programStateWriter.error(programRunId, cause);
+      } catch (Exception ex) {
+        LOG.error("Error in updating program state to error", ex);
+      }
+      programCompletion.completeExceptionally(cause);
+    }
+  }
+
+  @VisibleForTesting
+  void verifyCoreServicesRunning(ProgramId programId, Deque<Service> services) {
+    for (Service service : services) {
+      if (service.state() == Service.State.FAILED) {
+        ProgramRunFailureException failure = new ProgramRunFailureException(
+            String.format("Program %s aborted because core service %s failed before program launch",
+                programId, service));
+        Throwable cause = service instanceof RuntimeClientService
+            ? ((RuntimeClientService) service).getFailureCause() : null;
+        if (cause != null) {
+          failure.initCause(cause);
+        }
+        throw failure;
+      }
     }
   }
 
@@ -690,70 +707,32 @@ public class DefaultRuntimeJob implements RuntimeJob {
   }
 
   void verifySuccessfulProgramCompletion(ProgramId programId,
-      Supplier<ProgramRunCompletionDetails> completionDetailsSupplier) {
-    final ProgramRunCompletionDetails completionInfo = completionDetailsSupplier.get();
+      Supplier<ProgramRunCompletionDetails> completionDetailsSupplier,
+      Service.State runtimeClientState,
+      @Nullable Throwable runtimeClientFailure) {
+    ProgramRunCompletionDetails completionInfo = completionDetailsSupplier.get();
+    boolean serviceFailed = runtimeClientState == Service.State.FAILED;
+    Throwable serviceFailure = serviceFailed ? runtimeClientFailure : null;
+    if (completionInfo != null && completionInfo.getEndStatus().isUnsuccessful()) {
+      ProgramRunFailureException failure = new ProgramRunFailureException(
+          String.format("Program %s finished with unsuccessful status %s",
+              programId, completionInfo.getEndStatus().name()));
+      if (serviceFailure != null) {
+        failure.initCause(serviceFailure);
+      }
+      throw failure;
+    }
+    if (serviceFailed) {
+      ProgramRunFailureException failure = new ProgramRunFailureException(
+          String.format("Program %s failed because runtime client service failed", programId));
+      if (serviceFailure != null) {
+        failure.initCause(serviceFailure);
+      }
+      throw failure;
+    }
     if (completionInfo == null) {
       LOG.warn(
           "RuntimeClientService returned null ProgramRunCompletionDetails even after program completion.");
-    } else if (completionInfo.getEndStatus().isUnsuccessful()) {
-      throw new ProgramRunFailureException(
-          String.format("Program %s finished with unsuccessful status %s",
-              programId, completionInfo.getEndStatus().name()));
-    }
-  }
-
-  /**
-   * A service wrapper around {@link TrafficRelayServer} for setting address
-   * configurations after starting the relay server.
-   */
-  private static final class TrafficRelayService extends AbstractIdleService {
-
-    private final CConfiguration cConf;
-    private final ProgramRunId programRunId;
-    private TrafficRelayServer relayServer;
-
-    @Inject
-    TrafficRelayService(CConfiguration cConf, ProgramRunId programRunId) {
-      this.cConf = cConf;
-      this.programRunId = programRunId;
-    }
-
-    @Override
-    protected void startUp() throws Exception {
-      // Bind the traffic relay on the host, not on the loopback interface. It needs to be accessible from all workers.
-      relayServer = new TrafficRelayServer(InetAddress.getLocalHost(), this::getTrafficRelayTarget);
-      Services.startAndWait(relayServer);
-
-      // Set the traffic relay service address to cConf. It will be used as the proxy address for all worker processes
-      Networks.setAddress(cConf, Constants.RuntimeMonitor.SERVICE_PROXY_ADDRESS,
-          ResolvingDiscoverable.resolve(relayServer.getBindAddress()));
-
-      LOG.info("Runtime traffic relay server started on {}", relayServer.getBindAddress());
-    }
-
-    @Override
-    protected void shutDown() {
-      Services.stopAndWait(relayServer);
-      getServiceProxyFile().delete();
-    }
-
-    @Nullable
-    private InetSocketAddress getTrafficRelayTarget() {
-      File serviceProxyFile = getServiceProxyFile();
-      try (Reader reader = Files.newBufferedReader(serviceProxyFile.toPath(),
-          StandardCharsets.UTF_8)) {
-        int port = GSON.fromJson(reader, ServiceSocksProxyInfo.class).getPort();
-        return port == 0 ? null : new InetSocketAddress(InetAddress.getLoopbackAddress(), port);
-      } catch (Exception e) {
-        OUTAGE_LOG.warn("Failed to open service proxy file {}",
-            serviceProxyFile, e);
-        return null;
-      }
-    }
-
-    private File getServiceProxyFile() {
-      return new File("/tmp", Constants.RuntimeMonitor.SERVICE_PROXY_FILE + "-"
-                              + programRunId.getRun() + ".json");
     }
   }
 

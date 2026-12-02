@@ -36,6 +36,7 @@ import io.cdap.cdap.AppWithWorkflow;
 import io.cdap.cdap.AppWithWorkflow.SampleWorkflow;
 import io.cdap.cdap.DummyAppWithTrackingTable;
 import io.cdap.cdap.SleepingWorkflowApp;
+import io.cdap.cdap.TrackingTableModule;
 import io.cdap.cdap.api.Config;
 import io.cdap.cdap.api.ProgramStatus;
 import io.cdap.cdap.api.app.ApplicationSpecification;
@@ -131,6 +132,8 @@ public class ProgramLifecycleHttpHandlerTest extends AppFabricTestBase {
   @BeforeClass
   public static void beforeClass() throws Throwable {
     cConf = createBasicCconf();
+    // the type of the datasets of the DummyAppWithTrackingTable is defined by an extension module
+    cConf.set(Constants.Dataset.Extensions.MODULES, TrackingTableModule.class.getName());
     initializeAndStartServices(cConf);
   }
 
@@ -1417,6 +1420,20 @@ public class ProgramLifecycleHttpHandlerTest extends AppFabricTestBase {
     response = addSchedule(TEST_NAMESPACE1, AppWithSchedule.NAME, scheduleName, nonExistingDetail);
     Assert.assertEquals(HttpResponseStatus.NOT_FOUND.code(), response.getResponseCode());
 
+    // adding a schedule with invalid cron expressions should fail with 400 Bad Request
+    for (String invalidCron : Arrays.asList("65/60 * * * *", "0 0 *", "65 * * * *")) {
+      ScheduleDetail invalidCronDetail =
+        new ScheduleDetail(TEST_NAMESPACE1, AppWithSchedule.NAME, scheduleName, description,
+                           programInfo, properties, new ProtoTrigger.TimeTrigger(invalidCron),
+                           Collections.emptyList(), Schedulers.JOB_QUEUE_TIMEOUT_MILLIS, null, null);
+      response = addSchedule(TEST_NAMESPACE1, AppWithSchedule.NAME, scheduleName, invalidCronDetail);
+      Assert.assertEquals(HttpResponseStatus.BAD_REQUEST.code(), response.getResponseCode());
+      Assert.assertTrue(
+        "Expected response body to mention invalid cron expression '" + invalidCron + "', got: "
+          + response.getResponseBodyAsString(),
+        response.getResponseBodyAsString().contains(invalidCron));
+    }
+
     // test adding a schedule
     response = addSchedule(TEST_NAMESPACE1, AppWithSchedule.NAME, scheduleName, timeDetail);
     Assert.assertEquals(HttpResponseStatus.OK.code(), response.getResponseCode());
@@ -1524,6 +1541,13 @@ public class ProgramLifecycleHttpHandlerTest extends AppFabricTestBase {
     response = updateSchedule(TEST_NAMESPACE1, AppWithSchedule.NAME,
                               "NonExistingSchedule", nonExistingSchedule);
     Assert.assertEquals(HttpResponseStatus.NOT_FOUND.code(), response.getResponseCode());
+
+    // trying to update a schedule with an invalid cron expression should fail with 400 Bad Request
+    ScheduleDetail invalidCronUpdate = new ScheduleDetail(AppWithSchedule.SCHEDULE, "updatedDescription", null, null,
+                                                          new ProtoTrigger.TimeTrigger("65/60 * * * *"), null, null);
+    response = updateSchedule(TEST_NAMESPACE1, AppWithSchedule.NAME, AppWithSchedule.SCHEDULE, invalidCronUpdate);
+    Assert.assertEquals(HttpResponseStatus.BAD_REQUEST.code(), response.getResponseCode());
+    Assert.assertTrue(response.getResponseBodyAsString().contains("65/60 * * * *"));
 
     // should be able to update an existing schedule with a valid new time schedule
     response = updateSchedule(TEST_NAMESPACE1, AppWithSchedule.NAME, AppWithSchedule.SCHEDULE,

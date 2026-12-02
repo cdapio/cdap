@@ -19,6 +19,7 @@ package io.cdap.cdap.internal.app.runtime;
 import ch.qos.logback.classic.Level;
 import com.google.common.collect.ImmutableMap;
 import io.cdap.cdap.api.Resources;
+import io.cdap.cdap.app.runtime.ProgramOptions;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.service.RetryStrategy;
@@ -28,6 +29,8 @@ import io.cdap.cdap.proto.id.ApplicationId;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.ProfileId;
 import io.cdap.cdap.proto.id.ProgramId;
+import io.cdap.cdap.runtime.spi.RuntimeMonitorType;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -214,5 +217,176 @@ public class SystemArgumentsTest {
     expected = NamespaceId.DEFAULT.profile("MyProfile");
     args.put("system.profile.name", expected.getScopedName());
     Assert.assertEquals(expected, SystemArguments.getProfileIdFromArgs(NamespaceId.DEFAULT, args).get());
+  }
+
+  @Test
+  public void testGetRuntimeMonitorType() {
+    ProgramId programId = NamespaceId.DEFAULT.app("a").workflow("wf");
+    CConfiguration cConf = CConfiguration.create();
+
+    // Defaults to URL even when MONITOR_URL is not set
+    ProgramOptions defaultOpts = new SimpleProgramOptions(programId,
+        new BasicArguments(Collections.singletonMap(SystemArguments.PROFILE_PROVISIONER, "gcp-dataproc")),
+        new BasicArguments(Collections.emptyMap()));
+    Assert.assertEquals(RuntimeMonitorType.URL,
+        SystemArguments.getRuntimeMonitorType(cConf, defaultOpts));
+
+    // Missing provisioner skips cConf lookup (does not read "...null") and defaults to URL
+    cConf.set(Constants.RuntimeMonitor.MONITOR_TYPE_PREFIX + "null", "ssh");
+    ProgramOptions noProvisionerOpts = new SimpleProgramOptions(programId,
+        new BasicArguments(Collections.emptyMap()),
+        new BasicArguments(Collections.emptyMap()));
+    Assert.assertEquals(RuntimeMonitorType.URL,
+        SystemArguments.getRuntimeMonitorType(cConf, noProvisionerOpts));
+
+    // Provisioner-specific config is honored (including explicit SSH so callers can reject it)
+    cConf.set(Constants.RuntimeMonitor.MONITOR_TYPE_PREFIX + "gcp-dataproc", " ssh ");
+    Assert.assertEquals(RuntimeMonitorType.SSH,
+        SystemArguments.getRuntimeMonitorType(cConf, defaultOpts));
+
+    // Blank user argument falls back to cConf rather than throwing IllegalArgumentException
+    ProgramOptions blankUserArgOpts = new SimpleProgramOptions(programId,
+        new BasicArguments(Collections.singletonMap(SystemArguments.PROFILE_PROVISIONER, "gcp-dataproc")),
+        new BasicArguments(Collections.singletonMap(SystemArguments.RUNTIME_MONITOR_TYPE, "   ")));
+    Assert.assertEquals(RuntimeMonitorType.SSH,
+        SystemArguments.getRuntimeMonitorType(cConf, blankUserArgOpts));
+
+    // User argument overrides cConf (both URL over SSH and SSH over URL)
+    ProgramOptions userOverrideOpts = new SimpleProgramOptions(programId,
+        new BasicArguments(Collections.singletonMap(SystemArguments.PROFILE_PROVISIONER, "gcp-dataproc")),
+        new BasicArguments(Collections.singletonMap(SystemArguments.RUNTIME_MONITOR_TYPE, " url ")));
+    Assert.assertEquals(RuntimeMonitorType.URL,
+        SystemArguments.getRuntimeMonitorType(cConf, userOverrideOpts));
+
+    cConf.set(Constants.RuntimeMonitor.MONITOR_TYPE_PREFIX + "gcp-dataproc", "url");
+    ProgramOptions userSshOpts = new SimpleProgramOptions(programId,
+        new BasicArguments(Collections.singletonMap(SystemArguments.PROFILE_PROVISIONER, "gcp-dataproc")),
+        new BasicArguments(Collections.singletonMap(SystemArguments.RUNTIME_MONITOR_TYPE, "ssh")));
+    Assert.assertEquals(RuntimeMonitorType.SSH,
+        SystemArguments.getRuntimeMonitorType(cConf, userSshOpts));
+
+    // Invalid monitor type throws IllegalArgumentException instead of falling back to SSH
+    ProgramOptions invalidOpts = new SimpleProgramOptions(programId,
+        new BasicArguments(Collections.emptyMap()),
+        new BasicArguments(Collections.singletonMap(SystemArguments.RUNTIME_MONITOR_TYPE, "invalid")));
+    Assert.assertThrows(IllegalArgumentException.class,
+        () -> SystemArguments.getRuntimeMonitorType(cConf, invalidOpts));
+  }
+
+  @Test
+  public void testResolveScopedUserArguments() {
+    ProgramId workflowId = NamespaceId.DEFAULT.app("myApp").workflow("myWf");
+    Map<String, String> systemArgs = Collections.singletonMap(Constants.CLUSTER_NAME, "c1");
+    Map<String, String> userArgs = ImmutableMap.<String, String>builder()
+        .put("k", "unscoped")
+        .put("cluster.c1.k", "fromCluster")
+        .put("cluster.other.k", "otherCluster")
+        .put("app.myApp.k", "fromApp")
+        .put("app.otherApp.k", "otherApp")
+        .put("workflow.myWf.k", "fromWorkflow")
+        .put("workflow.otherWf.k", "otherWorkflow")
+        .put("clusterVsApp", "unscoped")
+        .put("cluster.c1.clusterVsApp", "fromCluster")
+        .put("app.myApp.clusterVsApp", "fromApp")
+        .put("cluster.c1.app.myApp.workflow.myWf.chained", "chainedVal")
+        .put("clusterOnly", "baseCluster")
+        .put("cluster.c1.clusterOnly", "clusterOverride")
+        .put("appOnly", "baseApp")
+        .put("app.myApp.appOnly", "appOverride")
+        .put("wildWf", "baseWild")
+        .put("workflow.*.wildWf", "wildWfOverride")
+        .build();
+
+    Map<String, String> resolved =
+        SystemArguments.resolveScopedUserArguments(workflowId, systemArgs, userArgs);
+    Assert.assertEquals("fromWorkflow", resolved.get("k"));
+    Assert.assertEquals("fromApp", resolved.get("clusterVsApp"));
+    Assert.assertEquals("chainedVal", resolved.get("chained"));
+    Assert.assertEquals("clusterOverride", resolved.get("clusterOnly"));
+    Assert.assertEquals("appOverride", resolved.get("appOnly"));
+    Assert.assertEquals("wildWfOverride", resolved.get("wildWf"));
+
+    // Empty, absent, or null systemArgs skips cluster scope resolution without throwing
+    for (Map<String, String> noClusterSysArgs : Arrays.<Map<String, String>>asList(
+        Collections.singletonMap(Constants.CLUSTER_NAME, ""),
+        Collections.emptyMap(),
+        null)) {
+      Map<String, String> noClusterResolved =
+          SystemArguments.resolveScopedUserArguments(workflowId, noClusterSysArgs, userArgs);
+      Assert.assertEquals("baseCluster", noClusterResolved.get("clusterOnly"));
+      Assert.assertEquals("appOverride", noClusterResolved.get("appOnly"));
+      Assert.assertEquals("fromWorkflow", noClusterResolved.get("k"));
+    }
+
+    // Non-workflow program type resolves its own scope prefix (spark.<name>.)
+    ProgramId sparkId = NamespaceId.DEFAULT.app("myApp").spark("mySpark");
+    Map<String, String> sparkResolved = SystemArguments.resolveScopedUserArguments(
+        sparkId, Collections.emptyMap(),
+        ImmutableMap.of("p", "base", "spark.mySpark.p", "fromSpark", "workflow.mySpark.p", "wrong"));
+    Assert.assertEquals("fromSpark", sparkResolved.get("p"));
+  }
+
+  @Test
+  public void testUsesRuntimeToken() {
+    ProgramId workflowId = NamespaceId.DEFAULT.app("myApp").workflow("myWf");
+    CConfiguration cConf = CConfiguration.create();
+    cConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
+    cConf.set(Constants.RuntimeMonitor.MONITOR_URL, "https://monitor.example.com");
+    cConf.set(Constants.RuntimeMonitor.MONITOR_TYPE_PREFIX + "dataproc",
+        RuntimeMonitorType.URL.name());
+
+    Map<String, String> scopedSysArgs = ImmutableMap.of(
+        SystemArguments.PROFILE_PROVISIONER, "dataproc",
+        ProgramOptionConstants.RUNTIME_SCOPES, "{}");
+    ProgramOptions urlOptions = new SimpleProgramOptions(
+        workflowId, new BasicArguments(scopedSysArgs), new BasicArguments());
+
+    // Internal auth on + scopes present + URL monitor type -> true
+    Assert.assertTrue(SystemArguments.usesRuntimeToken(cConf, urlOptions));
+
+    // Internal auth off -> false
+    CConfiguration noInternalAuth = CConfiguration.copy(cConf);
+    noInternalAuth.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, false);
+    Assert.assertFalse(SystemArguments.usesRuntimeToken(noInternalAuth, urlOptions));
+
+    // Missing scopes -> false
+    ProgramOptions noScopes = new SimpleProgramOptions(
+        workflowId,
+        new BasicArguments(Collections.singletonMap(
+            SystemArguments.PROFILE_PROVISIONER, "dataproc")),
+        new BasicArguments());
+    Assert.assertFalse(SystemArguments.usesRuntimeToken(cConf, noScopes));
+
+    // RUNTIME_SCOPES in user args (not system args) -> false
+    ProgramOptions userArgScopes = new SimpleProgramOptions(
+        workflowId,
+        new BasicArguments(Collections.singletonMap(
+            SystemArguments.PROFILE_PROVISIONER, "dataproc")),
+        new BasicArguments(Collections.singletonMap(
+            ProgramOptionConstants.RUNTIME_SCOPES, "{}")));
+    Assert.assertFalse(SystemArguments.usesRuntimeToken(cConf, userArgScopes));
+
+    // Explicit SSH in user args or operator config -> false
+    ProgramOptions userArgSsh = new SimpleProgramOptions(
+        workflowId,
+        new BasicArguments(scopedSysArgs),
+        new BasicArguments(Collections.singletonMap(
+            SystemArguments.RUNTIME_MONITOR_TYPE, RuntimeMonitorType.SSH.name())));
+    Assert.assertFalse(SystemArguments.usesRuntimeToken(cConf, userArgSsh));
+
+    CConfiguration sshOperatorConf = CConfiguration.copy(cConf);
+    sshOperatorConf.set(Constants.RuntimeMonitor.MONITOR_TYPE_PREFIX + "dataproc",
+        RuntimeMonitorType.SSH.name());
+    Assert.assertFalse(SystemArguments.usesRuntimeToken(sshOperatorConf, urlOptions));
+
+    // Unset monitor type defaults to URL -> true
+    CConfiguration unsetMonitorTypeConf = CConfiguration.copy(cConf);
+    unsetMonitorTypeConf.unset(Constants.RuntimeMonitor.MONITOR_TYPE_PREFIX + "dataproc");
+    Assert.assertTrue(SystemArguments.usesRuntimeToken(unsetMonitorTypeConf, urlOptions));
+
+    // Invalid monitor type returns false without throwing
+    CConfiguration invalidOperatorConf = CConfiguration.copy(cConf);
+    invalidOperatorConf.set(Constants.RuntimeMonitor.MONITOR_TYPE_PREFIX + "dataproc", "BOGUS");
+    Assert.assertFalse(SystemArguments.usesRuntimeToken(invalidOperatorConf, urlOptions));
   }
 }

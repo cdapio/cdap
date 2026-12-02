@@ -21,6 +21,7 @@ import com.google.common.base.Joiner;
 import com.google.common.base.MoreObjects;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
 import com.google.gson.JsonSyntaxException;
 import com.google.gson.reflect.TypeToken;
 import com.google.inject.Inject;
@@ -665,9 +666,9 @@ public class ProgramScheduleHttpHandler extends AbstractAppFabricHttpHandler {
     ScheduleDetail scheduleDetail;
     try {
       scheduleDetail = ProgramHandlerUtil.fromJson(json, ScheduleDetail.class);
-    } catch (JsonSyntaxException e) {
+    } catch (JsonParseException | IllegalArgumentException e) {
       throw new BadRequestException(
-          "Error parsing request body as a schedule specification: " + e.getMessage());
+          "Error parsing request body as a schedule specification: " + e.getMessage(), e);
     }
 
     // If the schedule name is present in the request body, it should match the name in path params

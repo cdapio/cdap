@@ -54,12 +54,19 @@ public class MacroParser {
   private final boolean skipInvalid;
   private final Set<String> functionWhitelist;
   private final Set<String> doNotSkipInvalidMacroForFunctions;
+  @Nullable
+  private final EvaluationBudget budget;
 
   public MacroParser(MacroEvaluator macroEvaluator) {
     this(macroEvaluator, MacroParserOptions.DEFAULT);
   }
 
   public MacroParser(MacroEvaluator macroEvaluator, MacroParserOptions options) {
+    this(macroEvaluator, options, null);
+  }
+
+  MacroParser(MacroEvaluator macroEvaluator, MacroParserOptions options,
+      @Nullable EvaluationBudget budget) {
     this.macroEvaluator = macroEvaluator;
     this.escapingEnabled = options.isEscapingEnabled();
     this.lookupsEnabled = options.shouldEvaluateLookups();
@@ -67,6 +74,7 @@ public class MacroParser {
     this.functionWhitelist = options.getFunctionWhitelist();
     this.skipInvalid = options.shouldSkipInvalid();
     this.doNotSkipInvalidMacroForFunctions = options.getDoNotSkipInvalidMacroForFunctions();
+    this.budget = budget;
   }
 
   /**
@@ -82,7 +90,9 @@ public class MacroParser {
       return null;
     }
     // final string should have escapes that are not directly embedded in macro syntax replaced
-    return replaceEscapedSyntax(parse(str, 0, false).value);
+    long maxAllowedLength = budget == null
+        ? Long.MAX_VALUE : (long) str.length() + budget.maxExpandedGrowth;
+    return replaceEscapedSyntax(parse(str, 0, maxAllowedLength, false).value);
   }
 
   /**
@@ -91,12 +101,13 @@ public class MacroParser {
    *
    * @param str the raw string containing macro syntax
    * @param depth the current depth of expansion
+   * @param maxAllowedLength maximum permitted length of any expanded string
    * @param insideEnclosingMacro whether this parse invocation is expanding a macro nested inside an
    *     enclosing {@code ${...}} expression
    * @return the parsed string and whether it contains a value from a sensitive macro function
    */
-  private ParseResult parse(String str, int depth, boolean insideEnclosingMacro)
-      throws InvalidMacroException {
+  private ParseResult parse(String str, int depth, long maxAllowedLength,
+      boolean insideEnclosingMacro) throws InvalidMacroException {
     if (depth > MAX_SUBSTITUTION_DEPTH) {
       // Omit str because depth > 0 implies macro values have already been substituted into it.
       throw new InvalidMacroException(
@@ -118,16 +129,32 @@ public class MacroParser {
         throw new InvalidMacroException(
             String.format("Unable to substitute macro in string %s.", str));
       }
-      String left = str.substring(0, macroPosition.startIndex);
-      String right = str.substring(macroPosition.endIndex + 1);
+      if (budget != null) {
+        budget.consumeSubstitution();
+        if (macroPosition.substitution.length() > maxAllowedLength) {
+          throw new BudgetExceededException(
+              "Macro substitution exceeded maximum allowed length of " + maxAllowedLength);
+        }
+      }
       String middle = macroPosition.substitution;
       boolean middleSensitive = macroPosition.sensitive;
       if (macroPosition.evaluateRecursively) {
         boolean nested = insideEnclosingMacro || hasEnclosingMacro(str, macroPosition.startIndex);
-        ParseResult inner = parse(macroPosition.substitution, depth + 1, nested);
+        ParseResult inner = parse(macroPosition.substitution, depth + 1, maxAllowedLength, nested);
         middle = inner.value;
         middleSensitive |= inner.sensitive;
       }
+      if (budget != null) {
+        long resultingLength = (long) macroPosition.startIndex + middle.length()
+            + (str.length() - macroPosition.endIndex - 1);
+        if (resultingLength > maxAllowedLength) {
+          throw new BudgetExceededException(
+              "Macro expansion exceeded maximum allowed length of " + maxAllowedLength);
+        }
+        budget.consumeCharsCopied(resultingLength);
+      }
+      String left = str.substring(0, macroPosition.startIndex);
+      String right = str.substring(macroPosition.endIndex + 1);
       str = left + middle + right;
       updateSpans(spans, macroPosition, middle.length(), middleSensitive);
       sensitive |= middleSensitive;
@@ -348,7 +375,9 @@ public class MacroParser {
             evaluated.put(key, null);
             return;
           }
-          ParseResult result = parse(val, depth + 1, isNested);
+          long valMaxAllowedLength = budget == null
+              ? Long.MAX_VALUE : (long) val.length() + budget.maxExpandedGrowth;
+          ParseResult result = parse(val, depth + 1, valMaxAllowedLength, isNested);
           mapSensitive[0] |= result.sensitive;
           evaluated.put(key, replaceEscapedSyntax(result.value));
         });
@@ -501,7 +530,7 @@ public class MacroParser {
   private int getStartIndex(String str, int pos) {
     int startIndex = str.lastIndexOf("${", pos);
     while (isEscaped(startIndex, str)) {
-      startIndex = str.substring(0, startIndex - 1).lastIndexOf("${");
+      startIndex = startIndex < 3 ? -1 : str.lastIndexOf("${", startIndex - 3);
     }
     return startIndex;
   }
@@ -564,6 +593,43 @@ public class MacroParser {
   private static final class SensitiveMacroException extends InvalidMacroException {
 
     private SensitiveMacroException(String message) {
+      super(message);
+    }
+  }
+
+  static final class EvaluationBudget {
+
+    private final int maxSubstitutions;
+    private final int maxExpandedGrowth;
+    private final long maxTotalCharsCopied;
+    private int substitutions;
+    private long totalCharsCopied;
+
+    EvaluationBudget(int maxSubstitutions, int maxExpandedGrowth, long maxTotalCharsCopied) {
+      this.maxSubstitutions = maxSubstitutions;
+      this.maxExpandedGrowth = maxExpandedGrowth;
+      this.maxTotalCharsCopied = maxTotalCharsCopied;
+    }
+
+    void consumeSubstitution() {
+      if (++substitutions > maxSubstitutions) {
+        throw new BudgetExceededException(
+            "Macro evaluation exceeded maximum of " + maxSubstitutions + " substitutions");
+      }
+    }
+
+    void consumeCharsCopied(long chars) {
+      totalCharsCopied += chars;
+      if (totalCharsCopied > maxTotalCharsCopied) {
+        throw new BudgetExceededException(
+            "Macro evaluation exceeded maximum of " + maxTotalCharsCopied + " copied characters");
+      }
+    }
+  }
+
+  static final class BudgetExceededException extends RuntimeException {
+
+    BudgetExceededException(String message) {
       super(message);
     }
   }
