@@ -16,7 +16,6 @@
 
 package io.cdap.cdap.common.internal.remote;
 
-import com.google.common.base.Preconditions;
 import com.google.common.io.ByteStreams;
 import com.google.common.net.HttpHeaders;
 import com.google.gson.Gson;
@@ -123,12 +122,11 @@ public class RemoteTaskExecutor {
       this.isWorkerEncryptionRequired = false;
     }
 
-    // Cap the connect timeout so a hung connect to the manager fails quickly, and force
-    // fixed-length streaming (threshold 0) so HttpURLConnection never silently resends a POST
-    // after a post-send socket reset (sun.net.http.retryPost).
+    // On the manager path, force fixed-length streaming (threshold 0) so HttpURLConnection never
+    // silently resends a POST after a post-send socket reset (sun.net.http.retryPost).
     HttpRequestConfig clientConfig = taskWorkerManagerEnabled
-        ? managerHttpRequestConfig(httpRequestConfig,
-            cConf.getInt(Constants.TaskWorkerManager.CLIENT_CONNECT_TIMEOUT_MS))
+        ? new HttpRequestConfig(httpRequestConfig.getConnectTimeout(),
+            httpRequestConfig.getReadTimeout(), httpRequestConfig.isVerifySSLCert(), 0)
         : httpRequestConfig;
     this.remoteClient = remoteClientFactory.createRemoteClient(serviceName, clientConfig,
         Constants.Gateway.INTERNAL_API_VERSION_3);
@@ -242,24 +240,6 @@ public class RemoteTaskExecutor {
       }
       throw e;
     }
-  }
-
-  /**
-   * Returns {@code config} with its connect timeout capped to {@code maxConnectTimeoutMs} and
-   * fixed-length streaming enabled ({@code fixedLengthStreamingThreshold = 0}) so
-   * {@link HttpURLConnection} never silently resends a POST on a post-send connection reset.
-   * A connect timeout of 0 means "wait forever", so it is capped too.
-   */
-  private static HttpRequestConfig managerHttpRequestConfig(HttpRequestConfig config,
-      int maxConnectTimeoutMs) {
-    Preconditions.checkArgument(maxConnectTimeoutMs > 0, "%s must be positive, got %s",
-        Constants.TaskWorkerManager.CLIENT_CONNECT_TIMEOUT_MS, maxConnectTimeoutMs);
-    int connectTimeout = config.getConnectTimeout();
-    int effectiveConnectTimeout =
-        (connectTimeout > 0 && connectTimeout <= maxConnectTimeoutMs)
-            ? connectTimeout : maxConnectTimeoutMs;
-    return new HttpRequestConfig(effectiveConnectTimeout, config.getReadTimeout(),
-        config.isVerifySSLCert(), 0);
   }
 
   /**

@@ -69,7 +69,6 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
-import org.mockito.Mockito;
 
 /**
  * Tests {@link RemoteTaskExecutor} routing with the task worker manager. The stub worker is registered
@@ -611,68 +610,6 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
     Assert.assertSame(original, SecurityRequestContext.getUserCredential());
   }
 
-  @Test
-  public void testManagerConnectTimeoutIsCappedOnlyWhenManagerEnabled() throws Exception {
-    register(Constants.Service.TASK_WORKER_MANAGER);
-    register(Constants.Service.TASK_WORKER);
-    HttpRequestConfig callerConfig = new HttpRequestConfig(60000, 120000, false, 1024);
-
-    CConfiguration managerConf = managerEnabledConf();
-    managerConf.setInt(Constants.TaskWorkerManager.CLIENT_CONNECT_TIMEOUT_MS, 5000);
-    List<HttpRequestConfig> managerConfigs = new ArrayList<>();
-    new RemoteTaskExecutor(managerConf, new NoOpMetricsCollectionService(),
-        recordingClientFactory(managerConf, managerConfigs),
-        RemoteTaskExecutor.Type.TASK_WORKER, callerConfig, mockAeadCipher);
-    HttpRequestConfig capped = managerConfigs.get(0);
-    Assert.assertEquals(5000, capped.getConnectTimeout());
-    Assert.assertEquals(120000, capped.getReadTimeout());
-    Assert.assertEquals(0, capped.getFixedLengthStreamingThreshold());
-
-    CConfiguration directConf = managerEnabledConf();
-    directConf.setBoolean(featureFlagKey(), false);
-    List<HttpRequestConfig> directConfigs = new ArrayList<>();
-    new RemoteTaskExecutor(directConf, new NoOpMetricsCollectionService(),
-        recordingClientFactory(directConf, directConfigs),
-        RemoteTaskExecutor.Type.TASK_WORKER, callerConfig, mockAeadCipher);
-    Assert.assertSame(callerConfig, directConfigs.get(0));
-
-    // A caller connect timeout already at or below the cap stays untouched, while streaming
-    // threshold is still forced to 0 on the manager path.
-    HttpRequestConfig shortConfig = new HttpRequestConfig(2000, 120000, true, 512);
-    List<HttpRequestConfig> shortConfigs = new ArrayList<>();
-    new RemoteTaskExecutor(managerConf, new NoOpMetricsCollectionService(),
-        recordingClientFactory(managerConf, shortConfigs),
-        RemoteTaskExecutor.Type.TASK_WORKER, shortConfig, mockAeadCipher);
-    HttpRequestConfig shortResult = shortConfigs.get(0);
-    Assert.assertEquals(2000, shortResult.getConnectTimeout());
-    Assert.assertEquals(120000, shortResult.getReadTimeout());
-    Assert.assertTrue(shortResult.isVerifySSLCert());
-    Assert.assertEquals(0, shortResult.getFixedLengthStreamingThreshold());
-
-    // 0 means wait forever, so it is capped as well.
-    HttpRequestConfig unboundedConfig = new HttpRequestConfig(0, 120000, true, 512);
-    List<HttpRequestConfig> unboundedConfigs = new ArrayList<>();
-    new RemoteTaskExecutor(managerConf, new NoOpMetricsCollectionService(),
-        recordingClientFactory(managerConf, unboundedConfigs),
-        RemoteTaskExecutor.Type.TASK_WORKER, unboundedConfig, mockAeadCipher);
-    Assert.assertEquals(5000, unboundedConfigs.get(0).getConnectTimeout());
-
-    // Non-positive cap values are rejected up front.
-    for (int invalidCap : new int[]{0, -1}) {
-      CConfiguration invalidConf = managerEnabledConf();
-      invalidConf.setInt(Constants.TaskWorkerManager.CLIENT_CONNECT_TIMEOUT_MS, invalidCap);
-      try {
-        new RemoteTaskExecutor(invalidConf, new NoOpMetricsCollectionService(),
-            recordingClientFactory(invalidConf, new ArrayList<>()),
-            RemoteTaskExecutor.Type.TASK_WORKER, callerConfig, mockAeadCipher);
-        Assert.fail("Expected IllegalArgumentException for connect timeout cap " + invalidCap);
-      } catch (IllegalArgumentException expected) {
-        Assert.assertTrue(expected.getMessage().contains(
-            Constants.TaskWorkerManager.CLIENT_CONNECT_TIMEOUT_MS));
-      }
-    }
-  }
-
   /** Asserts the executor talks to {@code task.worker}, not {@code task.worker.manager}. */
   private void assertTargetsTaskWorkerOnly(CConfiguration cConf) throws Exception {
     register(Constants.Service.TASK_WORKER);
@@ -733,18 +670,6 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
       RemoteClientFactory clientFactory) {
     return new RemoteTaskExecutor(cConf, new NoOpMetricsCollectionService(), clientFactory,
         RemoteTaskExecutor.Type.TASK_WORKER, aeadCipher);
-  }
-
-  /** A client factory that records the {@link HttpRequestConfig} of each client it creates. */
-  private RemoteClientFactory recordingClientFactory(CConfiguration cConf,
-      List<HttpRequestConfig> configs) {
-    RemoteClientFactory factory = Mockito.spy(newClientFactory(cConf));
-    Mockito.doAnswer(createCall -> {
-      configs.add(createCall.getArgument(1));
-      return createCall.callRealMethod();
-    }).when(factory).createRemoteClient(Mockito.anyString(), Mockito.any(HttpRequestConfig.class),
-        Mockito.anyString());
-    return factory;
   }
 
   private void register(String serviceName) {
