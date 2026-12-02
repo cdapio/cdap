@@ -845,7 +845,9 @@ public class TaskWorkerConcurrencyModeTest {
     handler.run(runRequest(), second);
     Assert.assertEquals("TERMINATING", sentContentHeaders(second)
         .get(Constants.TaskWorkerManager.HEADER_TASK_WORKER_STATUS));
-    Assert.assertEquals(Collections.singletonList("com.example.SomeTask"), stopped);
+    // A leased worker completes the task off the calling thread, so the stop follows shortly.
+    awaitUntil(() -> stopped.equals(Collections.singletonList("com.example.SomeTask")),
+        "Expected stop at kill count");
   }
 
   @Test

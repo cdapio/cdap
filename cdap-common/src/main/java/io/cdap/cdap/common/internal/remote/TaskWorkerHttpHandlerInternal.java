@@ -182,7 +182,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
           // Release the lease before this task gives up its slot. While the slot is held,
           // runningRequestCount stays above zero, so no other thread can stop the worker until the
           // credential wipe has finished.
-          String namespace = taskDetails.getNamespace();
+          String namespace = getTaskNamespace(taskDetails.getRequest());
           if (namespace != null) {
             stickyLeaseManager.releaseTask(new NamespaceId(namespace));
           }
@@ -289,7 +289,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
           request.content().toString(StandardCharsets.UTF_8),
           RunnableTaskRequest.class);
       runnableTaskContext = new RunnableTaskContext(runnableTaskRequest);
-      namespaceId = new NamespaceId(TaskDetails.getNamespace(runnableTaskRequest));
+      namespaceId = new NamespaceId(getTaskNamespace(runnableTaskRequest));
     } catch (Exception ex) {
       LOG.error("Failed to run task {}",
           request.content().toString(StandardCharsets.UTF_8), ex);
@@ -333,7 +333,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
           request.content().toString(StandardCharsets.UTF_8),
           RunnableTaskRequest.class);
       runnableTaskContext = new RunnableTaskContext(runnableTaskRequest);
-      NamespaceId namespaceId = new NamespaceId(TaskDetails.getNamespace(runnableTaskRequest));
+      NamespaceId namespaceId = new NamespaceId(getTaskNamespace(runnableTaskRequest));
       // StickyLeaseManager checks mustRestart atomically inside its short monitor before
       // transitioning to PROVISIONING/ACTIVE, while running sidecar HTTP I/O outside the lock.
       status = stickyLeaseManager.admitTask(namespaceId);
@@ -598,6 +598,19 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       taskDeadlineSeconds = duration;
     }
     return taskDeadlineSeconds;
+  }
+
+  /** Returns the namespace the task runs as, or null if there is no request. */
+  @Nullable
+  private static String getTaskNamespace(@Nullable RunnableTaskRequest request) {
+    if (request == null) {
+      return null;
+    }
+    if (request.getParam() != null && request.getParam().getEmbeddedTaskRequest() != null) {
+      // System app tasks carry the real namespace on the embedded request.
+      return request.getParam().getEmbeddedTaskRequest().getNamespace();
+    }
+    return request.getNamespace();
   }
 
   /**
