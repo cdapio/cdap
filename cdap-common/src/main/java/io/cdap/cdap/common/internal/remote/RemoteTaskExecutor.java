@@ -195,18 +195,14 @@ public class RemoteTaskExecutor {
             try {
               basicThrowable = GSON.fromJson(responseBody, BasicThrowable.class);
             } catch (JsonSyntaxException ignored) {
-              // Non-JSON error body from a proxy or Netty; surface as ServiceException below.
+              // Not a task error, such as a plain-text body; reported as ServiceException below.
             }
-            if (basicThrowable == null || basicThrowable.getClassName() == null
-                || basicThrowable.getStackTraces() == null) {
-              String message = responseBody == null || responseBody.isEmpty()
-                  ? String.format("Request for %s failed with status %d",
-                      runnableTaskRequest.getClassName(), httpResponse.getResponseCode())
-                  : String.format("Request for %s failed with status %d: %s",
+            if (basicThrowable == null || basicThrowable.getClassName() == null) {
+              throw new ServiceException(
+                  String.format("Request for %s failed with status %d: %s",
                       runnableTaskRequest.getClassName(), httpResponse.getResponseCode(),
-                      responseBody);
-              throw new ServiceException(message, null,
-                  HttpResponseStatus.valueOf(httpResponse.getResponseCode()));
+                      responseBody),
+                  null, HttpResponseStatus.valueOf(httpResponse.getResponseCode()));
             }
             throw RemoteExecutionException.fromBasicThrowable(basicThrowable);
           }
