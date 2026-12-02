@@ -19,7 +19,9 @@ package org.slf4j.impl;
 import ch.qos.logback.classic.LoggerContext;
 import org.junit.Assert;
 import org.junit.Test;
+import org.slf4j.ILoggerFactory;
 import org.slf4j.LoggerFactory;
+import org.slf4j.helpers.NOPLoggerFactory;
 
 /**
  * Unit tests for the {@link StaticLoggerBinder} compatibility shim.
@@ -32,6 +34,28 @@ public class StaticLoggerBinderTest {
     Assert.assertNotNull(binder);
     Assert.assertSame(LoggerFactory.getILoggerFactory(), binder.getLoggerFactory());
     Assert.assertTrue(binder.getLoggerFactory() instanceof LoggerContext);
+    Assert.assertEquals(LoggerContext.class.getName(), binder.getLoggerFactoryClassStr());
+  }
+
+  @Test
+  public void testReentrancyReturnsNopLoggerFactory() {
+    StaticLoggerBinder binder = StaticLoggerBinder.getSingleton();
+    // Simulate SLF4J 1.7 LoggerFactory.getILoggerFactory() calling back into StaticLoggerBinder.
+    ILoggerFactory factory = binder.getLoggerFactory(binder::getLoggerFactory);
+    Assert.assertTrue(factory instanceof NOPLoggerFactory);
+    // Subsequent calls under SLF4J 2.x must still resolve the active LoggerContext.
+    Assert.assertSame(LoggerFactory.getILoggerFactory(), binder.getLoggerFactory());
+  }
+
+  @Test
+  public void testReentrancyInClassStrReturnsNopFactoryName() {
+    StaticLoggerBinder binder = StaticLoggerBinder.getSingleton();
+    String[] classStr = new String[1];
+    binder.getLoggerFactory(() -> {
+      classStr[0] = binder.getLoggerFactoryClassStr();
+      return binder.getLoggerFactory();
+    });
+    Assert.assertEquals(NOPLoggerFactory.class.getName(), classStr[0]);
     Assert.assertEquals(LoggerContext.class.getName(), binder.getLoggerFactoryClassStr());
   }
 }
