@@ -22,6 +22,9 @@ import com.google.inject.Singleton;
 import io.cdap.cdap.api.metrics.MetricsCollectionService;
 import io.cdap.cdap.api.service.worker.RunnableTaskContext;
 import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
+import io.cdap.cdap.common.BadRequestException;
+import io.cdap.cdap.common.NotFoundException;
+import io.cdap.cdap.common.NotImplementedException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.Constants.TaskWorker;
@@ -251,14 +254,17 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
             new DefaultHttpHeaders().add(HttpHeaders.CONTENT_TYPE,
                 MediaType.APPLICATION_OCTET_STREAM));
       } catch (ClassNotFoundException | ClassCastException ex) {
-        responder.sendString(HttpResponseStatus.BAD_REQUEST,
-            exceptionToJson(ex),
-            new DefaultHttpHeaders().set(HttpHeaders.CONTENT_TYPE,
-                "application/json"));
         // Since the user class is not even loaded, no user code ran, hence it's ok to not terminate the runner
-        taskCompletionConsumer.accept(false,
-            new TaskDetails(metricsCollectionService, startTime, false,
-                runnableTaskRequest));
+        sendTaskErrorResponse(responder, HttpResponseStatus.BAD_REQUEST, ex, startTime,
+            runnableTaskRequest, false);
+      } catch (BadRequestException | NotFoundException ex) {
+        // Potentially ran user code, hence terminate the runner.
+        sendTaskErrorResponse(responder, HttpResponseStatus.BAD_REQUEST, ex, startTime,
+            runnableTaskRequest, true);
+      } catch (UnsupportedOperationException ex) {
+        // Potentially ran user code, hence terminate the runner.
+        sendTaskErrorResponse(responder, HttpResponseStatus.NOT_IMPLEMENTED,
+            new NotImplementedException(ex.getMessage()), startTime, runnableTaskRequest, true);
       } finally {
         // clear the GcpMetadataTaskContext after the task is completed.
         GcpMetadataTaskContextUtil.clearGcpMetadataTaskContext(cConf);
@@ -266,13 +272,9 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
     } catch (Exception ex) {
       LOG.error("Failed to run task {}",
           request.content().toString(StandardCharsets.UTF_8), ex);
-      responder.sendString(HttpResponseStatus.INTERNAL_SERVER_ERROR,
-          exceptionToJson(ex),
-          new DefaultHttpHeaders().set(HttpHeaders.CONTENT_TYPE,
-              "application/json"));
       // Potentially ran user code, hence terminate the runner.
-      taskCompletionConsumer.accept(false,
-          new TaskDetails(metricsCollectionService, startTime, true, null));
+      sendTaskErrorResponse(responder, HttpResponseStatus.INTERNAL_SERVER_ERROR, ex, startTime,
+          null, true);
     }
   }
 
@@ -305,6 +307,16 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       responder.sendJson(HttpResponseStatus.INTERNAL_SERVER_ERROR,
           exceptionToJson(ex));
     }
+  }
+
+  private void sendTaskErrorResponse(HttpResponder responder, HttpResponseStatus status,
+      Exception ex, long startTime, @Nullable RunnableTaskRequest runnableTaskRequest,
+      boolean terminateOnComplete) {
+    responder.sendString(status, exceptionToJson(ex),
+        new DefaultHttpHeaders().set(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON));
+    taskCompletionConsumer.accept(false,
+        new TaskDetails(metricsCollectionService, startTime, terminateOnComplete,
+            runnableTaskRequest));
   }
 
   /**
