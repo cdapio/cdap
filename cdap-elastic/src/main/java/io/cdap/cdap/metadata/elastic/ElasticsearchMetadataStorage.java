@@ -136,6 +136,7 @@ import org.opensearch.client.opensearch.indices.CreateIndexResponse;
 import org.opensearch.client.opensearch.indices.DeleteIndexResponse;
 import org.opensearch.client.opensearch.indices.IndexSettings;
 import org.opensearch.client.opensearch.indices.IndexState;
+import org.opensearch.client.opensearch.indices.PutMappingResponse;
 import org.opensearch.client.opensearch.indices.get_mapping.IndexMappingRecord;
 import org.opensearch.client.transport.httpclient5.ApacheHttpClient5Transport;
 import org.opensearch.client.transport.httpclient5.ApacheHttpClient5TransportBuilder;
@@ -169,7 +170,6 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
   // The default JSON-P provider stops reading a response after 15,000,000 characters. A search can
   // return up to max_result_window large documents, so the responses of the search cluster are
   // read without that limit.
-  @VisibleForTesting
   static final JsonpMapper MAPPER =
       new JsonbJsonpMapper(new UnlimitedParsingJsonProvider(), JsonbProvider.provider());
 
@@ -271,34 +271,7 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
         return;
       }
       OpenSearchClient client = getClients().client;
-      if (!indexExists(client)) {
-        IndexSettings settings = createSettings();
-        TypeMapping mappings = createMappings();
-        LOG.info("Creating index '{}' with settings: {}", indexName, settings.toJsonString());
-        try {
-          CreateIndexResponse response = client.indices().create(c -> c
-              .index(indexName).settings(settings).mappings(mappings));
-          if (!response.acknowledged()) {
-            throw new IOException(
-                "Create index request was not acknowledged: " + response.toJsonString());
-          }
-        } catch (OpenSearchException e) {
-          // Several processes can try to create the index at the same time. If another one created
-          // it after the check above, the index already exists and this request is not needed.
-          if (!"resource_already_exists_exception".equals(e.error().type())) {
-            throw new IOException("Unable to create index " + indexName, e);
-          }
-        }
-      }
-      // Another process can have created the index just now, so wait until it can be used. A new
-      // index is yellow while its primary shards still initialize, so wait for those too. The wait
-      // is best effort: if it times out or is not permitted, the read below still checks the index.
-      try {
-        client.cluster().health(h -> h.index(indexName).waitForStatus(HealthStatus.Yellow)
-            .waitForNoInitializingShards(true).timeout(t -> t.time("25s")));
-      } catch (OpenSearchException | ResponseException e) {
-        LOG.debug("Unable to wait for index {} to become available", indexName, e);
-      }
+      createIndexIfAbsent(client, indexName, createSettings());
       IndexState state;
       try {
         state = client.indices().getSettings(g -> g.index(indexName)).get(indexName);
@@ -335,22 +308,50 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
   }
 
   /**
+   * Creates the index with default cluster shard/replica settings if it does not already exist.
+   */
+  static void createIndexIfAbsent(OpenSearchClient client, String indexName) throws IOException {
+    createIndexIfAbsent(client, indexName, createSettings(null, null, null));
+  }
+
+  private static void createIndexIfAbsent(OpenSearchClient client, String indexName,
+      IndexSettings settings) throws IOException {
+    if (!indexExists(client, indexName)) {
+      TypeMapping mappings = createMappings();
+      LOG.info("Creating index '{}' with settings: {}", indexName, settings.toJsonString());
+      try {
+        CreateIndexResponse response = client.indices().create(c -> c
+            .index(indexName).settings(settings).mappings(mappings));
+        if (!response.acknowledged()) {
+          throw new IOException(
+              "Create index request was not acknowledged: " + response.toJsonString());
+        }
+      } catch (OpenSearchException e) {
+        // Several processes can try to create the index at the same time. If another one created
+        // it after the check above, the index already exists and this request is not needed.
+        if (!"resource_already_exists_exception".equals(e.error().type())) {
+          throw new IOException("Unable to create index " + indexName, e);
+        }
+      }
+    }
+    // Another process can have created the index just now, so wait until it can be used. A new
+    // index is yellow while its primary shards still initialize, so wait for those too. The wait
+    // is best effort: if it times out or is not permitted, callers still verify the index.
+    try {
+      client.cluster().health(h -> h.index(indexName).waitForStatus(HealthStatus.Yellow)
+          .waitForNoInitializingShards(true).timeout(t -> t.time("25s")));
+    } catch (OpenSearchException | ResponseException e) {
+      LOG.debug("Unable to wait for index {} to become available", indexName, e);
+    }
+  }
+
+  /**
    * The only way to store metadata for an index is to create a mapping for "_meta". We do this to
    * store the version of CDAP that creates the index.
    */
   VersionInfo getVersionInfo() throws IOException {
-    IndexMappingRecord record;
-    try {
-      record = getClients().client.indices().getMapping(g -> g.index(indexName)).get(indexName);
-    } catch (OpenSearchException e) {
-      throw new IOException("Unable to obtain mappings for index " + indexName, e);
-    }
-    if (record == null) {
-      throw new IOException("Unable to obtain mappings for index " + indexName);
-    }
-    TypeMapping mapping = record.mappings();
     // In our index.mapping.json, _meta is a map from String to String
-    Map<String, JsonData> meta = mapping.meta();
+    Map<String, JsonData> meta = getIndexMeta(getClients().client, indexName);
     LOG.trace("Index mapping for _meta: {}", meta);
     try {
       return new VersionInfo(new ProjectInfo.Version(getMetaValue(meta, Config.MAPPING_CDAP_VERSION)),
@@ -359,6 +360,45 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
     } catch (IllegalArgumentException e) {
       throw new IllegalArgumentException(
           "Unable to extract version info from index mappings: " + meta, e);
+    }
+  }
+
+  @VisibleForTesting
+  static Map<String, JsonData> getIndexMeta(OpenSearchClient client, String indexName)
+      throws IOException {
+    IndexMappingRecord mappingRecord;
+    try {
+      mappingRecord = client.indices().getMapping(g -> g.index(indexName)).get(indexName);
+    } catch (OpenSearchException e) {
+      throw new IOException("Unable to obtain mappings for index " + indexName, e);
+    }
+    if (mappingRecord == null) {
+      throw new IOException("Unable to obtain mappings for index " + indexName);
+    }
+    return mappingRecord.mappings().meta();
+  }
+
+  /**
+   * Records in the "_meta" object of the index whether the index misses metadata that must be
+   * written again.
+   */
+  static void setRebuildRequired(OpenSearchClient client, String indexName, boolean required)
+      throws IOException {
+    Map<String, JsonData> meta = new LinkedHashMap<>(getIndexMeta(client, indexName));
+    if (required) {
+      meta.put(Config.MAPPING_REBUILD_REQUIRED, JsonData.of("true"));
+    } else {
+      meta.remove(Config.MAPPING_REBUILD_REQUIRED);
+    }
+    // A mapping update replaces the complete "_meta" object.
+    PutMappingResponse response;
+    try {
+      response = client.indices().putMapping(p -> p.index(indexName).meta(meta));
+    } catch (OpenSearchException e) {
+      throw new IOException("Unable to update mappings for index " + indexName, e);
+    }
+    if (!response.acknowledged()) {
+      throw new IOException("Mapping update was not acknowledged: " + response.toJsonString());
     }
   }
 
@@ -477,8 +517,9 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
     }
   }
 
-  private TypeMapping createMappings() throws IOException {
-    URL url = getClass().getClassLoader().getResource(MAPPING_RESOURCE);
+  @VisibleForTesting
+  static TypeMapping createMappings() throws IOException {
+    URL url = ElasticsearchMetadataStorage.class.getClassLoader().getResource(MAPPING_RESOURCE);
     if (url == null) {
       throw new IllegalStateException(
           "Index mapping file '" + MAPPING_RESOURCE + "'not found in classpath");
@@ -501,9 +542,14 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
 
   // Index settings, used when creating the index
   private IndexSettings createSettings() {
-    String numShards = cConf.get(Config.CONF_ELASTIC_NUM_SHARDS);
-    String numReplicas = cConf.get(Config.CONF_ELASTIC_NUM_REPLICAS);
-    String maxResultWindow = cConf.get(Config.CONF_ELASTIC_WINDOW_SIZE);
+    return createSettings(cConf.get(Config.CONF_ELASTIC_NUM_SHARDS),
+        cConf.get(Config.CONF_ELASTIC_NUM_REPLICAS),
+        cConf.get(Config.CONF_ELASTIC_WINDOW_SIZE));
+  }
+
+  @VisibleForTesting
+  static IndexSettings createSettings(@Nullable String numShards,
+      @Nullable String numReplicas, @Nullable String maxResultWindow) {
     return IndexSettings.of(s -> s
         .numberOfShards(numShards == null ? null : Integer.parseInt(numShards))
         .numberOfReplicas(numReplicas == null ? null : Integer.parseInt(numReplicas))
@@ -538,6 +584,10 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
   }
 
   private boolean indexExists(OpenSearchClient client) throws IOException {
+    return indexExists(client, indexName);
+  }
+
+  private static boolean indexExists(OpenSearchClient client, String indexName) throws IOException {
     try {
       return client.indices().exists(e -> e.index(indexName)).value();
     } catch (OpenSearchException e) {
