@@ -68,7 +68,7 @@ public class DefaultDataprocClientFactory implements DataprocClientFactory {
   private static ClusterControllerClient getClusterControllerClient(DataprocConf conf)
       throws IOException {
     CredentialsProvider credentialsProvider = FixedCredentialsProvider.create(
-        conf.getDataprocCredentials());
+        conf.getComputeCredential());
 
     String rootUrl = Optional.ofNullable(conf.getRootUrl())
         .orElse(ClusterControllerSettings.getDefaultEndpoint());

@@ -1187,9 +1187,7 @@ public class DataprocProvisionerTest {
 
   @Test
   public void testGetRuntimeJobManagerAlwaysPresent() {
-    String dummyCreds = "{\"type\":\"authorized_user\",\"client_id\":\"id\","
-        + "\"client_secret\":\"secret\",\"refresh_token\":\"token\"}";
-    context.addProperty("accountKey", dummyCreds);
+    context.addProperty(DataprocConf.ACCOUNT_KEY, DataprocConfTest.createValidServiceAccountJson());
     context.addProperty(DataprocConf.PROJECT_ID_KEY, "testProject");
     context.addProperty("region", "us-central1");
     context.addProperty("runtime.job.manager", "false");
