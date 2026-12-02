@@ -19,14 +19,17 @@ package io.cdap.cdap.internal.app.runtime.monitor;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
+import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.api.service.ServiceUnavailableException;
 import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.ServiceException;
+import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.discovery.EndpointStrategy;
 import io.cdap.cdap.common.discovery.RandomEndpointStrategy;
 import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.io.Closeables;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.BodyConsumer;
 import io.cdap.http.BodyProducer;
@@ -34,6 +37,7 @@ import io.cdap.http.HttpResponder;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.handler.codec.http.DefaultHttpHeaders;
+import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
@@ -45,10 +49,16 @@ import java.net.HttpURLConnection;
 import java.net.MalformedURLException;
 import java.net.ProtocolException;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.URL;
 import java.net.UnknownServiceException;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 import javax.net.ssl.HttpsURLConnection;
@@ -58,23 +68,52 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * {@link AbstractServiceRoutingHandler} forwards  requests to CDAP services and
- * relays the response. It doesn't carry out any auth checks. Auth checks can be
- * performed by child classes or by the downstream CDAP service.
+ * {@link AbstractServiceRoutingHandler} forwards requests to allowlisted CDAP services and relays
+ * the response. Subclasses enforce service allowlists and explicit outbound identity header
+ * construction before discovery lookup.
  */
 public abstract class AbstractServiceRoutingHandler extends AbstractHttpHandler {
 
   private static final Logger LOG = LoggerFactory.getLogger(
       AbstractServiceRoutingHandler.class);
 
+  private static final Set<String> ALLOWED_FORWARDED_HEADERS = Collections.unmodifiableSet(
+      new HashSet<>(Arrays.asList(
+          "accept",
+          "accept-encoding",
+          "accept-language",
+          "cache-control",
+          "content-encoding",
+          "content-length",
+          "content-type",
+          "if-modified-since",
+          "if-none-match",
+          "user-agent",
+          "callerid",
+          "x-class-name",
+          "x-archive-name",
+          "artifact-extends",
+          "artifact-plugins",
+          "artifact-version",
+          "x-cdap-task-id",
+          Constants.Security.Headers.USER_IP.toLowerCase(Locale.ROOT)
+      )));
+
+  private static final List<String> SINGLE_VALUED_IDENTITY_HEADERS = Collections.unmodifiableList(
+      Arrays.asList(
+          HttpHeaderNames.AUTHORIZATION.toString(),
+          Constants.Security.Headers.USER_ID,
+          Constants.Security.Headers.RUNTIME_TOKEN,
+          Constants.Security.Headers.IMPERSONATION_USER
+      ));
+
   private final LoadingCache<String, EndpointStrategy> endpointStrategyLoadingCache;
 
   /**
-   * Handles requests for CDAP services by forwarding them to the correct
-   * destinations and relaying the response.
+   * Handles requests for CDAP services by forwarding them to the correct destinations and relaying
+   * the response.
    *
-   * @param discoveryServiceClient Discovery client for getting CDAP service
-   *                               addresses.
+   * @param discoveryServiceClient Discovery client for getting CDAP service addresses.
    */
   protected AbstractServiceRoutingHandler(
       DiscoveryServiceClient discoveryServiceClient) {
@@ -90,12 +129,97 @@ public abstract class AbstractServiceRoutingHandler extends AbstractHttpHandler 
   }
 
   /**
-   * Handles calls without request body to access CDAP services. It forwards the
-   * call to internal CDAP service.
+   * Validates that the caller is permitted to route requests to {@code service}. Invoked before
+   * touching {@link #endpointStrategyLoadingCache}.
+   *
+   * @param request inbound HTTP request
+   * @param service target CDAP service name
+   * @throws AccessException if routing to {@code service} is forbidden
+   * @throws BadRequestException if {@code service} is malformed
+   */
+  protected abstract void validateTargetService(HttpRequest request, String service)
+      throws AccessException, BadRequestException;
+
+  /**
+   * Builds the explicit identity headers to attach to the outbound request. Any inbound identity
+   * headers are stripped prior to applying this map.
+   *
+   * @param request inbound HTTP request
+   * @param service target CDAP service name
+   * @return map of outbound identity headers (possibly empty)
+   * @throws AccessException if identity headers cannot be authorized or minted
+   * @throws BadRequestException if inbound identity headers are malformed
+   */
+  protected abstract Map<String, String> buildOutboundIdentityHeaders(HttpRequest request,
+      String service) throws AccessException, BadRequestException;
+
+  /**
+   * Extracts and canonicalizes the suffix path after {@code expectedPrefix}, preserving any query
+   * string and rejecting path traversal or authority injection.
+   *
+   * @param rawUri raw request URI
+   * @param expectedPrefix expected route prefix up to and including the service segment
+   * @return canonicalized suffix starting with {@code '/'}
+   * @throws BadRequestException if the URI is malformed or escapes {@code expectedPrefix}
+   */
+  protected String extractCanonicalServicePath(String rawUri, String expectedPrefix)
+      throws BadRequestException {
+    if (rawUri == null || rawUri.isEmpty()) {
+      throw new BadRequestException("Invalid request URI");
+    }
+    URI parsed;
+    try {
+      parsed = URI.create(rawUri);
+    } catch (IllegalArgumentException e) {
+      throw new BadRequestException("Invalid request URI", e);
+    }
+    if (parsed.getScheme() != null || parsed.getRawAuthority() != null) {
+      throw new BadRequestException("Absolute URI not allowed");
+    }
+    String rawPath = parsed.getRawPath();
+    if (rawPath == null || !rawPath.startsWith("/")) {
+      throw new BadRequestException("Invalid request path");
+    }
+    URI normalized = URI.create(rawPath).normalize();
+    String canonicalPath = normalized.getRawPath();
+    if (!canonicalPath.startsWith(expectedPrefix)) {
+      throw new BadRequestException("Request path escapes service routing prefix");
+    }
+    String suffix = canonicalPath.substring(expectedPrefix.length());
+    if (suffix.isEmpty()) {
+      suffix = "/";
+    } else if (!suffix.startsWith("/")) {
+      throw new BadRequestException("Invalid service suffix path");
+    }
+    if (suffix.startsWith("//") || suffix.contains("/../") || suffix.endsWith("/..")) {
+      throw new BadRequestException("Invalid service suffix path");
+    }
+    String rawQuery = parsed.getRawQuery();
+    return rawQuery == null ? suffix : suffix + "?" + rawQuery;
+  }
+
+  /**
+   * Rejects duplicate values on any security-sensitive identity header.
+   *
+   * @param request inbound HTTP request
+   * @throws BadRequestException if duplicate identity headers are present
+   */
+  protected void rejectDuplicateIdentityHeaders(HttpRequest request) throws BadRequestException {
+    HttpHeaders headers = request.headers();
+    for (String headerName : SINGLE_VALUED_IDENTITY_HEADERS) {
+      if (headers.getAll(headerName).size() > 1) {
+        throw new BadRequestException("Duplicate identity header: " + headerName);
+      }
+    }
+  }
+
+  /**
+   * Handles calls without request body to access CDAP services. It forwards the call to internal
+   * CDAP service.
    *
    * @param request the incoming request.
    * @param service the CDAP service to which the call is to be forwarded.
-   * @param path    the url path for the service to forward the call to.
+   * @param path the url path for the service to forward the call to.
    */
   public void routeService(HttpRequest request, HttpResponder responder,
       String service, String path) throws Exception {
@@ -109,12 +233,12 @@ public abstract class AbstractServiceRoutingHandler extends AbstractHttpHandler 
   }
 
   /**
-   * Handles http calls with a request body to access CDAP services. It forwards
-   * the call to internal CDAP services.
+   * Handles http calls with a request body to access CDAP services. It forwards the call to internal
+   * CDAP services.
    *
    * @param request the incoming request.
    * @param service the CDAP service to which the call is to be forwarded.
-   * @param path    the url path for the service to forward the call to.
+   * @param path the url path for the service to forward the call to.
    */
   public BodyConsumer routeServiceWithBody(HttpRequest request,
       HttpResponder responder, String service, String path) throws Exception {
@@ -163,20 +287,30 @@ public abstract class AbstractServiceRoutingHandler extends AbstractHttpHandler 
 
       @Override
       public void handleError(Throwable throwable) {
-        LOG.warn("Exception raised for call to {}", urlConn.getURL(),
-            throwable);
+        LOG.warn("Exception raised for call to {}", urlConn.getURL(), throwable);
+        try {
+          output.close();
+        } catch (IOException ignored) {
+          // Best-effort cleanup on client stream error
+        }
+        urlConn.disconnect();
       }
     };
   }
 
   /**
-   * Opens a {@link HttpURLConnection} to the given service.
+   * Validates the target service and headers, then opens a non-redirecting
+   * {@link HttpURLConnection} to the given service.
    *
-   * @throws BadRequestException if the request for service routing is not
-   *                             valid.
+   * @throws BadRequestException if the request for service routing is not valid
+   * @throws AccessException if the caller is not authorized to route to {@code service}
    */
   private HttpURLConnection openConnection(HttpRequest request, String service,
-      String path) throws BadRequestException {
+      String path) throws BadRequestException, AccessException {
+    rejectDuplicateIdentityHeaders(request);
+    validateTargetService(request, service);
+    Map<String, String> identityHeaders = buildOutboundIdentityHeaders(request, service);
+
     Discoverable discoverable = endpointStrategyLoadingCache.getUnchecked(
         service).pick(2, TimeUnit.SECONDS);
     if (discoverable == null) {
@@ -195,12 +329,21 @@ public abstract class AbstractServiceRoutingHandler extends AbstractHttpHandler 
         throw new ServiceUnavailableException(service);
       }
 
+      urlConn.setInstanceFollowRedirects(false);
       if (urlConn instanceof HttpsURLConnection) {
         new HttpsEnabler().setTrustAll(true)
             .enable((HttpsURLConnection) urlConn);
       }
       for (Map.Entry<String, String> header : request.headers().entries()) {
-        urlConn.setRequestProperty(header.getKey(), header.getValue());
+        String lowerKey = header.getKey().toLowerCase(Locale.ROOT);
+        if (ALLOWED_FORWARDED_HEADERS.contains(lowerKey)) {
+          urlConn.addRequestProperty(header.getKey(), header.getValue());
+        }
+      }
+      for (Map.Entry<String, String> identityHeader : identityHeaders.entrySet()) {
+        if (identityHeader.getValue() != null) {
+          urlConn.setRequestProperty(identityHeader.getKey(), identityHeader.getValue());
+        }
       }
       urlConn.setRequestMethod(request.method().name());
       urlConn.setDoInput(true);

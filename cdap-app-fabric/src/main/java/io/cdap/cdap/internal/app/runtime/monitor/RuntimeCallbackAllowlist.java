@@ -163,6 +163,13 @@ final class RuntimeCallbackAllowlist {
     this.kerberosEnabled = SecurityUtil.isKerberosEnabled(cConf);
   }
 
+  /**
+   * Returns {@code true} if at least one bundled or extra allowlist rule targets {@code service}.
+   */
+  boolean hasService(String service) {
+    return service != null && rulesByService.containsKey(service);
+  }
+
   private static List<Rule> loadExtraRules(CConfiguration cConf, Logger logger) {
     String key = Constants.RuntimeMonitor.RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES;
     try {
@@ -211,6 +218,8 @@ final class RuntimeCallbackAllowlist {
     String matchedTemplate = null;
     RuntimeValidationFailure scopeFailure = null;
     String scopeFailureTemplate = null;
+    ScopeKind scopeFailureKind = ScopeKind.NONE;
+    Map<String, String> scopeFailureCaptures = Collections.emptyMap();
     MatchResult fallbackCandidate = null;
     for (Rule rule : serviceRules) {
       if (!rule.methods.contains(normalizedMethod)) {
@@ -241,6 +250,8 @@ final class RuntimeCallbackAllowlist {
           if (scopeFailure == null) {
             scopeFailure = rule.scopeKind.failure;
             scopeFailureTemplate = rule.pathTemplate;
+            scopeFailureKind = rule.scopeKind;
+            scopeFailureCaptures = captures;
           }
           continue;
         }
@@ -254,17 +265,18 @@ final class RuntimeCallbackAllowlist {
         // body checks or wildcard admission.
         if (fallbackCandidate == null) {
           fallbackCandidate = MatchResult.allowed(
-              rule.pathTemplate, rule.bodyRule, captures, admission);
+              rule.pathTemplate, rule.bodyRule, rule.scopeKind, captures, admission);
         }
         continue;
       }
-      return MatchResult.allowed(rule.pathTemplate, rule.bodyRule, captures, null);
+      return MatchResult.allowed(rule.pathTemplate, rule.bodyRule, rule.scopeKind, captures, null);
     }
     if (fallbackCandidate != null) {
       return fallbackCandidate;
     }
     if (scopeFailure != null) {
-      return MatchResult.denied(scopeFailure, scopeFailureTemplate);
+      return MatchResult.denied(scopeFailure, scopeFailureTemplate, scopeFailureKind,
+          scopeFailureCaptures);
     }
     return MatchResult.denied(RuntimeValidationFailure.API_NOT_ALLOWED,
         matchedTemplate != null ? matchedTemplate : extractLogPath(servicePath));
@@ -795,27 +807,34 @@ final class RuntimeCallbackAllowlist {
     private final RuntimeScopeAdmission admission;
     private final String logPath;
     private final BodyRule bodyRule;
+    private final ScopeKind scopeKind;
     private final Map<String, String> captures;
 
     private MatchResult(@Nullable RuntimeValidationFailure failure,
         @Nullable RuntimeScopeAdmission admission, String logPath, BodyRule bodyRule,
-        Map<String, String> captures) {
+        ScopeKind scopeKind, Map<String, String> captures) {
       this.failure = failure;
       this.admission = admission;
       this.logPath = logPath;
       this.bodyRule = bodyRule;
+      this.scopeKind = scopeKind;
       this.captures = captures;
     }
 
-    static MatchResult allowed(String pathTemplate, BodyRule bodyRule,
+    static MatchResult allowed(String pathTemplate, BodyRule bodyRule, ScopeKind scopeKind,
         Map<String, String> captures, @Nullable RuntimeScopeAdmission admission) {
-      return new MatchResult(null, admission, pathTemplate, bodyRule,
+      return new MatchResult(null, admission, pathTemplate, bodyRule, scopeKind,
           Collections.unmodifiableMap(captures));
     }
 
     static MatchResult denied(RuntimeValidationFailure failure, String logPath) {
+      return denied(failure, logPath, ScopeKind.NONE, Collections.emptyMap());
+    }
+
+    static MatchResult denied(RuntimeValidationFailure failure, String logPath,
+        ScopeKind scopeKind, Map<String, String> captures) {
       return new MatchResult(Objects.requireNonNull(failure, "failure"), null, logPath,
-          BodyRule.NONE, Collections.emptyMap());
+          BodyRule.NONE, scopeKind, Collections.unmodifiableMap(captures));
     }
 
     boolean isAllowed() {
@@ -834,6 +853,29 @@ final class RuntimeCallbackAllowlist {
 
     boolean requiresBodyCheck() {
       return failure == null && bodyRule == BodyRule.DATASET_PUT;
+    }
+
+    /**
+     * Returns {@code true} when the request matched an {@link ScopeKind#OAUTH} allowlist rule.
+     */
+    boolean isOAuthRule() {
+      return scopeKind == ScopeKind.OAUTH;
+    }
+
+    /**
+     * Returns the captured OAuth provider when {@link #isOAuthRule()} is {@code true}.
+     */
+    @Nullable
+    String getOAuthProvider() {
+      return isOAuthRule() ? captures.get("provider") : null;
+    }
+
+    /**
+     * Returns the captured OAuth credential ID when {@link #isOAuthRule()} is {@code true}.
+     */
+    @Nullable
+    String getOAuthCredential() {
+      return isOAuthRule() ? captures.get("credential") : null;
     }
 
     String getLogPath() {

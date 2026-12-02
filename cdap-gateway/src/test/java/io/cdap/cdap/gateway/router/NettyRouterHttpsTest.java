@@ -25,14 +25,13 @@ import com.ning.http.client.providers.netty.NettyAsyncHttpProvider;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
+import io.cdap.cdap.common.encryption.DisabledCredentialCipherService;
 import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.security.KeyStores;
 import io.cdap.cdap.common.security.KeyStoresTest;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.internal.guice.AppFabricTestModule;
 import io.cdap.cdap.security.auth.UserIdentityExtractor;
-import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.guice.ExternalAuthenticationModule;
 import io.cdap.common.http.HttpRequests;
 import io.netty.handler.ssl.util.InsecureTrustManagerFactory;
@@ -186,7 +185,7 @@ public class NettyRouterHttpsTest extends NettyRouterTestBase {
 
     @Override
     protected void startUp() {
-      Injector injector = Guice.createInjector(new CoreSecurityRuntimeModule().getInMemoryModules(),
+      Injector injector = Guice.createInjector(
           new ExternalAuthenticationModule(),
           new InMemoryDiscoveryModule(),
           new AppFabricTestModule(cConf));
@@ -201,7 +200,7 @@ public class NettyRouterHttpsTest extends NettyRouterTestBase {
               new RouterServiceLookup(cConf, (DiscoveryServiceClient) discoveryService,
                   new RouterPathLookup()),
               new SuccessTokenValidator(), userIdentityExtractor, discoveryServiceClient,
-              new NoOpAeadCipher());
+              new DisabledCredentialCipherService());
       Services.startAndWait(router);
     }
 

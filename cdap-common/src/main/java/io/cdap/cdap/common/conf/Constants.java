@@ -475,6 +475,8 @@ public final class Constants {
     public static final String GCE_METADATA_HOST_ENV_VAR = "GCE_METADATA_HOST";
     public static final String INTERNAL_ROUTER_ENABLED = "preview.runner.internal.router.enabled";
     public static final String HTTP_COMPRESS_PAYLOAD = "preview.http.compress.payload";
+    public static final String MAX_ACTIVE_PREVIEWS_PER_POD =
+        "preview.runner.max.active.previews.per.pod";
   }
 
   /**

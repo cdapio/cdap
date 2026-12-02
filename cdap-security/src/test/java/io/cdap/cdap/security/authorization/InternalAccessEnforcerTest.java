@@ -113,7 +113,7 @@ public class InternalAccessEnforcerTest {
     Assert.assertEquals(entities, internalAccessEnforcer.isVisible(entities, principal));
   }
 
-  @Test(expected = IllegalStateException.class)
+  @Test(expected = AccessException.class)
   public void testInternalAccessEnforceNonInternalCredentialType() throws IOException {
     NamespaceId ns = new NamespaceId("namespace");
     long currentTime = System.currentTimeMillis();
@@ -127,7 +127,7 @@ public class InternalAccessEnforcerTest {
     internalAccessEnforcer.enforce(ns, principal, StandardPermission.GET);
   }
 
-  @Test(expected = IllegalStateException.class)
+  @Test(expected = AccessException.class)
   public void testInternalAccessEnforceOnParentNonInternalCredentialType() throws IOException {
     NamespaceId ns = new NamespaceId("namespace");
     long currentTime = System.currentTimeMillis();
@@ -141,7 +141,7 @@ public class InternalAccessEnforcerTest {
     internalAccessEnforcer.enforceOnParent(EntityType.APPLICATION, ns, principal, StandardPermission.GET);
   }
 
-  @Test(expected = IllegalStateException.class)
+  @Test
   public void testInternalAccessIsVisibleNonInternalCredentialType() throws IOException {
     NamespaceId ns = new NamespaceId("namespace");
     Set<EntityId> entities = Collections.singleton(ns);
@@ -153,7 +153,7 @@ public class InternalAccessEnforcerTest {
       .encodeToString(accessTokenCodec.encode(tokenManager.signIdentifier(userIdentity)));
     Credential credential = new Credential(encodedIdentity, Credential.CredentialType.EXTERNAL);
     Principal principal = new Principal(SYSTEM_PRINCIPAL, Principal.PrincipalType.USER, null, credential);
-    internalAccessEnforcer.isVisible(entities, principal);
+    Assert.assertEquals(Collections.emptySet(), internalAccessEnforcer.isVisible(entities, principal));
   }
 
   @Test(expected = AccessException.class)
@@ -233,21 +233,21 @@ public class InternalAccessEnforcerTest {
     Assert.assertEquals(Collections.emptySet(), internalAccessEnforcer.isVisible(entities, principal));
   }
 
-  @Test(expected = IllegalStateException.class)
+  @Test(expected = AccessException.class)
   public void testInternalAccessEnforceNullCredential() throws IOException {
     NamespaceId ns = new NamespaceId("namespace");
     Principal principal = new Principal(SYSTEM_PRINCIPAL, Principal.PrincipalType.USER, null, null);
     internalAccessEnforcer.enforce(ns, principal, StandardPermission.GET);
   }
 
-  @Test(expected = IllegalStateException.class)
+  @Test(expected = AccessException.class)
   public void testInternalAccessEnforceOnParentNullCredential() throws IOException {
     NamespaceId ns = new NamespaceId("namespace");
     Principal principal = new Principal(SYSTEM_PRINCIPAL, Principal.PrincipalType.USER, null, null);
     internalAccessEnforcer.enforceOnParent(EntityType.APPLICATION, ns, principal, StandardPermission.GET);
   }
 
-  @Test(expected = IllegalStateException.class)
+  @Test
   public void testInternalAccessIsVisibleNullCredential() throws IOException {
     NamespaceId ns = new NamespaceId("namespace");
     Set<EntityId> entities = Collections.singleton(ns);

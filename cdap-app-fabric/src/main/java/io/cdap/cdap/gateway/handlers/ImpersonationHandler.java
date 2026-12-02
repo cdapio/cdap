@@ -22,6 +22,8 @@ import com.google.inject.Inject;
 import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.ServiceException;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
 import io.cdap.cdap.proto.codec.EntityIdTypeAdapter;
 import io.cdap.cdap.proto.id.NamespacedEntityId;
 import io.cdap.cdap.security.TokenSecureStoreRenewer;
@@ -65,18 +67,28 @@ public class ImpersonationHandler extends AbstractHttpHandler {
   private final UGIProvider ugiProvider;
   private final TokenSecureStoreRenewer tokenSecureStoreRenewer;
   private final LocationFactory locationFactory;
+  private final InternalCallAuthorizer internalCallAuthorizer;
 
+  /**
+   * Constructs an {@link ImpersonationHandler}.
+   */
   @Inject
   ImpersonationHandler(UGIProvider ugiProvider, TokenSecureStoreRenewer tokenSecureStoreRenewer,
-      LocationFactory locationFactory) {
+      LocationFactory locationFactory, InternalCallAuthorizer internalCallAuthorizer) {
     this.ugiProvider = ugiProvider;
     this.tokenSecureStoreRenewer = tokenSecureStoreRenewer;
     this.locationFactory = locationFactory;
+    this.internalCallAuthorizer = internalCallAuthorizer;
   }
 
+  /**
+   * Acquires delegation credentials for a configured entity UGI; restricted strictly to
+   * {@code SYSTEM} callers.
+   */
   @POST
   @Path("/credentials")
   public void getCredentials(FullHttpRequest request, HttpResponder responder) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     String requestContent = request.content().toString(StandardCharsets.UTF_8);
     if (requestContent == null) {
       throw new BadRequestException("Request body is empty.");

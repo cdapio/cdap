@@ -35,15 +35,23 @@ import com.google.inject.name.Named;
 import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.encryption.CredentialCipherService;
+import io.cdap.cdap.common.http.DefaultCallerIdentityAccessor;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
 import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.security.AuthEnforceUtil;
+import io.cdap.cdap.common.security.auth.CallerIdentityAccessor;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.VerifiedCaller;
+import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.proto.codec.EntityIdTypeAdapter;
 import io.cdap.cdap.proto.element.EntityType;
 import io.cdap.cdap.proto.id.EntityId;
+import io.cdap.cdap.proto.id.ProgramRunId;
 import io.cdap.cdap.proto.security.AuthorizationPrivilege;
+import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.proto.security.Permission;
 import io.cdap.cdap.proto.security.PermissionAdapterFactory;
 import io.cdap.cdap.proto.security.Principal;
@@ -52,12 +60,17 @@ import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authorization.AuditLogContext;
 import io.cdap.cdap.security.spi.authorization.AuthorizationResponse;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
+import io.cdap.cdap.security.spi.encryption.CipherException;
 import io.cdap.common.http.HttpMethod;
 import io.cdap.common.http.HttpRequest;
 import io.cdap.common.http.HttpResponse;
 import java.io.IOException;
 import java.lang.reflect.Type;
 import java.net.HttpURLConnection;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -111,6 +124,10 @@ public class RemoteAccessEnforcer extends AbstractAccessEnforcer {
 
   private final RemoteClient remoteClient;
   private final boolean cacheEnabled;
+  private volatile CallerIdentityAccessor callerIdentityAccessor =
+      new DefaultCallerIdentityAccessor();
+  @Nullable
+  private volatile CredentialCipherService credentialCipherService;
 
   private class EnforcementResponse {
 
@@ -152,14 +169,13 @@ public class RemoteAccessEnforcer extends AbstractAccessEnforcer {
     }
   }
 
-  private final LoadingCache<AuthorizationPrivilege, EnforcementResponse> authPolicyCache;
+  private final LoadingCache<ScopedPrivilegeKey, EnforcementResponse> authPolicyCache;
   private final LoadingCache<VisibilityKey, VisibilityValue> visibilityCache;
 
   /**
    * Guice-injected constructor authenticating outbound {@code /v1/execute/*} calls with the
-   * service's own internal identity ({@code SYSTEM} in Zone 3 control-plane services,
-   * {@code RUNTIME} in program containers) while keeping the subject {@link Principal} inside the
-   * JSON request body.
+   * service's own internal identity ({@code SYSTEM} in master services, {@code RUNTIME} in program
+   * containers) while keeping the subject {@link Principal} inside the JSON request body.
    */
   @Inject
   public RemoteAccessEnforcer(CConfiguration cConf, RemoteClientFactory remoteClientFactory,
@@ -177,11 +193,11 @@ public class RemoteAccessEnforcer extends AbstractAccessEnforcer {
     this.authPolicyCache = CacheBuilder.newBuilder()
         .expireAfterWrite(cacheTTLSecs, TimeUnit.SECONDS)
         .maximumSize(cacheMaxEntries)
-        .build(new CacheLoader<AuthorizationPrivilege, EnforcementResponse>() {
+        .build(new CacheLoader<ScopedPrivilegeKey, EnforcementResponse>() {
           @Override
           @ParametersAreNonnullByDefault
-          public EnforcementResponse load(AuthorizationPrivilege authorizationPrivilege) throws IOException {
-            return doEnforce(authorizationPrivilege);
+          public EnforcementResponse load(ScopedPrivilegeKey key) throws IOException {
+            return doEnforce(key.getPrivilege());
           }
         });
     this.visibilityCache = CacheBuilder.newBuilder()
@@ -223,13 +239,13 @@ public class RemoteAccessEnforcer extends AbstractAccessEnforcer {
     authPolicyCache = CacheBuilder.newBuilder()
         .expireAfterWrite(cacheTTLSecs, TimeUnit.SECONDS)
         .maximumSize(perCacheSize)
-        .build(new CacheLoader<AuthorizationPrivilege, EnforcementResponse>() {
+        .build(new CacheLoader<ScopedPrivilegeKey, EnforcementResponse>() {
           @Override
           @ParametersAreNonnullByDefault
-          public EnforcementResponse load(AuthorizationPrivilege authorizationPrivilege)
+          public EnforcementResponse load(ScopedPrivilegeKey key)
               throws Exception {
-            LOG.trace("Cache miss for {}", authorizationPrivilege);
-            return doEnforce(authorizationPrivilege);
+            LOG.trace("Cache miss for {}", key);
+            return doEnforce(key.getPrivilege());
           }
         });
 
@@ -253,6 +269,30 @@ public class RemoteAccessEnforcer extends AbstractAccessEnforcer {
         });
   }
 
+  /**
+   * Optionally injects {@link CallerIdentityAccessor} so cache keys reuse the cryptographically
+   * verified caller scope and underlying credential digest established at the Netty edge.
+   *
+   * @param callerIdentityAccessor caller identity accessor
+   */
+  @Inject(optional = true)
+  void setCallerIdentityAccessor(CallerIdentityAccessor callerIdentityAccessor) {
+    this.callerIdentityAccessor = Objects.requireNonNull(
+        callerIdentityAccessor, "callerIdentityAccessor");
+  }
+
+  /**
+   * Optionally injects {@link CredentialCipherService} so {@code EXTERNAL_ENCRYPTED} credentials
+   * checked outside an inbound HTTP request can still be AEAD-verified and stably keyed by their
+   * decrypted bearer digest (bypassing cache if AEAD verification fails).
+   *
+   * @param credentialCipherService credential cipher service
+   */
+  @Inject(optional = true)
+  void setCredentialCipherService(CredentialCipherService credentialCipherService) {
+    this.credentialCipherService = credentialCipherService;
+  }
+
   @Override
   public void enforce(EntityId entity, Principal principal, Set<? extends Permission> permissions)
       throws AccessException {
@@ -263,8 +303,10 @@ public class RemoteAccessEnforcer extends AbstractAccessEnforcer {
         permissions, null);
 
     try {
-      EnforcementResponse res = cacheEnabled
-          ? authPolicyCache.get(authorizationPrivilege) : doEnforce(authorizationPrivilege);
+      CallerScopeKey scopeKey = cacheEnabled ? resolveCallerScopeKey(principal) : null;
+      EnforcementResponse res = scopeKey != null
+          ? authPolicyCache.get(new ScopedPrivilegeKey(authorizationPrivilege, scopeKey))
+          : doEnforce(authorizationPrivilege);
 
       if (res.getAuditLogContexts() != null && !res.getAuditLogContexts().isEmpty()) {
         SecurityRequestContext.enqueueAuditLogContext(res.getAuditLogContexts());
@@ -290,8 +332,10 @@ public class RemoteAccessEnforcer extends AbstractAccessEnforcer {
         entityType);
 
     try {
-      EnforcementResponse res = cacheEnabled
-          ? authPolicyCache.get(authorizationPrivilege) : doEnforce(authorizationPrivilege);
+      CallerScopeKey scopeKey = cacheEnabled ? resolveCallerScopeKey(principal) : null;
+      EnforcementResponse res = scopeKey != null
+          ? authPolicyCache.get(new ScopedPrivilegeKey(authorizationPrivilege, scopeKey))
+          : doEnforce(authorizationPrivilege);
 
       if (res.getAuditLogContexts() != null && !res.getAuditLogContexts().isEmpty()) {
         SecurityRequestContext.enqueueAuditLogContext(res.getAuditLogContexts());
@@ -315,8 +359,9 @@ public class RemoteAccessEnforcer extends AbstractAccessEnforcer {
     Preconditions.checkNotNull(entityIds, "entityIds cannot be null");
 
     try {
-      if (cacheEnabled) {
-        Iterable<VisibilityKey> visibilityKeys = toVisibilityKeys(principal, entityIds);
+      CallerScopeKey scopeKey = cacheEnabled ? resolveCallerScopeKey(principal) : null;
+      if (scopeKey != null) {
+        Iterable<VisibilityKey> visibilityKeys = toVisibilityKeys(principal, entityIds, scopeKey);
         ImmutableMap<VisibilityKey, VisibilityValue> visibilityMap = visibilityCache.getAll(visibilityKeys);
 
         visibilityMap.values().forEach(visibilityValue -> {
@@ -415,9 +460,14 @@ public class RemoteAccessEnforcer extends AbstractAccessEnforcer {
 
     Map<VisibilityKey, VisibilityValue> keyMap = new HashMap<>();
     for (VisibilityKey key : keys) {
-      AuthorizationResponse.AuthorizationStatus authStatus = visibleEntitiesMap.get(key.entityId).isAuthorized();
-      boolean isVisible = !authStatus.equals(AuthorizationResponse.AuthorizationStatus.UNAUTHORIZED);
-      keyMap.put(key, new VisibilityValue(isVisible, visibleEntitiesMap.get(key.entityId).getAuditLogContext()));
+      AuthorizationResponse response = visibleEntitiesMap.get(key.entityId);
+      if (response == null || response.isAuthorized() == null) {
+        keyMap.put(key, new VisibilityValue(false, null));
+        continue;
+      }
+      boolean isVisible =
+          !AuthorizationResponse.AuthorizationStatus.UNAUTHORIZED.equals(response.isAuthorized());
+      keyMap.put(key, new VisibilityValue(isVisible, response.getAuditLogContext()));
     }
     return keyMap;
   }
@@ -427,23 +477,270 @@ public class RemoteAccessEnforcer extends AbstractAccessEnforcer {
   }
 
   private Iterable<VisibilityKey> toVisibilityKeys(final Principal principal,
-      Set<? extends EntityId> entityIds) {
+      Set<? extends EntityId> entityIds, CallerScopeKey scopeKey) {
     return Iterables.transform(entityIds, new Function<EntityId, VisibilityKey>() {
       @Override
       public VisibilityKey apply(EntityId entityId) {
-        return new VisibilityKey(principal, entityId);
+        return new VisibilityKey(principal, entityId, scopeKey);
       }
     });
+  }
+
+  /**
+   * Resolves a cache-isolation {@link CallerScopeKey} for {@code principal}, returning {@code null}
+   * when an {@code EXTERNAL_ENCRYPTED} credential fails AEAD verification so forged or corrupted
+   * ciphertexts bypass the cache completely.
+   *
+   * <p>When an active {@link VerifiedCaller} matches {@code principal}'s exact name and wire
+   * credential, its verified trust tier, scope claims, and underlying credential digest are used so
+   * randomized per-request AEAD ciphertexts of the same bearer token achieve cache hits while
+   * distinct bearer tokens, trust tiers, worker scopes, and runtime runs remain strictly isolated.
+   */
+  @Nullable
+  private CallerScopeKey resolveCallerScopeKey(@Nullable Principal principal) {
+    if (principal == null) {
+      return CallerScopeKey.forRawCredential(null, null);
+    }
+
+    Credential principalCred = principal.getFullCredential();
+    VerifiedCaller activeCaller = callerIdentityAccessor.getVerifiedCaller().orElse(null);
+    if (activeCaller != null
+        && Objects.equals(activeCaller.getPrincipalName(), principal.getName())
+        && credentialsEqual(activeCaller.getCredential().orElse(null), principalCred)) {
+      String digest = activeCaller.getCredentialDigest()
+          .orElseGet(() -> computeRawCredentialDigest(principalCred));
+      return CallerScopeKey.forVerifiedCaller(activeCaller,
+          principalCred == null ? null : principalCred.getType(), digest);
+    }
+
+    if (principalCred != null
+        && principalCred.getType() == Credential.CredentialType.EXTERNAL_ENCRYPTED) {
+      CredentialCipherService cipher = this.credentialCipherService;
+      if (cipher != null && cipher.isEncryptionEnabled()) {
+        try {
+          Credential unwrapped = cipher.unwrapExternalCredential(principal.getName(), principalCred);
+          return CallerScopeKey.forUnwrappedExternalEncrypted(
+              computeExternalEncryptedDigest(unwrapped.getValue()));
+        } catch (CipherException e) {
+          LOG.debug("Bypassing authorization cache for unverifiable encrypted credential on '{}'",
+              principal.getName());
+          return null;
+        }
+      }
+    }
+
+    return CallerScopeKey.forRawCredential(
+        principalCred == null ? null : principalCred.getType(),
+        computeRawCredentialDigest(principalCred));
+  }
+
+  /**
+   * Value-based equality for {@link Credential} (which uses identity equality in {@code cdap-proto}).
+   */
+  private boolean credentialsEqual(@Nullable Credential left, @Nullable Credential right) {
+    if (left == right) {
+      return true;
+    }
+    if (left == null || right == null) {
+      return false;
+    }
+    return left.getType() == right.getType()
+        && Objects.equals(left.getValue(), right.getValue());
+  }
+
+  /**
+   * Computes a domain-separated SHA-256 Base64 digest over a decrypted external bearer credential,
+   * matching {@code StrictCredentialVerifier}'s digest derivation.
+   */
+  private String computeExternalEncryptedDigest(@Nullable String plaintextValue) {
+    return sha256Base64("external-encrypted\0", plaintextValue);
+  }
+
+  /**
+   * Computes a domain-separated SHA-256 Base64 digest over a raw wire credential value.
+   */
+  @Nullable
+  private String computeRawCredentialDigest(@Nullable Credential credential) {
+    if (credential == null || credential.getValue() == null) {
+      return null;
+    }
+    return sha256Base64("raw-credential\0", credential.getValue());
+  }
+
+  /**
+   * Computes a SHA-256 Base64 digest with an explicit domain separator prefix.
+   */
+  private String sha256Base64(String domainPrefix, @Nullable String value) {
+    try {
+      MessageDigest digest = MessageDigest.getInstance("SHA-256");
+      digest.update(domainPrefix.getBytes(StandardCharsets.UTF_8));
+      if (value != null) {
+        digest.update(value.getBytes(StandardCharsets.UTF_8));
+      }
+      return Base64.getEncoder().encodeToString(digest.digest());
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException("SHA-256 unavailable", e);
+    }
+  }
+
+  /**
+   * Cache key binding {@link AuthorizationPrivilege} to a {@link CallerScopeKey} so cached
+   * decisions can never be replayed across trust tiers, delegation/runtime scopes, or distinct
+   * bearer secrets while still hitting across randomized AEAD ciphertexts of the same token.
+   */
+  private static final class ScopedPrivilegeKey {
+
+    private final AuthorizationPrivilege privilege;
+    private final CallerScopeKey callerScopeKey;
+
+    ScopedPrivilegeKey(AuthorizationPrivilege privilege, CallerScopeKey callerScopeKey) {
+      this.privilege = privilege;
+      this.callerScopeKey = callerScopeKey;
+    }
+
+    AuthorizationPrivilege getPrivilege() {
+      return privilege;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (!(o instanceof ScopedPrivilegeKey)) {
+        return false;
+      }
+      ScopedPrivilegeKey that = (ScopedPrivilegeKey) o;
+      return Objects.equals(privilege, that.privilege)
+          && Objects.equals(callerScopeKey, that.callerScopeKey);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(privilege, callerScopeKey);
+    }
+
+    @Override
+    public String toString() {
+      return "ScopedPrivilegeKey{privilege=" + privilege
+          + ", callerScope=" + callerScopeKey + '}';
+    }
+  }
+
+  /**
+   * Cryptographic cache-isolation scope capturing verified caller tier, worker/runtime/delegation
+   * bindings, credential type, and a non-reversible SHA-256 digest of the underlying secret.
+   */
+  private static final class CallerScopeKey {
+
+    @Nullable
+    private final CallerTrustTier trustTier;
+    @Nullable
+    private final WorkerScope delegatedViaWorker;
+    @Nullable
+    private final String boundNamespace;
+    @Nullable
+    private final ProgramRunId boundRunId;
+    @Nullable
+    private final String allowedSecureKey;
+    private final boolean readOnlyDelegation;
+    @Nullable
+    private final Credential.CredentialType credentialType;
+    @Nullable
+    private final String secretDigest;
+
+    private CallerScopeKey(@Nullable CallerTrustTier trustTier,
+        @Nullable WorkerScope delegatedViaWorker,
+        @Nullable String boundNamespace,
+        @Nullable ProgramRunId boundRunId,
+        @Nullable String allowedSecureKey,
+        boolean readOnlyDelegation,
+        @Nullable Credential.CredentialType credentialType,
+        @Nullable String secretDigest) {
+      this.trustTier = trustTier;
+      this.delegatedViaWorker = delegatedViaWorker;
+      this.boundNamespace = boundNamespace;
+      this.boundRunId = boundRunId;
+      this.allowedSecureKey = allowedSecureKey;
+      this.readOnlyDelegation = readOnlyDelegation;
+      this.credentialType = credentialType;
+      this.secretDigest = secretDigest;
+    }
+
+    static CallerScopeKey forVerifiedCaller(VerifiedCaller caller,
+        @Nullable Credential.CredentialType credentialType, @Nullable String secretDigest) {
+      return new CallerScopeKey(
+          caller.getTrustTier(),
+          caller.getDelegatedViaWorker().orElse(null),
+          caller.getBoundNamespace().orElse(null),
+          caller.getBoundRunId().orElse(null),
+          caller.getAllowedSecureKey().orElse(null),
+          caller.isReadOnlyDelegation(),
+          credentialType,
+          secretDigest);
+    }
+
+    static CallerScopeKey forUnwrappedExternalEncrypted(String secretDigest) {
+      return new CallerScopeKey(
+          CallerTrustTier.EXTERNAL_USER,
+          null,
+          null,
+          null,
+          null,
+          false,
+          Credential.CredentialType.EXTERNAL_ENCRYPTED,
+          secretDigest);
+    }
+
+    static CallerScopeKey forRawCredential(@Nullable Credential.CredentialType credentialType,
+        @Nullable String secretDigest) {
+      return new CallerScopeKey(null, null, null, null, null, false, credentialType, secretDigest);
+    }
+
+    @Override
+    public boolean equals(Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (!(o instanceof CallerScopeKey)) {
+        return false;
+      }
+      CallerScopeKey that = (CallerScopeKey) o;
+      return readOnlyDelegation == that.readOnlyDelegation
+          && trustTier == that.trustTier
+          && delegatedViaWorker == that.delegatedViaWorker
+          && Objects.equals(boundNamespace, that.boundNamespace)
+          && Objects.equals(boundRunId, that.boundRunId)
+          && Objects.equals(allowedSecureKey, that.allowedSecureKey)
+          && credentialType == that.credentialType
+          && Objects.equals(secretDigest, that.secretDigest);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(trustTier, delegatedViaWorker, boundNamespace, boundRunId,
+          allowedSecureKey, readOnlyDelegation, credentialType, secretDigest);
+    }
+
+    @Override
+    public String toString() {
+      return "CallerScopeKey{trustTier=" + trustTier
+          + ", delegatedViaWorker=" + delegatedViaWorker
+          + ", boundNamespace='" + boundNamespace + '\''
+          + ", credentialType=" + credentialType + '}';
+    }
   }
 
   private static class VisibilityKey {
 
     private final Principal principal;
     private final EntityId entityId;
+    private final CallerScopeKey callerScopeKey;
 
-    VisibilityKey(Principal principal, EntityId entityId) {
+    VisibilityKey(Principal principal, EntityId entityId, CallerScopeKey callerScopeKey) {
       this.principal = principal;
       this.entityId = entityId;
+      this.callerScopeKey = callerScopeKey;
     }
 
     public Principal getPrincipal() {
@@ -464,12 +761,13 @@ public class RemoteAccessEnforcer extends AbstractAccessEnforcer {
       }
       VisibilityKey that = (VisibilityKey) o;
       return Objects.equals(principal, that.principal)
-          && Objects.equals(entityId, that.entityId);
+          && Objects.equals(entityId, that.entityId)
+          && Objects.equals(callerScopeKey, that.callerScopeKey);
     }
 
     @Override
     public int hashCode() {
-      return Objects.hash(principal, entityId);
+      return Objects.hash(principal, entityId, callerScopeKey);
     }
 
     @Override
@@ -477,6 +775,7 @@ public class RemoteAccessEnforcer extends AbstractAccessEnforcer {
       return "VisibilityKey {"
           + "principal=" + principal
           + ", entityId=" + entityId
+          + ", callerScope=" + callerScopeKey
           + '}';
     }
   }

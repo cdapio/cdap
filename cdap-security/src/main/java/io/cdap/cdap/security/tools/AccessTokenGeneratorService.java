@@ -50,9 +50,12 @@ import io.cdap.http.NettyHttpService;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.EnumSet;
+import java.util.Set;
 import javax.ws.rs.DefaultValue;
 import javax.ws.rs.GET;
 import javax.ws.rs.Path;
@@ -125,6 +128,9 @@ public class AccessTokenGeneratorService extends DaemonMain {
   @Path(Constants.Gateway.INTERNAL_API_VERSION_3 + "/accesstoken")
   public static class TokenGeneratorHttpHandler extends AbstractHttpHandler {
 
+    private static final Set<UserIdentity.IdentifierType> ALLOWED_IDENTIFIER_TYPES =
+        EnumSet.of(UserIdentity.IdentifierType.INTERNAL, UserIdentity.IdentifierType.EXTERNAL);
+
     private final CConfiguration cConf;
     private final TokenManager tokenManager;
     private final Codec<AccessToken> tokenCodec;
@@ -137,18 +143,33 @@ public class AccessTokenGeneratorService extends DaemonMain {
       this.tokenCodec = tokenCodec;
     }
 
+    /**
+     * Generates a signed access token restricted strictly to {@code INTERNAL} or {@code EXTERNAL}
+     * identifier types (rejecting worker, preview, runtime, and delegation token types).
+     */
     @GET
     @Path("/")
     public void getToken(FullHttpRequest request, HttpResponder responder,
         @QueryParam("username") String username,
         @QueryParam("identifierType") @DefaultValue("INTERNAL") String identifierType)
         throws IOException, BadRequestException {
+      if (username == null || username.trim().isEmpty()) {
+        throw new BadRequestException("Query parameter 'username' must not be empty.");
+      }
       UserIdentity.IdentifierType type;
       try {
         type = UserIdentity.IdentifierType.valueOf(identifierType);
       } catch (IllegalArgumentException e) {
         throw new BadRequestException(String.format("Invalid identifierType. Valid values: %s",
-            Joiner.on(',').join(UserIdentity.IdentifierType.values())));
+            Joiner.on(',').join(ALLOWED_IDENTIFIER_TYPES)));
+      }
+      if (!ALLOWED_IDENTIFIER_TYPES.contains(type)) {
+        throw new BadRequestException(String.format("Invalid identifierType. Valid values: %s",
+            Joiner.on(',').join(ALLOWED_IDENTIFIER_TYPES)));
+      }
+      if (type == UserIdentity.IdentifierType.INTERNAL
+          && Constants.Security.Authentication.RUNTIME_IDENTITY.equals(username)) {
+        throw new BadRequestException("Cannot mint INTERNAL token for reserved runtime identity.");
       }
       long expirationTime = cConf.getLong(Constants.Security.TOKEN_EXPIRATION);
       long issueTime = System.currentTimeMillis();
@@ -219,7 +240,15 @@ public class AccessTokenGeneratorService extends DaemonMain {
     }
     if (commandLine.hasOption("t")) {
       cConf.setInt(Constants.Security.TOKEN_EXPIRATION,
-          (int) commandLine.getParsedOptionValue("e"));
+          (int) commandLine.getParsedOptionValue("t"));
+    }
+
+    String bindHost = cConf.get(ADDRESS_CONFIG, ADDRESS_DEFAULT);
+    InetAddress bindAddress = InetAddress.getByName(bindHost);
+    if (!bindAddress.isLoopbackAddress()) {
+      throw new IllegalArgumentException(
+          String.format("AccessTokenGeneratorService must bind strictly to a loopback address "
+              + "(got '%s').", bindHost));
     }
 
     Injector injector = createInjector(cConf);
@@ -230,7 +259,7 @@ public class AccessTokenGeneratorService extends DaemonMain {
         injector.getInstance(CommonNettyHttpServiceFactory.class);
     NettyHttpService.Builder builder = serviceFactory.builder("accesstoken.generator",
             ChannelAuthenticationMode.LOOPBACK_LOCAL)
-        .setHost(cConf.get(ADDRESS_CONFIG, ADDRESS_DEFAULT))
+        .setHost(bindHost)
         .setPort(cConf.getInt(PORT_CONFIG, PORT_DEFAULT))
         .setExecThreadPoolSize(cConf.getInt(EXEC_POOL_SIZE_CONFIG, EXEC_POOL_SIZE_DEFAULT))
         .setWorkerThreadPoolSize(cConf.getInt(WORKER_POOL_SIZE_CONFIG, WORKER_POOL_SIZE_DEFAULT))

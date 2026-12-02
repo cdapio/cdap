@@ -25,7 +25,7 @@ import com.google.inject.Injector;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
+import io.cdap.cdap.common.encryption.DisabledCredentialCipherService;
 import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.internal.guava.reflect.TypeToken;
@@ -33,7 +33,6 @@ import io.cdap.cdap.internal.guice.AppFabricTestModule;
 import io.cdap.cdap.security.auth.AuthenticationMode;
 import io.cdap.cdap.security.auth.TokenValidator;
 import io.cdap.cdap.security.auth.UserIdentityExtractor;
-import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.guice.ExternalAuthenticationModule;
 import io.cdap.cdap.security.server.GrantAccessToken;
 import java.io.IOException;
@@ -127,7 +126,7 @@ public class AuthServerAnnounceTest {
     @Override
     protected void startUp() {
       SConfiguration sConfiguration = SConfiguration.create();
-      Injector injector = Guice.createInjector(new CoreSecurityRuntimeModule().getInMemoryModules(),
+      Injector injector = Guice.createInjector(
           new ExternalAuthenticationModule(),
           new InMemoryDiscoveryModule(),
           new AppFabricTestModule(cConf));
@@ -145,7 +144,7 @@ public class AuthServerAnnounceTest {
           new NettyRouter(cConf, sConfiguration, InetAddresses.forString(hostname),
               new RouterServiceLookup(cConf, (DiscoveryServiceClient) discoveryService,
                   new RouterPathLookup()),
-              validator, userIdentityExtractor, discoveryServiceClient, new NoOpAeadCipher());
+              validator, userIdentityExtractor, discoveryServiceClient, new DisabledCredentialCipherService());
       Services.startAndWait(router);
     }
 

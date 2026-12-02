@@ -17,12 +17,16 @@
 package io.cdap.cdap.gateway.handlers.meta;
 
 import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
 import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.HttpExceptionHandler;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
 import io.cdap.cdap.common.internal.guava.ClassPath;
 import io.cdap.cdap.common.internal.remote.MethodArgument;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.VerifiedCaller;
+import io.cdap.cdap.proto.codec.EntityIdTypeAdapter;
 import io.cdap.cdap.proto.id.EntityId;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.security.Authorizable;
@@ -30,6 +34,7 @@ import io.cdap.cdap.proto.security.GrantedPermission;
 import io.cdap.cdap.proto.security.Permission;
 import io.cdap.cdap.proto.security.Principal;
 import io.cdap.cdap.proto.security.Role;
+import io.cdap.cdap.proto.security.VisibilityRequest;
 import io.cdap.cdap.security.spi.authorization.NoOpAccessController;
 import io.cdap.cdap.security.spi.authorization.PermissionManager;
 import io.cdap.common.http.HttpMethod;
@@ -88,7 +93,9 @@ public class RemotePrivilegesHandlerTest {
   @BeforeClass
   public static void setup() throws Exception {
     RemotePrivilegesHandler handler = new RemotePrivilegesHandler(permissionManager,
-        new NoOpAccessController());
+        new NoOpAccessController(),
+        allowedTiers -> new VerifiedCaller.Builder(
+            CallerTrustTier.SYSTEM, "system").build());
     httpService = NettyHttpService.builder("RemotePrivilegesHandlerTest")
         .setHttpHandlers(handler)
         .setExceptionHandler(new HttpExceptionHandler())
@@ -219,6 +226,60 @@ public class RemotePrivilegesHandlerTest {
     Call call = permissionManager.onlyCall();
     Assert.assertEquals("listGrants", call.method);
     Assert.assertNull(call.principal);
+  }
+
+  /**
+   * Verifies that {@code /isVisible} always includes every requested {@link EntityId} in the
+   * returned status map (marking non-visible entities {@code UNAUTHORIZED}) so
+   * {@code RemoteAccessEnforcer.loadVisibility} never sees a missing entry.
+   */
+  @Test
+  public void testIsVisiblePopulatesEveryRequestedEntityIncludingUnauthorized() throws Exception {
+    NamespaceId visibleNs = new NamespaceId("visibleNs");
+    NamespaceId hiddenNs = new NamespaceId("hiddenNs");
+
+    RemotePrivilegesHandler filteringHandler = new RemotePrivilegesHandler(
+        permissionManager,
+        new NoOpAccessController() {
+          @Override
+          public Set<? extends EntityId> isVisible(Set<? extends EntityId> entityIds,
+              Principal principal) {
+            return Collections.singleton(visibleNs);
+          }
+        },
+        allowedTiers -> new VerifiedCaller.Builder(
+            CallerTrustTier.SYSTEM, "system").build());
+
+    NettyHttpService svc = NettyHttpService.builder("RemotePrivilegesIsVisibleTest")
+        .setHttpHandlers(filteringHandler)
+        .setExceptionHandler(new HttpExceptionHandler())
+        .build();
+    svc.start();
+    try {
+      InetSocketAddress addr = svc.getBindAddress();
+      URL url = new URL(String.format("http://%s:%d/v1/execute/isVisible",
+          addr.getHostName(), addr.getPort()));
+      Gson entityGson = new GsonBuilder()
+          .registerTypeAdapter(EntityId.class,
+              new EntityIdTypeAdapter())
+          .create();
+      VisibilityRequest visReq =
+          new VisibilityRequest(
+              new Principal("alice", Principal.PrincipalType.USER),
+              new HashSet<>(Arrays.asList(visibleNs, hiddenNs)));
+      String body = entityGson.toJson(visReq);
+      HttpResponse response = HttpRequests.execute(
+          HttpRequest.builder(HttpMethod.POST, url).withBody(body).build(),
+          new DefaultHttpRequestConfig(false));
+      Assert.assertEquals(response.getResponseBodyAsString(), 200, response.getResponseCode());
+      String respBody = response.getResponseBodyAsString();
+      Assert.assertTrue("Expected visibleNs AUTHORIZED in response: " + respBody,
+          respBody.contains("visibleNs") && respBody.contains("AUTHORIZED"));
+      Assert.assertTrue("Expected hiddenNs UNAUTHORIZED in response: " + respBody,
+          respBody.contains("hiddenNs") && respBody.contains("UNAUTHORIZED"));
+    } finally {
+      svc.stop();
+    }
   }
 
   /**

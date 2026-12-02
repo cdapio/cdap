@@ -25,6 +25,7 @@ import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.security.auth.CallerTrustTier;
 import io.cdap.cdap.common.security.auth.TokenClaimsCodec;
 import io.cdap.cdap.common.security.auth.VerifiedCaller;
+import io.cdap.cdap.proto.id.ProgramRunId;
 import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.proto.security.Principal;
 import io.cdap.cdap.security.auth.AccessToken;
@@ -38,6 +39,8 @@ import io.cdap.cdap.security.spi.encryption.CipherException;
 import java.io.IOException;
 import java.util.Base64;
 import java.util.Objects;
+import java.util.Optional;
+import javax.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -49,7 +52,9 @@ public final class DefaultVerifiedPrincipalResolver implements VerifiedPrincipal
 
   private static final Logger LOG = LoggerFactory.getLogger(DefaultVerifiedPrincipalResolver.class);
 
+  @Nullable
   private final TokenManager tokenManager;
+  @Nullable
   private final Codec<AccessToken> accessTokenCodec;
   private final CredentialCipherService cipherService;
   private final TokenClaimsCodec claimsCodec;
@@ -58,23 +63,28 @@ public final class DefaultVerifiedPrincipalResolver implements VerifiedPrincipal
   private final boolean proxyRequireCredential;
 
   /**
-   * Package-private Guice constructor injecting exposed interfaces only.
+   * Package-private constructor injecting exposed interfaces only. Fails fast if internal
+   * authentication is enabled without a {@link TokenManager} and {@code Codec<AccessToken>}.
    *
    * @param cConf cluster configuration
-   * @param tokenManager token manager for HMAC verification
+   * @param tokenManager token manager for HMAC verification (mandatory when internal auth enabled)
    * @param accessTokenCodec exposed {@code Codec<AccessToken>}
    * @param cipherService unified credential AEAD service
    * @param claimsCodec token claims codec
    */
   @Inject
-  DefaultVerifiedPrincipalResolver(CConfiguration cConf, TokenManager tokenManager,
-      Codec<AccessToken> accessTokenCodec, CredentialCipherService cipherService,
+  DefaultVerifiedPrincipalResolver(CConfiguration cConf, @Nullable TokenManager tokenManager,
+      @Nullable Codec<AccessToken> accessTokenCodec, CredentialCipherService cipherService,
       TokenClaimsCodec claimsCodec) {
-    this.tokenManager = Objects.requireNonNull(tokenManager, "tokenManager");
-    this.accessTokenCodec = Objects.requireNonNull(accessTokenCodec, "accessTokenCodec");
+    this.internalAuthEnabled = SecurityUtil.isInternalAuthEnabled(cConf);
+    if (this.internalAuthEnabled && (tokenManager == null || accessTokenCodec == null)) {
+      throw new IllegalStateException(
+          "TokenManager and Codec<AccessToken> are required when internal auth is enabled");
+    }
+    this.tokenManager = tokenManager;
+    this.accessTokenCodec = accessTokenCodec;
     this.cipherService = Objects.requireNonNull(cipherService, "cipherService");
     this.claimsCodec = Objects.requireNonNull(claimsCodec, "claimsCodec");
-    this.internalAuthEnabled = SecurityUtil.isInternalAuthEnabled(cConf);
     AuthenticationMode mode = cConf.getEnum(Constants.Security.Authentication.MODE,
         AuthenticationMode.MANAGED);
     this.proxyMode = mode == AuthenticationMode.PROXY;
@@ -156,16 +166,16 @@ public final class DefaultVerifiedPrincipalResolver implements VerifiedPrincipal
         return new ResolvedPrincipal(systemCaller, subjectPrincipal);
 
       case RUNTIME:
-        if (!Constants.Security.Authentication.RUNTIME_IDENTITY.equals(identity.getUsername())
-            || !Constants.Security.Authentication.RUNTIME_IDENTITY.equals(
-                subjectPrincipal.getName())
-            || !claims.getBoundRunId().isPresent()) {
+        Optional<ProgramRunId> boundRunId = claimsCodec.parseRuntimeRunId(identity.getUsername());
+        if (!Constants.Security.Authentication.RUNTIME_IDENTITY.equals(subjectPrincipal.getName())
+            || !boundRunId.isPresent()) {
           throw new UnauthorizedException("Invalid run-bound RUNTIME credential");
         }
         VerifiedCaller runtimeCaller = new VerifiedCaller.Builder(
             CallerTrustTier.RUNTIME, Constants.Security.Authentication.RUNTIME_IDENTITY)
             .setCredential(credential)
-            .setBoundRunId(claims.getBoundRunId().get())
+            .setBoundRunId(boundRunId.get())
+            .setAllowedOAuthCredential(claims.getAllowedOAuthCredential().orElse(null))
             .build();
         return new ResolvedPrincipal(runtimeCaller, subjectPrincipal);
 
@@ -288,6 +298,9 @@ public final class DefaultVerifiedPrincipalResolver implements VerifiedPrincipal
    * Decodes and HMAC/expiry-validates a Base64-encoded {@link AccessToken}.
    */
   private AccessToken decodeAndValidateToken(String encodedToken) throws AccessException {
+    if (tokenManager == null || accessTokenCodec == null) {
+      throw new UnauthorizedException("Token verification is unavailable");
+    }
     try {
       byte[] decoded = Base64.getDecoder().decode(encodedToken);
       AccessToken token = accessTokenCodec.decode(decoded);

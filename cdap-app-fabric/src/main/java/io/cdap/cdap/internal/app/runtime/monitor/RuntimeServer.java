@@ -26,11 +26,11 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.discovery.ResolvingDiscoverable;
 import io.cdap.cdap.common.discovery.URIScheme;
-import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.security.HttpsEnabler;
 import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
-import io.cdap.cdap.security.impersonation.SecurityUtil;
+import io.cdap.cdap.common.security.auth.EndpointAuthPolicyFragment;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
 import io.cdap.http.ChannelPipelineModifier;
 import io.cdap.http.HttpHandler;
 import io.cdap.http.HttpResponder;
@@ -40,7 +40,6 @@ import io.netty.handler.codec.http.DefaultHttpHeaders;
 import io.netty.handler.codec.http.HttpContentDecompressor;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
-import io.netty.util.concurrent.EventExecutor;
 import java.util.Set;
 import org.apache.twill.common.Cancellable;
 import org.apache.twill.discovery.Discoverable;
@@ -59,26 +58,27 @@ public class RuntimeServer extends AbstractIdleService {
   private final DiscoveryService discoveryService;
   private Cancellable cancelDiscovery;
 
+  /**
+   * Constructs {@link RuntimeServer} backed by {@link ChannelAuthenticationMode#STRICT} and its
+   * co-located {@link EndpointAuthPolicyFragment} set (with token-derived runtime identity
+   * verification handled inside {@code StrictCredentialVerifier} rather than a pre-auth
+   * {@code RuntimeIdentityHandler}).
+   */
   @Inject
   RuntimeServer(CConfiguration cConf, SConfiguration sConf,
       @Named(Constants.Service.RUNTIME) Set<HttpHandler> handlers,
+      @Named(Constants.Service.RUNTIME) Set<EndpointAuthPolicyFragment> policyFragments,
       DiscoveryService discoveryService,
       CommonNettyHttpServiceFactory commonNettyHttpServiceFactory) {
+    ServiceEndpointAuthPolicy endpointAuthPolicy = new ServiceEndpointAuthPolicy(policyFragments);
     NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(
-            Constants.Service.RUNTIME, ChannelAuthenticationMode.STRICT)
+            Constants.Service.RUNTIME, ChannelAuthenticationMode.STRICT, endpointAuthPolicy)
         .setHttpHandlers(handlers)
         .setExceptionHandler(new RuntimeHttpExceptionHandler())
         .setChannelPipelineModifier(new ChannelPipelineModifier() {
           @Override
           public void modify(ChannelPipeline pipeline) {
             pipeline.addAfter("compressor", "decompressor", new HttpContentDecompressor());
-            if (enableRuntimeIdentity(cConf)) {
-              EventExecutor executor = pipeline.context(
-                  CommonNettyHttpServiceBuilder.AUTHENTICATOR_NAME).executor();
-              pipeline.addBefore(executor, CommonNettyHttpServiceBuilder.AUTHENTICATOR_NAME,
-                  "identity-handler",
-                  new RuntimeIdentityHandler(cConf));
-            }
           }
         })
         .setHost(cConf.get(Constants.RuntimeMonitor.BIND_ADDRESS))
@@ -90,16 +90,6 @@ public class RuntimeServer extends AbstractIdleService {
 
     this.httpService = builder.build();
     this.discoveryService = discoveryService;
-  }
-
-  /**
-   * Enable the runtime identity handler if security is enabled AND either internal auth is enabled
-   * OR runtime identity backwards compatibility mode is disabled.
-   */
-  private boolean enableRuntimeIdentity(CConfiguration cConf) {
-    return cConf.getBoolean(Constants.Security.ENABLED, false)
-        && (SecurityUtil.isInternalAuthEnabled(cConf)
-        || !cConf.getBoolean(Constants.Security.RUNTIME_IDENTITY_COMPATIBILITY_ENABLED));
   }
 
   @Override

@@ -29,6 +29,8 @@ import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.internal.remote.DefaultInternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.VerifiedCaller;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.utils.Tasks;
 import io.cdap.cdap.logging.appender.LogMessage;
@@ -79,7 +81,10 @@ public class LogBufferHandlerTest {
     ConcurrentLogBufferWriter writer = new ConcurrentLogBufferWriter(cConf, ImmutableList.of(pipeline), () -> { });
 
     NettyHttpService httpService = NettyHttpService.builder("RemoteAppenderTest")
-      .setHttpHandlers(new LogBufferHandler(writer))
+      .setHttpHandlers(new LogBufferHandler(writer,
+          allowedTiers -> new VerifiedCaller.Builder(
+              CallerTrustTier.SYSTEM, "test").build(),
+          cConf.getInt(Constants.Logging.NUM_PARTITIONS)))
       .setExceptionHandler(new HttpExceptionHandler())
       .build();
 

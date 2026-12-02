@@ -20,10 +20,20 @@ import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
+import io.cdap.cdap.common.security.auth.CallerIdentityAccessor;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
+import io.cdap.cdap.common.security.auth.VerifiedCaller;
 import io.cdap.cdap.internal.app.services.ApplicationLifecycleService;
 import io.cdap.cdap.internal.app.store.state.AppStateKey;
 import io.cdap.cdap.internal.app.store.state.AppStateKeyValue;
+import io.cdap.cdap.proto.id.ApplicationId;
 import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.proto.id.ProgramRunId;
+import io.cdap.cdap.proto.security.StandardPermission;
+import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
+import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
+import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HttpHandler;
 import io.cdap.http.HttpResponder;
@@ -31,6 +41,7 @@ import io.netty.handler.codec.http.EmptyHttpHeaders;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
+import java.util.Objects;
 import java.util.Optional;
 import javax.ws.rs.DELETE;
 import javax.ws.rs.GET;
@@ -39,7 +50,7 @@ import javax.ws.rs.Path;
 import javax.ws.rs.PathParam;
 
 /**
- * Internal {@link HttpHandler} for Application State Management
+ * Internal {@link HttpHandler} for Application State Management.
  */
 @Singleton
 @Path(Constants.Gateway.INTERNAL_API_VERSION_3)
@@ -47,12 +58,33 @@ public class AppStateHandler extends AbstractHttpHandler {
 
   private final ApplicationLifecycleService applicationLifecycleService;
   private final NamespaceQueryAdmin namespaceQueryAdmin;
+  private final AccessEnforcer accessEnforcer;
+  private final AuthenticationContext authenticationContext;
+  private final CallerIdentityAccessor callerIdentityAccessor;
 
+  /**
+   * Constructs an {@link AppStateHandler}.
+   *
+   * @param applicationLifecycleService application lifecycle service managing app state
+   * @param namespaceQueryAdmin namespace query admin
+   * @param accessEnforcer RBAC enforcer authorizing application state reads and mutations
+   * @param authenticationContext caller authentication context
+   * @param callerIdentityAccessor verified caller accessor enforcing bound-app scoping for
+   *     {@link CallerTrustTier#RUNTIME} callers
+   */
   @Inject
   public AppStateHandler(ApplicationLifecycleService applicationLifecycleService,
-      NamespaceQueryAdmin namespaceQueryAdmin) {
+      NamespaceQueryAdmin namespaceQueryAdmin,
+      AccessEnforcer accessEnforcer,
+      AuthenticationContext authenticationContext,
+      CallerIdentityAccessor callerIdentityAccessor) {
     this.applicationLifecycleService = applicationLifecycleService;
     this.namespaceQueryAdmin = namespaceQueryAdmin;
+    this.accessEnforcer = Objects.requireNonNull(accessEnforcer, "accessEnforcer");
+    this.authenticationContext = Objects.requireNonNull(authenticationContext,
+        "authenticationContext");
+    this.callerIdentityAccessor = Objects.requireNonNull(callerIdentityAccessor,
+        "callerIdentityAccessor");
   }
 
   /**
@@ -62,10 +94,13 @@ public class AppStateHandler extends AbstractHttpHandler {
    */
   @GET
   @Path("/namespaces/{namespace}/apps/{app-name}/states/{state-key}")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void getState(HttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace,
       @PathParam("app-name") String appName,
       @PathParam("state-key") String stateKey) throws Exception {
+    enforceAppStateAccess(namespace, appName, StandardPermission.GET);
     NamespaceId namespaceId = validateInput(namespace, appName, stateKey);
     AppStateKey appStateKeyRequest = new AppStateKey(namespaceId, appName, stateKey);
     Optional<byte[]> appStateResponse = applicationLifecycleService.getState(appStateKeyRequest);
@@ -82,10 +117,13 @@ public class AppStateHandler extends AbstractHttpHandler {
    */
   @PUT
   @Path("/namespaces/{namespace}/apps/{app-name}/states/{state-key}")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void saveState(FullHttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace,
       @PathParam("app-name") String appName,
       @PathParam("state-key") String stateKey) throws Exception {
+    enforceAppStateAccess(namespace, appName, StandardPermission.UPDATE);
     byte[] stateValue = new byte[request.content().readableBytes()];
     request.content().readBytes(stateValue);
 
@@ -101,11 +139,14 @@ public class AppStateHandler extends AbstractHttpHandler {
    */
   @DELETE
   @Path("/namespaces/{namespace}/apps/{app-name}/states/{state-key}")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void deleteState(HttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace,
       @PathParam("app-name") String appName,
       @PathParam("state-key") String stateKey)
       throws Exception {
+    enforceAppStateAccess(namespace, appName, StandardPermission.UPDATE);
     NamespaceId namespaceId = validateInput(namespace, appName, stateKey);
     AppStateKey appStateKeyRequest = new AppStateKey(namespaceId, appName, stateKey);
     applicationLifecycleService.deleteState(appStateKeyRequest);
@@ -117,13 +158,37 @@ public class AppStateHandler extends AbstractHttpHandler {
    */
   @DELETE
   @Path("/namespaces/{namespace}/apps/{app-name}/states")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void deleteAllStates(HttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace,
       @PathParam("app-name") String appName)
       throws Exception {
+    enforceAppStateAccess(namespace, appName, StandardPermission.UPDATE);
     NamespaceId namespaceId = validateInput(namespace, appName);
     applicationLifecycleService.deleteAllStates(namespaceId, appName);
     responder.sendStatus(HttpResponseStatus.OK);
+  }
+
+  /**
+   * Enforces authorization and bound-application scoping before querying namespace existence so
+   * unauthorized callers cannot probe namespace existence and {@link CallerTrustTier#RUNTIME}
+   * callers can only access state belonging to their own bound {@code (namespace, appName)}.
+   */
+  private void enforceAppStateAccess(String namespace, String appName,
+      StandardPermission permission) throws Exception {
+    NamespaceId namespaceId = new NamespaceId(namespace);
+    ApplicationId appId = namespaceId.app(appName);
+    Optional<VerifiedCaller> callerOpt = callerIdentityAccessor.getVerifiedCaller();
+    if (callerOpt.isPresent() && callerOpt.get().getTrustTier() == CallerTrustTier.RUNTIME) {
+      ProgramRunId boundRun = callerOpt.get().getBoundRunId().orElse(null);
+      if (boundRun == null
+          || !namespace.equals(boundRun.getNamespace())
+          || !appName.equals(boundRun.getApplication())) {
+        throw new UnauthorizedException("Forbidden");
+      }
+    }
+    accessEnforcer.enforce(appId, authenticationContext.getPrincipal(), permission);
   }
 
   private NamespaceId validateInput(String namespace, String appName)

@@ -31,6 +31,7 @@ import io.cdap.cdap.common.namespace.InMemoryNamespaceAdmin;
 import io.cdap.cdap.common.security.HttpsEnabler;
 import io.cdap.cdap.proto.NamespaceMeta;
 import io.cdap.cdap.security.auth.context.AuthenticationTestContext;
+import io.cdap.cdap.security.spi.authorization.NoOpAccessController;
 import io.cdap.cdap.security.store.FileSecureStoreService;
 import io.cdap.cdap.security.store.SecureStoreHandler;
 import io.cdap.cdap.security.store.SecureStoreInternalHandler;
@@ -77,7 +78,9 @@ public class RemoteSecureStoreTest {
     httpService = new HttpsEnabler().configureKeyStore(conf, sConf).enable(
       NettyHttpService.builder("remoteSecureStoreTest")
       .setHttpHandlers(new SecureStoreHandler(fileSecureStoreService, fileSecureStoreService),
-          new SecureStoreInternalHandler(fileSecureStoreService, fileSecureStoreService))
+          new SecureStoreInternalHandler(fileSecureStoreService, fileSecureStoreService,
+              new NoOpAccessController(),
+              new AuthenticationTestContext()))
       .setExceptionHandler(new HttpExceptionHandler()))
       .build();
 

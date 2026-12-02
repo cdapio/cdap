@@ -20,6 +20,9 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.inject.TypeLiteral;
 import io.cdap.cdap.common.internal.remote.MethodArgument;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
+import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
 import io.cdap.cdap.proto.codec.EntityIdTypeAdapter;
 import io.cdap.cdap.proto.id.EntityId;
 import io.cdap.cdap.proto.security.Authorizable;
@@ -40,8 +43,10 @@ import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Queue;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -69,16 +74,31 @@ public class RemotePrivilegesHandler extends AbstractRemoteSystemOpsHandler {
 
   private final PermissionManager permissionManager;
   private final AccessEnforcer accessEnforcer;
+  private final InternalCallAuthorizer internalCallAuthorizer;
 
+  /**
+   * Creates a {@link RemotePrivilegesHandler} enforcing {@code SYSTEM}-only access on privilege
+   * administration ({@code grant}/{@code revoke}/{@code revokeAll}/{@code listPrivileges}) and
+   * {@code SYSTEM}/{@code RUNTIME} access on {@code enforce}/{@code isVisible}.
+   */
   @Inject
-  RemotePrivilegesHandler(PermissionManager permissionManager, AccessEnforcer accessEnforcer) {
+  RemotePrivilegesHandler(PermissionManager permissionManager, AccessEnforcer accessEnforcer,
+      InternalCallAuthorizer internalCallAuthorizer) {
     this.permissionManager = permissionManager;
     this.accessEnforcer = accessEnforcer;
+    this.internalCallAuthorizer = Objects.requireNonNull(internalCallAuthorizer,
+        "internalCallAuthorizer");
   }
 
+  /**
+   * Evaluates RBAC enforcement for the subject {@link Principal} supplied in the request body;
+   * restricted to {@link CallerTrustTier#SYSTEM} and {@link CallerTrustTier#RUNTIME} callers.
+   */
   @POST
   @Path("/enforce")
+  @EndpointAuth(tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.RUNTIME})
   public void enforce(FullHttpRequest request, HttpResponder responder) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM, CallerTrustTier.RUNTIME);
     AuthorizationPrivilege authorizationPrivilege = GSON.fromJson(
         request.content().toString(StandardCharsets.UTF_8),
         AuthorizationPrivilege.class);
@@ -113,7 +133,9 @@ public class RemotePrivilegesHandler extends AbstractRemoteSystemOpsHandler {
   @POST
   @Path("/isVisible")
   @SuppressWarnings("unchecked")
+  @EndpointAuth(tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.RUNTIME})
   public void isVisible(FullHttpRequest request, HttpResponder responder) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM, CallerTrustTier.RUNTIME);
     VisibilityRequest visibilityRequest = GSON.fromJson(
         request.content().toString(StandardCharsets.UTF_8),
         VisibilityRequest.class);
@@ -125,15 +147,21 @@ public class RemotePrivilegesHandler extends AbstractRemoteSystemOpsHandler {
       SecurityRequestContext.getEntityToAuthResponseMap();
     SecurityRequestContext.clearEntityToAuthResponseMap();
 
-    //For internal checks, no audit log required, so it is possible that map from SecurityRequestContext will be empty
-    // Or might contain less no of visible entities.
-    Map<? extends EntityId, AuthorizationResponse> entityToAuthResponseMapFull = entityToAuthResponseMap;
-    if (visibleEntities.size() > entityToAuthResponseMap.size()) {
-      entityToAuthResponseMapFull = visibleEntities.stream()
-        .collect(Collectors.toMap(
-          key -> key,          // Key is the entityId
-          key -> entityToAuthResponseMap.getOrDefault(key, AuthorizationResponse.Builder.defaultNotRequired())
-        ));
+    // Populate every requested EntityId so RemoteAccessEnforcer.loadVisibility never sees a
+    // missing key for non-visible RUNTIME or TASK_DELEGATION entities.
+    Map<EntityId, AuthorizationResponse> entityToAuthResponseMapFull =
+        new HashMap<>(entityIds.size());
+    for (EntityId entityId : entityIds) {
+      AuthorizationResponse existing = entityToAuthResponseMap.get(entityId);
+      if (existing != null) {
+        entityToAuthResponseMapFull.put(entityId, existing);
+      } else if (visibleEntities.contains(entityId)) {
+        entityToAuthResponseMapFull.put(entityId, AuthorizationResponse.Builder.defaultNotRequired());
+      } else {
+        entityToAuthResponseMapFull.put(entityId, new AuthorizationResponse.Builder()
+            .setAuthorized(AuthorizationResponse.AuthorizationStatus.UNAUTHORIZED)
+            .build());
+      }
     }
 
     LOG.trace("Returning a Map of entities to AuthorizationResponse for the principal {} as {}", principal,
@@ -141,9 +169,13 @@ public class RemotePrivilegesHandler extends AbstractRemoteSystemOpsHandler {
     responder.sendJson(HttpResponseStatus.OK, GSON.toJson(entityToAuthResponseMapFull));
   }
 
+  /**
+   * Lists privileges for a target principal; restricted strictly to {@link CallerTrustTier#SYSTEM}.
+   */
   @POST
   @Path("/listPrivileges")
   public void listPrivileges(FullHttpRequest request, HttpResponder responder) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     Iterator<MethodArgument> arguments = parseArguments(request);
     Principal principal = deserializeNext(arguments);
     LOG.trace("Listing grantedPermissions for principal {}", principal);
@@ -152,9 +184,13 @@ public class RemotePrivilegesHandler extends AbstractRemoteSystemOpsHandler {
     responder.sendJson(HttpResponseStatus.OK, GSON.toJson(grantedPermissions));
   }
 
+  /**
+   * Grants privileges; restricted strictly to {@link CallerTrustTier#SYSTEM}.
+   */
   @POST
   @Path("/grant")
   public void grant(FullHttpRequest request, HttpResponder responder) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     Iterator<MethodArgument> arguments = parseArguments(request);
     EntityId entityId = deserializeNext(arguments);
     Principal principal = deserializeNext(arguments);
@@ -165,9 +201,13 @@ public class RemotePrivilegesHandler extends AbstractRemoteSystemOpsHandler {
     responder.sendStatus(HttpResponseStatus.OK);
   }
 
+  /**
+   * Revokes privileges; restricted strictly to {@link CallerTrustTier#SYSTEM}.
+   */
   @POST
   @Path("/revoke")
   public void revoke(FullHttpRequest request, HttpResponder responder) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     Iterator<MethodArgument> arguments = parseArguments(request);
     EntityId entityId = deserializeNext(arguments);
     Principal principal = deserializeNext(arguments);
@@ -178,9 +218,13 @@ public class RemotePrivilegesHandler extends AbstractRemoteSystemOpsHandler {
     responder.sendStatus(HttpResponseStatus.OK);
   }
 
+  /**
+   * Revokes all privileges on an entity; restricted strictly to {@link CallerTrustTier#SYSTEM}.
+   */
   @POST
   @Path("/revokeAll")
   public void revokeAll(FullHttpRequest request, HttpResponder responder) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     Iterator<MethodArgument> arguments = parseArguments(request);
     EntityId entityId = deserializeNext(arguments);
     LOG.trace("Revoking all actions on {}", entityId);

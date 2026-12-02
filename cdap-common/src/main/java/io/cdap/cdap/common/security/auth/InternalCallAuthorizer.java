@@ -36,6 +36,19 @@ public interface InternalCallAuthorizer {
   VerifiedCaller requireTier(Set<CallerTrustTier> allowedTiers) throws AccessException;
 
   /**
+   * Verifies that the current request caller holds one of the specified trust tiers.
+   *
+   * @param first first permitted trust tier
+   * @param rest optional additional permitted trust tiers
+   * @return the verified caller satisfying the check
+   * @throws AccessException if the caller is unauthenticated or does not hold an allowed tier
+   */
+  default VerifiedCaller requireTier(CallerTrustTier first, CallerTrustTier... rest)
+      throws AccessException {
+    return requireTier(EnumSet.of(first, rest));
+  }
+
+  /**
    * Verifies that the current request caller holds the {@link CallerTrustTier#SYSTEM} trust tier.
    *
    * @return the verified system caller

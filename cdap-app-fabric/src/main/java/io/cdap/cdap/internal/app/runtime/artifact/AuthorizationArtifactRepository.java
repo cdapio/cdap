@@ -277,9 +277,12 @@ public class AuthorizationArtifactRepository implements ArtifactRepository {
 
   @Override
   public List<ArtifactInfo> getArtifactsInfo(final NamespaceId namespace) throws Exception {
-    accessEnforcer.enforceOnParent(EntityType.ARTIFACT, namespace,
-        authenticationContext.getPrincipal(),
-        StandardPermission.LIST);
+    // No authorization for system artifacts
+    if (!NamespaceId.SYSTEM.equals(namespace)) {
+      accessEnforcer.enforceOnParent(EntityType.ARTIFACT, namespace,
+          authenticationContext.getPrincipal(),
+          StandardPermission.LIST);
+    }
     return delegate.getArtifactsInfo(namespace);
   }
 }

@@ -19,12 +19,15 @@ package io.cdap.cdap.messaging.server;
 import com.google.inject.AbstractModule;
 import com.google.inject.Guice;
 import com.google.inject.Injector;
+import com.google.inject.Key;
 import com.google.inject.Scopes;
+import com.google.inject.TypeLiteral;
 import com.google.inject.name.Names;
 import com.google.inject.util.Modules;
 import io.cdap.cdap.api.common.Bytes;
 import io.cdap.cdap.api.dataset.lib.CloseableIterator;
 import io.cdap.cdap.api.metrics.MetricsCollectionService;
+import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
@@ -36,7 +39,9 @@ import io.cdap.cdap.common.guice.RemoteAuthenticatorModules;
 import io.cdap.cdap.common.internal.remote.DefaultInternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
+import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.security.auth.TokenClaimsCodec;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.messaging.DefaultMessageFetchRequest;
 import io.cdap.cdap.messaging.DefaultTopicMetadata;
@@ -76,6 +81,7 @@ import java.net.InetSocketAddress;
 import java.net.URL;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
@@ -118,7 +124,7 @@ public class MessagingHandlersInternalAuthTest {
   private static MessagingHttpService httpService;
   private static DiscoveryServiceClient discoveryServiceClient;
   private static TokenManager tokenManager;
-  private static AccessTokenCodec accessTokenCodec;
+  private static Codec<AccessToken> accessTokenCodec;
   private static MessagingService client;
   private static URL baseUrl;
 
@@ -162,7 +168,10 @@ public class MessagingHandlersInternalAuthTest {
 
     tokenManager = injector.getInstance(TokenManager.class);
     Services.startAndWait(tokenManager);
-    accessTokenCodec = injector.getInstance(AccessTokenCodec.class);
+    accessTokenCodec = injector.getInstance(
+        Key.get(new TypeLiteral<
+            Codec<AccessToken>>() {
+        }));
 
     httpService = injector.getInstance(MessagingHttpService.class);
     Services.startAndWait(httpService);
@@ -242,9 +251,17 @@ public class MessagingHandlersInternalAuthTest {
     CALLER.set(new Principal("alice", Principal.PrincipalType.USER,
         new Credential("external-user-token", Credential.CredentialType.EXTERNAL)));
 
+    long now = System.currentTimeMillis();
+    Principal externalUser = signedPrincipal("alice", UserIdentity.IdentifierType.EXTERNAL,
+        now, now + TOKEN_TTL_MILLIS);
+    String externalHeader = Credential.CredentialType.EXTERNAL.getQualifiedName() + " "
+        + externalUser.getFullCredential().getValue();
+
     int beforeCount = countTempFiles();
     HttpResponse publishResp = HttpRequests.execute(
         HttpRequest.post(new URL(baseUrl, "/v1/namespaces/bankb/topics/secrets/publish"))
+            .addHeader(Constants.Security.Headers.USER_ID, "alice")
+            .addHeader(Constants.Security.Headers.RUNTIME_TOKEN, externalHeader)
             .withBody("not-valid-avro-payload")
             .build());
     Assert.assertEquals(403, publishResp.getResponseCode());
@@ -252,6 +269,8 @@ public class MessagingHandlersInternalAuthTest {
 
     HttpResponse storeResp = HttpRequests.execute(
         HttpRequest.post(new URL(baseUrl, "/v1/namespaces/bankb/topics/secrets/store"))
+            .addHeader(Constants.Security.Headers.USER_ID, "alice")
+            .addHeader(Constants.Security.Headers.RUNTIME_TOKEN, externalHeader)
             .withBody("not-valid-avro-payload")
             .build());
     Assert.assertEquals(403, storeResp.getResponseCode());
@@ -313,9 +332,13 @@ public class MessagingHandlersInternalAuthTest {
   public void testSignedWorkerRoleTokensEnforceSplitTopicsAndExcludeAudit() throws Exception {
     long now = System.currentTimeMillis();
 
-    // Signed TASK_WORKER role token: allowed on metrics topics ONLY; rejected on preview and audit.
+    // Signed TASK_WORKER role token (with mandatory pod:<id> claim): allowed on metrics ONLY.
+    TokenClaimsCodec claimsCodec =
+        new TokenClaimsCodec();
     CALLER.set(signedPrincipal(Constants.Security.Authentication.TASK_WORKER_IDENTITY,
-        UserIdentity.IdentifierType.TASK_WORKER, now, now + TOKEN_TTL_MILLIS));
+        UserIdentity.IdentifierType.TASK_WORKER,
+        claimsCodec.encodeWorkerRoleClaims("task-worker-pod-1", null), now,
+        now + TOKEN_TTL_MILLIS));
     client.publish(StoreRequestBuilder.of(SYSTEM_METRICS_TOPIC).addPayload("tw-m0").build());
     client.publish(StoreRequestBuilder.of(SYSTEM_METRICS_LAST_TOPIC).addPayload("tw-m9").build());
     assertThrowsUnauthorized(() ->
@@ -330,9 +353,11 @@ public class MessagingHandlersInternalAuthTest {
     assertThrowsUnauthorized(() ->
         client.publish(StoreRequestBuilder.of(USER_TOPIC).addPayload("tw-user").build()));
 
-    // Signed PREVIEW_RUNNER role token: allowed on preview + metrics; rejected on audit and status.
+    // Signed PREVIEW_RUNNER role token (with mandatory pod:<id> claim): allowed on preview + metrics.
     CALLER.set(signedPrincipal(Constants.Security.Authentication.PREVIEW_RUNNER_IDENTITY,
-        UserIdentity.IdentifierType.PREVIEW_RUNNER, now, now + TOKEN_TTL_MILLIS));
+        UserIdentity.IdentifierType.PREVIEW_RUNNER,
+        claimsCodec.encodeWorkerRoleClaims("preview-runner-pod-1", null), now,
+        now + TOKEN_TTL_MILLIS));
     client.publish(StoreRequestBuilder.of(SYSTEM_PREVIEW_TOPIC).addPayload("pr-prev").build());
     client.publish(StoreRequestBuilder.of(SYSTEM_PREVIEW_LOG_TOPIC).addPayload("pr-plog").build());
     client.publish(StoreRequestBuilder.of(SYSTEM_METRICS_TOPIC).addPayload("pr-m0").build());
@@ -345,71 +370,38 @@ public class MessagingHandlersInternalAuthTest {
   }
 
   @Test
-  public void testWorkerPlaceholderOnlyAllowedOnConfiguredSystemPublishTopics() throws Exception {
-    // EXTERNAL credential carrying the worker placeholder string must still be rejected.
+  public void testWorkerPlaceholderBackdoorRejectedOnAllTopics() throws Exception {
+    // EXTERNAL credential carrying the legacy worker placeholder string must be rejected.
     CALLER.set(new Principal("alice", Principal.PrincipalType.USER,
         new Credential(WorkerAuthenticationContext.EMPTY_WORKER_CREDENTIAL,
             Credential.CredentialType.EXTERNAL)));
     assertThrowsUnauthorized(() ->
         client.publish(StoreRequestBuilder.of(SYSTEM_METRICS_TOPIC).addPayload("forged").build()));
 
-    // Actual WorkerAuthenticationContext placeholder (INTERNAL credential type)
+    // Legacy EMPTY_WORKER_CREDENTIAL (INTERNAL) backdoor is unconditionally removed:
+    // workers must authenticate with signed TASK_WORKER or PREVIEW_RUNNER role tokens.
     CALLER.set(new Principal("empty-worker-user-id", Principal.PrincipalType.USER,
         new Credential(WorkerAuthenticationContext.EMPTY_WORKER_CREDENTIAL,
             Credential.CredentialType.INTERNAL)));
-
-    // Allowed: publish to configured system topics (including last partition boundary)
-    client.publish(StoreRequestBuilder.of(SYSTEM_METRICS_TOPIC).addPayload("m1").build());
-    client.publish(StoreRequestBuilder.of(SYSTEM_METRICS_LAST_TOPIC).addPayload("m9").build());
-    client.publish(StoreRequestBuilder.of(SYSTEM_AUDIT_TOPIC).addPayload("a1").build());
-    client.publish(StoreRequestBuilder.of(SYSTEM_PREVIEW_TOPIC).addPayload("p1").build());
-    client.publish(StoreRequestBuilder.of(SYSTEM_PREVIEW_LOG_TOPIC).addPayload("l1").build());
-
-    // Rejected: out-of-range partition (metrics10 when metrics.messaging.topic.num=10)
+    assertThrowsUnauthorized(() ->
+        client.publish(StoreRequestBuilder.of(SYSTEM_METRICS_TOPIC).addPayload("m1").build()));
+    assertThrowsUnauthorized(() ->
+        client.publish(StoreRequestBuilder.of(SYSTEM_METRICS_LAST_TOPIC).addPayload("m9").build()));
+    assertThrowsUnauthorized(() ->
+        client.publish(StoreRequestBuilder.of(SYSTEM_AUDIT_TOPIC).addPayload("a1").build()));
+    assertThrowsUnauthorized(() ->
+        client.publish(StoreRequestBuilder.of(SYSTEM_PREVIEW_TOPIC).addPayload("p1").build()));
+    assertThrowsUnauthorized(() ->
+        client.publish(StoreRequestBuilder.of(SYSTEM_PREVIEW_LOG_TOPIC).addPayload("l1").build()));
     assertThrowsUnauthorized(() ->
         client.publish(StoreRequestBuilder.of(SYSTEM_METRICS_OOB_TOPIC).addPayload("m10").build()));
-
-    // Rejected: mixed-case SYSTEM namespace (strict allowlist requires exact "system")
-    HttpResponse mixedCasePublish = HttpRequests.execute(
-        HttpRequest.post(new URL(baseUrl, "/v1/namespaces/SYSTEM/topics/metrics0/publish"))
-            .withBody("invalid-avro")
-            .build());
-    Assert.assertEquals(403, mixedCasePublish.getResponseCode());
-
-    // Rejected: non-allowlisted system topic (control-plane topic)
     assertThrowsUnauthorized(() ->
         client.publish(StoreRequestBuilder.of(SYSTEM_STATUS_TOPIC).addPayload("forged").build()));
-
-    // Rejected: user namespace publish (both arbitrary topic and allowlisted topic name)
     assertThrowsUnauthorized(() ->
         client.publish(StoreRequestBuilder.of(USER_TOPIC).addPayload("forged").build()));
     assertThrowsUnauthorized(() ->
         client.publish(StoreRequestBuilder.of(USER_METRICS_TOPIC).addPayload("forged").build()));
-
-    // Rejected: all non-publish endpoints even on allowlisted system topic
-    assertThrowsUnauthorized(() ->
-        client.storePayload(StoreRequestBuilder.of(SYSTEM_METRICS_TOPIC)
-            .setTransaction(200L).addPayload("tx").build()));
-    HttpResponse pollResponse = HttpRequests.execute(
-        HttpRequest.post(new URL(baseUrl, "/v1/namespaces/system/topics/metrics0/poll"))
-            .withBody("")
-            .build());
-    Assert.assertEquals(403, pollResponse.getResponseCode());
-    assertThrowsUnauthorized(() -> client.getTopicMetadataProperties(SYSTEM_METRICS_TOPIC));
-    assertThrowsUnauthorized(() -> client.listTopics(NamespaceId.SYSTEM));
-    assertThrowsUnauthorized(() -> client.deleteTopic(SYSTEM_METRICS_TOPIC));
-    assertThrowsUnauthorized(() ->
-        client.createTopic(new DefaultTopicMetadata(NamespaceId.SYSTEM.topic("metrics99"))));
-    HttpResponse updateResponse = HttpRequests.execute(
-        HttpRequest.put(new URL(baseUrl, "/v1/namespaces/system/topics/metrics0/properties"))
-            .withBody("{}")
-            .build());
-    Assert.assertEquals(403, updateResponse.getResponseCode());
-    HttpResponse rollbackResponse = HttpRequests.execute(
-        HttpRequest.post(new URL(baseUrl, "/v1/namespaces/system/topics/metrics0/rollback"))
-            .withBody("")
-            .build());
-    Assert.assertEquals(403, rollbackResponse.getResponseCode());
+    assertAllEndpointsForbidden(SYSTEM_METRICS_TOPIC);
   }
 
   @Test
@@ -560,13 +552,16 @@ public class MessagingHandlersInternalAuthTest {
           .iterator().next().getSocketAddress();
       URL localUrl = new URL("http", addr.getHostName(), addr.getPort(), "");
 
-      // Unauthenticated HTTP request -> AuthenticationChannelHandler sets CDAP-empty-user-credential -> 403
+      // Unauthenticated HTTP request -> Stage 2 StrictCredentialVerifier rejects with 401
       HttpResponse unauthResp = HttpRequests.execute(
           HttpRequest.get(new URL(localUrl, "/v1/namespaces/bankb/topics")).build());
-      Assert.assertEquals(403, unauthResp.getResponseCode());
+      Assert.assertEquals(401, unauthResp.getResponseCode());
 
       // Signed CDAP-Internal token in X-CDAP-Runtime-Token header -> 200
-      AccessTokenCodec localCodec = injector.getInstance(AccessTokenCodec.class);
+      Codec<AccessToken> localCodec = injector.getInstance(
+          Key.get(new TypeLiteral<
+              Codec<AccessToken>>() {
+          }));
       long now = System.currentTimeMillis();
       AccessToken signed = localTokenManager.signIdentifier(new UserIdentity("cdap",
           UserIdentity.IdentifierType.INTERNAL, Collections.emptyList(), now,
@@ -676,7 +671,8 @@ public class MessagingHandlersInternalAuthTest {
                 ns.getNamespace(), topic.getTopic())))
             .withBody("{}")
             .build());
-    Assert.assertEquals(403, update.getResponseCode());
+    Assert.assertTrue("Expected 401 or 403, got " + update.getResponseCode(),
+        update.getResponseCode() == 401 || update.getResponseCode() == 403);
     assertThrowsUnauthorized(() -> client.getTopicMetadataProperties(topic));
     assertThrowsUnauthorized(() -> client.listTopics(ns));
     assertThrowsUnauthorized(() -> client.deleteTopic(topic));
@@ -691,7 +687,8 @@ public class MessagingHandlersInternalAuthTest {
                 ns.getNamespace(), topic.getTopic())))
             .withBody("")
             .build());
-    Assert.assertEquals(403, poll.getResponseCode());
+    Assert.assertTrue("Expected 401 or 403, got " + poll.getResponseCode(),
+        poll.getResponseCode() == 401 || poll.getResponseCode() == 403);
 
     HttpResponse rollback = HttpRequests.execute(
         HttpRequest.builder(HttpMethod.POST,
@@ -699,7 +696,8 @@ public class MessagingHandlersInternalAuthTest {
                     ns.getNamespace(), topic.getTopic())))
             .withBody("")
             .build());
-    Assert.assertEquals(403, rollback.getResponseCode());
+    Assert.assertTrue("Expected 401 or 403, got " + rollback.getResponseCode(),
+        rollback.getResponseCode() == 401 || rollback.getResponseCode() == 403);
   }
 
   private static Principal signedInternalPrincipal(String username) throws IOException {
@@ -710,8 +708,12 @@ public class MessagingHandlersInternalAuthTest {
 
   private static Principal signedPrincipal(String username, UserIdentity.IdentifierType type,
       long issueTime, long expireTime) throws IOException {
-    UserIdentity identity = new UserIdentity(username, type,
-        Collections.emptyList(), issueTime, expireTime);
+    return signedPrincipal(username, type, Collections.emptyList(), issueTime, expireTime);
+  }
+
+  private static Principal signedPrincipal(String username, UserIdentity.IdentifierType type,
+      List<String> groups, long issueTime, long expireTime) throws IOException {
+    UserIdentity identity = new UserIdentity(username, type, groups, issueTime, expireTime);
     AccessToken token = tokenManager.signIdentifier(identity);
     String encoded = Base64.getEncoder().encodeToString(accessTokenCodec.encode(token));
     return new Principal(username, Principal.PrincipalType.USER,
@@ -731,9 +733,9 @@ public class MessagingHandlersInternalAuthTest {
   private static void assertThrowsUnauthorized(ThrowingRunnable action) throws Exception {
     try {
       action.run();
-      Assert.fail("Expected UnauthorizedException");
-    } catch (UnauthorizedException expected) {
-      // expected
+      Assert.fail("Expected AccessException (401/403)");
+    } catch (AccessException expected) {
+      // expected (401 UnauthenticatedException or 403 UnauthorizedException)
     }
   }
 }

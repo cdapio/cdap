@@ -83,9 +83,7 @@ public class AccessTokenIdentityExtractorTest {
       Assert.assertEquals("Unexpected state for prefix: " + prefix,
           UserIdentityExtractionState.ERROR_INVALID_TOKEN, response.getState());
       Assert.assertNull(response.getIdentityPair());
-      Assert.assertEquals(
-          "Runtime access tokens cannot be used for user authentication",
-          response.getErrorDescription());
+      Assert.assertEquals("Invalid access token type", response.getErrorDescription());
     }
   }
 
@@ -104,17 +102,14 @@ public class AccessTokenIdentityExtractorTest {
   }
 
   @Test
-  public void testExtractInternalTokenSucceeds() throws Exception {
+  public void testExtractInternalTokenRejected() throws Exception {
     String encodedToken = createSignedToken("internal-user", UserIdentity.IdentifierType.INTERNAL);
     UserIdentityExtractionResponse response = extractor.extract(createRequest("CDAP-Internal " + encodedToken));
 
-    Assert.assertTrue(response.success());
-    Assert.assertEquals(UserIdentityExtractionState.SUCCESS, response.getState());
-    UserIdentityPair pair = response.getIdentityPair();
-    Assert.assertNotNull(pair);
-    Assert.assertEquals(encodedToken, pair.getUserCredential());
-    Assert.assertEquals("internal-user", pair.getUserIdentity().getUsername());
-    Assert.assertEquals(UserIdentity.IdentifierType.INTERNAL, pair.getUserIdentity().getIdentifierType());
+    Assert.assertFalse(response.success());
+    Assert.assertEquals(UserIdentityExtractionState.ERROR_INVALID_TOKEN, response.getState());
+    Assert.assertNull(response.getIdentityPair());
+    Assert.assertEquals("Invalid access token type", response.getErrorDescription());
   }
 
   @Test

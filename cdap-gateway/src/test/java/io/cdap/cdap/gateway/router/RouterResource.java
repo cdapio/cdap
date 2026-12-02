@@ -22,13 +22,12 @@ import com.google.inject.Injector;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
+import io.cdap.cdap.common.encryption.DisabledCredentialCipherService;
 import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.internal.guice.AppFabricTestModule;
 import io.cdap.cdap.security.auth.TokenValidator;
 import io.cdap.cdap.security.auth.UserIdentityExtractor;
-import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.guice.ExternalAuthenticationModule;
 import java.net.InetSocketAddress;
 import java.util.HashMap;
@@ -59,7 +58,7 @@ class RouterResource extends ExternalResource {
   @Override
   protected void before() {
     CConfiguration cConf = CConfiguration.create();
-    Injector injector = Guice.createInjector(new CoreSecurityRuntimeModule().getStandaloneModules(),
+    Injector injector = Guice.createInjector(
         new ExternalAuthenticationModule(),
         new InMemoryDiscoveryModule(),
         new AppFabricTestModule(cConf));
@@ -77,7 +76,7 @@ class RouterResource extends ExternalResource {
         new NettyRouter(cConf, sConf, InetAddresses.forString(hostname),
             new RouterServiceLookup(cConf, (DiscoveryServiceClient) discoveryService,
                 new RouterPathLookup()),
-            mockValidator, extractor, discoveryServiceClient, new NoOpAeadCipher());
+            mockValidator, extractor, discoveryServiceClient, new DisabledCredentialCipherService());
     Services.startAndWait(router);
   }
 
