@@ -122,8 +122,8 @@ public class RemoteTaskExecutor {
     }
 
     // HttpURLConnection resends a POST by itself if the connection breaks after the request was
-    // sent, which could run a task twice. It can't resend a streamed body, so every request to the
-    // manager is streamed (threshold 0).
+    // sent, which could run a task twice. It can't resend a streamed body. The last argument is
+    // the body size above which a request is streamed, so 0 streams every request to the manager.
     HttpRequestConfig clientConfig = taskWorkerManagerEnabled
         ? new HttpRequestConfig(httpRequestConfig.getConnectTimeout(),
             httpRequestConfig.getReadTimeout(), httpRequestConfig.isVerifySSLCert(), 0)
