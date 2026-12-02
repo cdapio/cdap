@@ -197,7 +197,8 @@ public class RemoteTaskExecutor {
             } catch (JsonSyntaxException ignored) {
               // Not a task error, such as a plain-text body; reported as ServiceException below.
             }
-            if (basicThrowable == null || basicThrowable.getClassName() == null) {
+            if (basicThrowable == null || basicThrowable.getClassName() == null
+                || basicThrowable.getStackTraces() == null) {
               throw new ServiceException(
                   String.format("Request for %s failed with status %d: %s",
                       runnableTaskRequest.getClassName(), httpResponse.getResponseCode(),
