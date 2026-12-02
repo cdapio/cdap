@@ -127,10 +127,10 @@
         <artifactId>maven-surefire-plugin</artifactId>
         <configuration>
           <!--
-            Only this test runs without an OpenSearch node. It is set here, not as an include, so
-            that a -Dtest on the command line does not run the integration tests without a node.
+            Only these tests run without an OpenSearch node. Set here, not as includes, so that a
+            -Dtest on the command line does not run the integration tests without a node.
           -->
-          <test>MetadataDocumentTest</test>
+          <test>MetadataDocumentTest,MetadataIndexMigratorTest</test>
         </configuration>
       </plugin>
 
@@ -150,10 +150,12 @@
           <argLine>@{argLine}  -Delastic.http.port=${elasticHttpPort}</argLine>
           <includes>
             <include>**/*Test.java</include>
+            <include>**/*IT.java</include>
           </includes>
           <excludes>
             <!-- Runs in Surefire -->
             <exclude>**/MetadataDocumentTest.java</exclude>
+            <exclude>**/MetadataIndexMigratorTest.java</exclude>
           </excludes>
         </configuration>
       </plugin>
