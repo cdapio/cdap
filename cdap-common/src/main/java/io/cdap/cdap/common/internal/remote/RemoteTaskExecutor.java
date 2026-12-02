@@ -23,7 +23,6 @@ import com.google.gson.JsonSyntaxException;
 import io.cdap.cdap.api.metrics.MetricsCollectionService;
 import io.cdap.cdap.api.retry.RetryCountProvider;
 import io.cdap.cdap.api.retry.RetryableException;
-import io.cdap.cdap.api.service.ServiceUnavailableException;
 import io.cdap.cdap.api.service.worker.RemoteExecutionException;
 import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
 import io.cdap.cdap.common.ServiceException;
@@ -229,9 +228,6 @@ public class RemoteTaskExecutor {
     } catch (Exception e) {
       //emit metrics with failed result
       emitMetrics(startTime, false, runnableTaskRequest, getAttempts(e));
-      if (taskWorkerManagerEnabled && e instanceof ServiceUnavailableException) {
-        throw managerUnreachableException((ServiceUnavailableException) e);
-      }
       if (taskWorkerManagerEnabled && e instanceof TaskWorkerSaturatedRetryException) {
         throw new ServiceException(
             String.format("Task worker pool is saturated for namespace '%s' (HTTP 429); "
@@ -241,23 +237,6 @@ public class RemoteTaskExecutor {
       }
       throw e;
     }
-  }
-
-  /**
-   * Builds the error for a task the manager path never ran: the manager answered that no task
-   * worker was reachable, or the manager itself was refused or not discovered.
-   */
-  private ServiceException managerUnreachableException(ServiceUnavailableException cause) {
-    if (Constants.TaskWorkerManager.WORKER_UNREACHABLE_BODY.equals(cause.getMessage())) {
-      return new ServiceException(
-          String.format("The %s service could not reach a task worker, so the task was not run.",
-              Constants.Service.TASK_WORKER_MANAGER),
-          cause, HttpResponseStatus.SERVICE_UNAVAILABLE);
-    }
-    return new ServiceException(
-        String.format("Could not reach the %s service, so the task was not run.",
-            Constants.Service.TASK_WORKER_MANAGER),
-        cause, HttpResponseStatus.SERVICE_UNAVAILABLE);
   }
 
   private Exception getTaskException(ServiceException e) {

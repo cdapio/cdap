@@ -19,6 +19,7 @@ package io.cdap.cdap.common.internal.remote;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.Uninterruptibles;
 import io.cdap.cdap.api.retry.RetryableException;
+import io.cdap.cdap.api.service.ServiceUnavailableException;
 import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
 import io.cdap.cdap.common.ServiceException;
 import io.cdap.cdap.common.conf.CConfiguration;
@@ -426,7 +427,7 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
   }
 
   @Test
-  public void testManagerWorkerUnreachableIsRetriedThenReportedAsNotRun() {
+  public void testManagerWorkerUnreachableIsRetriedThenFails() {
     register(Constants.Service.TASK_WORKER_MANAGER);
     workerHandler.setStatusCode(HttpResponseStatus.SERVICE_UNAVAILABLE.code());
     workerHandler.setResponseBody(Constants.TaskWorkerManager.WORKER_UNREACHABLE_BODY);
@@ -436,13 +437,10 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
           .runTask(taskRequest(TENANT_NAMESPACE));
       Assert.fail("Expected the task to fail once the retry budget was exhausted");
     } catch (Exception e) {
-      Assert.assertTrue("Expected ServiceException but got " + e.getClass(),
-          e instanceof ServiceException);
-      Assert.assertEquals(HttpResponseStatus.SERVICE_UNAVAILABLE.code(),
-          ((ServiceException) e).getStatusCode());
-      // The manager answered, so the error must point at the workers, not the manager deployment.
-      Assert.assertTrue("Error should blame the task workers, got: " + e.getMessage(),
-          e.getMessage().contains("could not reach a task worker"));
+      Assert.assertTrue("Expected ServiceUnavailableException but got " + e.getClass(),
+          e instanceof ServiceUnavailableException);
+      // The manager answered, so the error must carry its message about the workers.
+      Assert.assertEquals(Constants.TaskWorkerManager.WORKER_UNREACHABLE_BODY, e.getMessage());
     }
 
     Assert.assertTrue("Expected more than one attempt, got " + workerHandler.getRequestCount(),
@@ -554,10 +552,8 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
       newExecutor(managerEnabledConf()).runTask(taskRequest(TENANT_NAMESPACE));
       Assert.fail("Expected the task to fail rather than bypass the manager");
     } catch (Exception e) {
-      Assert.assertTrue("Expected ServiceException but got " + e.getClass(),
-          e instanceof ServiceException);
-      Assert.assertEquals(HttpResponseStatus.SERVICE_UNAVAILABLE.code(),
-          ((ServiceException) e).getStatusCode());
+      Assert.assertTrue("Expected ServiceUnavailableException but got " + e.getClass(),
+          e instanceof ServiceUnavailableException);
       // The operator needs to know which service is missing, so it has to be named.
       Assert.assertTrue("Error should name the manager, got: " + e.getMessage(),
           e.getMessage().contains(Constants.Service.TASK_WORKER_MANAGER));
