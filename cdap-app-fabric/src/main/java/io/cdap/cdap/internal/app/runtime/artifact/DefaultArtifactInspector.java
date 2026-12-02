@@ -268,6 +268,8 @@ final class DefaultArtifactInspector implements ArtifactInspector {
     } catch (ClassNotFoundException e) {
       throw new InvalidArtifactException(String.format(
           "Could not find Application main class %s in artifact %s.", mainClassName, artifactId));
+    } catch (LinkageError e) {
+      throw createLinkageErrorException(mainClassName, artifactId, e);
     } catch (UnsupportedTypeException e) {
       throw new InvalidArtifactException(String.format(
           "Config for Application %s in artifact %s has an unsupported schema. "
@@ -348,9 +350,34 @@ final class DefaultArtifactInspector implements ArtifactInspector {
               String.format("Artifact %s with version %s and scope %s does not have class %s.",
                   artifactId.getName(), artifactId.getVersion(), artifactId.getScope().name(),
                   pluginClass.getClassName()), e);
+        } catch (LinkageError e) {
+          throw createLinkageErrorException(pluginClass.getClassName(),
+              String.format("%s with version %s and scope %s", artifactId.getName(),
+                  artifactId.getVersion(), artifactId.getScope().name()), e);
         }
       }
     }
+  }
+
+  /**
+   * Creates an {@link InvalidArtifactException} for a class in the artifact that cannot be loaded
+   * because of a {@link LinkageError}, such as an {@link UnsupportedClassVersionError} when the
+   * class was compiled for a newer Java version than the one CDAP runs on, or a
+   * {@link NoClassDefFoundError} when a class it depends on is missing.
+   */
+  private static InvalidArtifactException createLinkageErrorException(String className,
+      Object artifact, LinkageError error) {
+    String hint;
+    if (error instanceof UnsupportedClassVersionError) {
+      hint = String.format("The artifact must be compiled for Java %s or lower, which is the Java "
+          + "version CDAP runs on.", System.getProperty("java.specification.version"));
+    } else {
+      hint = "Please check that its dependencies are available, and that the correct parent "
+          + "artifact was specified.";
+    }
+    return new InvalidArtifactException(String.format(
+        "Class %s in artifact %s could not be loaded: %s. %s", className, artifact, error, hint),
+        error);
   }
 
   /**

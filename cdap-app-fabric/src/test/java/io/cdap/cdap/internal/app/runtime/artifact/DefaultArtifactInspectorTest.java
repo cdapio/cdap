@@ -437,6 +437,87 @@ public class DefaultArtifactInspectorTest {
     Assert.assertTrue(childPlugin.getProperties().containsKey("midOwnProp"));
   }
 
+  @Test
+  public void testInspectAppCompiledForNewerJava() throws Exception {
+    String appInternalName = "com/example/newjava/NewerJavaApp";
+    Manifest manifest = new Manifest();
+    manifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
+    manifest.getMainAttributes().put(ManifestFields.MAIN_CLASS,
+        "com.example.newjava.NewerJavaApp");
+    File artifactFile = createJarWithManifest(
+        new File(TMP_FOLDER.newFolder(), "NewerJavaApp-1.0.0.jar"), manifest,
+        ImmutableMap.of(appInternalName + ".class", generateNewerJavaClassBytes(appInternalName)),
+        Collections.emptyMap());
+    Id.Artifact artifactId = Id.Artifact.from(Id.Namespace.DEFAULT, "NewerJavaApp", "1.0.0");
+
+    InvalidArtifactException thrown = Assert.assertThrows(
+        InvalidArtifactException.class,
+        () -> artifactInspector.inspectArtifact(
+            artifactId, artifactFile, Collections.emptyList(), Collections.emptySet()));
+    assertUnsupportedClassVersion(thrown, "com.example.newjava.NewerJavaApp");
+  }
+
+  @Test
+  public void testInspectAdditionalPluginCompiledForNewerJava() throws Exception {
+    String pluginInternalName = "com/example/newjava/NewerJavaPlugin";
+    File artifactFile = createCustomBundleJar(
+        new File(TMP_FOLDER.newFolder(), "NewerJavaPlugin-1.0.0.jar"), null,
+        ImmutableMap.of(pluginInternalName + ".class",
+            generateNewerJavaClassBytes(pluginInternalName)),
+        Collections.emptyMap());
+    Id.Artifact artifactId = Id.Artifact.from(Id.Namespace.DEFAULT, "NewerJavaPlugin", "1.0.0");
+    PluginClass pluginClass = PluginClass.builder().setName("newer_java").setType("dummy")
+        .setDescription("").setClassName("com.example.newjava.NewerJavaPlugin")
+        .setProperties(ImmutableMap.of()).build();
+
+    InvalidArtifactException thrown = Assert.assertThrows(
+        InvalidArtifactException.class,
+        () -> artifactInspector.inspectArtifact(
+            artifactId, artifactFile, Collections.emptyList(), ImmutableSet.of(pluginClass)));
+    assertUnsupportedClassVersion(thrown, "com.example.newjava.NewerJavaPlugin");
+  }
+
+  @Test
+  public void testInspectExportedPluginCompiledForNewerJava() throws Exception {
+    String pluginInternalName = "com/example/newjava/NewerJavaPlugin";
+    File artifactFile = createCustomBundleJar(
+        new File(TMP_FOLDER.newFolder(), "NewerJavaExported-1.0.0.jar"), "com.example.newjava",
+        ImmutableMap.of(pluginInternalName + ".class",
+            generateNewerJavaClassBytes(pluginInternalName)),
+        Collections.emptyMap());
+    Id.Artifact artifactId = Id.Artifact.from(Id.Namespace.DEFAULT, "NewerJavaExported", "1.0.0");
+
+    Assert.assertThrows(
+        InvalidArtifactException.class,
+        () -> artifactInspector.inspectArtifact(
+            artifactId, artifactFile, Collections.emptyList(), Collections.emptySet()));
+  }
+
+  private static void assertUnsupportedClassVersion(InvalidArtifactException thrown,
+      String className) {
+    Assert.assertTrue(
+        "Expected UnsupportedClassVersionError cause, but got: " + thrown.getCause(),
+        thrown.getCause() instanceof UnsupportedClassVersionError);
+    Assert.assertTrue(thrown.getMessage(), thrown.getMessage().contains(className));
+    Assert.assertTrue(thrown.getMessage(), thrown.getMessage().contains(
+        "compiled for Java " + System.getProperty("java.specification.version")));
+  }
+
+  /**
+   * Generates an empty class whose class file major version is newer than the running JVM
+   * supports, which is what a class compiled for Java 17 (major version 61) looks like on Java 11.
+   */
+  private static byte[] generateNewerJavaClassBytes(String internalName) {
+    byte[] bytes = generateEmptyClassBytes(Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER, internalName,
+        "java/lang/Object", null, null);
+    int runtimeMajorVersion = (int) Double.parseDouble(System.getProperty("java.class.version"));
+    int majorVersion = Math.max(61, runtimeMajorVersion + 1);
+    // Bytes 6 and 7 of a class file hold the major version, big-endian.
+    bytes[6] = (byte) (majorVersion >> 8);
+    bytes[7] = (byte) majorVersion;
+    return bytes;
+  }
+
   private static byte[] generateEmptyClassBytes(int access, String internalName,
       String superInternalName, String optionalFieldName, String optionalFieldDesc) {
     ClassWriter cw = new ClassWriter(0);
@@ -488,6 +569,11 @@ public class DefaultArtifactInspectorTest {
     if (exportPackage != null) {
       manifest.getMainAttributes().put(ManifestFields.EXPORT_PACKAGE, exportPackage);
     }
+    return createJarWithManifest(destFile, manifest, classEntries, embeddedJars);
+  }
+
+  private static File createJarWithManifest(File destFile, Manifest manifest,
+      Map<String, byte[]> classEntries, Map<String, File> embeddedJars) throws IOException {
     try (JarOutputStream jos = new JarOutputStream(new FileOutputStream(destFile), manifest)) {
       for (Map.Entry<String, byte[]> entry : classEntries.entrySet()) {
         jos.putNextEntry(new JarEntry(entry.getKey()));
