@@ -170,8 +170,9 @@ public class RemoteTaskExecutor {
               String encryptedValue = userEncryptionAeadCipher.encryptToBase64(
                   currentCredential.getValue(),
                   Encryption.TASK_WORKER_ENCRYPTION_ASSOCIATED_DATA.getBytes());
-              SecurityRequestContext.setUserCredential(
-                  new Credential(encryptedValue, currentCredential.getType()));
+              Credential encryptedCredential =
+                  new Credential(encryptedValue, currentCredential.getType());
+              SecurityRequestContext.setUserCredential(encryptedCredential);
             }
             httpResponse = remoteClient.execute(httpRequest);
           } finally {
