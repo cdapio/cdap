@@ -121,8 +121,9 @@ public class RemoteTaskExecutor {
       this.isWorkerEncryptionRequired = false;
     }
 
-    // On the manager path, force fixed-length streaming (threshold 0) so HttpURLConnection never
-    // silently resends a POST after a post-send socket reset (sun.net.http.retryPost).
+    // HttpURLConnection resends a POST by itself if the connection breaks after the request was
+    // sent, which could run a task twice. It can't resend a streamed body, so every request to the
+    // manager is streamed (threshold 0).
     HttpRequestConfig clientConfig = taskWorkerManagerEnabled
         ? new HttpRequestConfig(httpRequestConfig.getConnectTimeout(),
             httpRequestConfig.getReadTimeout(), httpRequestConfig.isVerifySSLCert(), 0)
