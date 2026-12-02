@@ -23,15 +23,24 @@ import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
+import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.TokenClaimsCodec;
+import io.cdap.cdap.security.auth.AccessToken;
+import io.cdap.cdap.security.auth.TokenManager;
+import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.spi.authenticator.RemoteAuthenticator;
+import io.cdap.http.HttpHandler;
 import io.cdap.http.NettyHttpService;
 import java.net.InetAddress;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
 import org.apache.twill.common.Threads;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -50,21 +59,61 @@ public class ArtifactLocalizerService extends AbstractIdleService {
   private final int cacheCleanupInterval;
   private ScheduledExecutorService scheduledExecutorService;
 
+  /**
+   * Creates an {@link ArtifactLocalizerService} with optional worker role token issuance when
+   * {@code security.authentication.sidecar.worker.role} is {@code TASK_WORKER} or
+   * {@code PREVIEW_RUNNER}.
+   */
   @Inject
   ArtifactLocalizerService(CConfiguration cConf,
       ArtifactLocalizer artifactLocalizer,
       CommonNettyHttpServiceFactory commonNettyHttpServiceFactory,
+      RemoteClientFactory remoteClientFactory,
+      RemoteAuthenticator remoteAuthenticator,
+      TokenManager tokenManager,
+      Codec<AccessToken> accessTokenCodec,
+      TokenClaimsCodec claimsCodec) {
+    this(cConf, artifactLocalizer, commonNettyHttpServiceFactory, remoteClientFactory,
+        remoteAuthenticator, createWorkerTokenIssuerIfEnabled(
+            cConf, tokenManager, accessTokenCodec, claimsCodec));
+  }
+
+  /**
+   * Creates an {@link ArtifactLocalizerService} without worker role token issuance (for
+   * non-worker callers and tests).
+   */
+  ArtifactLocalizerService(CConfiguration cConf,
+      ArtifactLocalizer artifactLocalizer,
+      CommonNettyHttpServiceFactory commonNettyHttpServiceFactory,
       RemoteClientFactory remoteClientFactory, RemoteAuthenticator remoteAuthenticator) {
+    this(cConf, artifactLocalizer, commonNettyHttpServiceFactory, remoteClientFactory,
+        remoteAuthenticator, null);
+  }
+
+  private ArtifactLocalizerService(CConfiguration cConf,
+      ArtifactLocalizer artifactLocalizer,
+      CommonNettyHttpServiceFactory commonNettyHttpServiceFactory,
+      RemoteClientFactory remoteClientFactory,
+      RemoteAuthenticator remoteAuthenticator,
+      @Nullable WorkerTokenIssuer workerTokenIssuer) {
     this.cConf = cConf;
     this.artifactLocalizer = artifactLocalizer;
-    this.httpService = commonNettyHttpServiceFactory.builder(Constants.Service.TASK_WORKER,
+    List<HttpHandler> handlers = new ArrayList<>(3);
+    handlers.add(new ArtifactLocalizerHttpHandlerInternal(artifactLocalizer));
+    handlers.add(
+        new GcpMetadataHttpHandlerInternal(cConf, remoteClientFactory, remoteAuthenticator));
+    if (workerTokenIssuer != null) {
+      handlers.add(new WorkerRoleTokenHttpHandlerInternal(workerTokenIssuer));
+      LOG.info("Enabled loopback worker role token endpoint for role {}",
+          workerTokenIssuer.getWorkerRole());
+    }
+    this.httpService = commonNettyHttpServiceFactory.builder(Constants.Service.ARTIFACT_LOCALIZER,
             ChannelAuthenticationMode.LOOPBACK_LOCAL)
         .setHost(InetAddress.getLoopbackAddress().getHostName())
         .setPort(cConf.getInt(Constants.ArtifactLocalizer.PORT))
         .setBossThreadPoolSize(cConf.getInt(Constants.ArtifactLocalizer.BOSS_THREADS))
         .setWorkerThreadPoolSize(cConf.getInt(Constants.ArtifactLocalizer.WORKER_THREADS))
-        .setHttpHandlers(new ArtifactLocalizerHttpHandlerInternal(artifactLocalizer),
-            new GcpMetadataHttpHandlerInternal(cConf, remoteClientFactory, remoteAuthenticator))
+        .setHttpHandlers(handlers)
         .build();
 
     this.cacheCleanupInterval = cConf.getInt(
@@ -72,6 +121,27 @@ public class ArtifactLocalizerService extends AbstractIdleService {
     String cacheDir = cConf.get(Constants.CFG_LOCAL_DATA_DIR);
     this.cleaner = new ArtifactLocalizerCleaner(Paths.get(cacheDir).resolve("artifacts"),
         cacheCleanupInterval);
+  }
+
+  /**
+   * Instantiates {@link WorkerTokenIssuer} strictly when this sidecar is configured as a
+   * {@code TASK_WORKER} or {@code PREVIEW_RUNNER} sidecar.
+   */
+  @Nullable
+  private static WorkerTokenIssuer createWorkerTokenIssuerIfEnabled(CConfiguration cConf,
+      @Nullable TokenManager tokenManager,
+      @Nullable Codec<AccessToken> accessTokenCodec,
+      @Nullable TokenClaimsCodec claimsCodec) {
+    UserIdentity.IdentifierType role = WorkerTokenIssuer.resolveWorkerSidecarRole(cConf);
+    if (role == null) {
+      return null;
+    }
+    if (tokenManager == null || accessTokenCodec == null || claimsCodec == null) {
+      throw new IllegalStateException(
+          "Worker sidecar role " + role + " requires TokenManager, Codec<AccessToken>, and "
+              + "TokenClaimsCodec");
+    }
+    return new WorkerTokenIssuer(cConf, tokenManager, accessTokenCodec, claimsCodec);
   }
 
   @VisibleForTesting

@@ -110,7 +110,8 @@ public class OAuthHandler extends AbstractSystemHttpServiceHandler {
   public void initialize(SystemHttpServiceContext context) throws Exception {
     super.initialize(context);
     Map<String, String> oauthConf = context.getConfiguration(OAUTH_CONF_PREFIX);
-    this.oauthStore = new OAuthStore(context, context, context.getAdmin(), oauthConf);
+    this.oauthStore = new OAuthStore(
+        context, context.getSystemSecureStore(), context.getSystemSecureStoreManager(), oauthConf);
 
     accessTokenRefreshBufferMs = Long.parseLong(oauthConf.get(RTR_ACCESS_TOKEN_REFRESH_BUFFER_MS));
     leaseTakeoverTimeoutMs = Long.parseLong(oauthConf.get(RTR_REFRESH_WAIT_TIMEOUT_MS));

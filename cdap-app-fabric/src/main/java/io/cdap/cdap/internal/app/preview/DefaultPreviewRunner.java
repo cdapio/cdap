@@ -196,7 +196,8 @@ public class DefaultPreviewRunner extends AbstractIdleService implements Preview
 
     try {
       // set the GcpMetadataTaskContext before running the preview.
-      GcpMetadataTaskContextUtil.setGcpMetadataTaskContext(programId.getNamespaceId(), cConf);
+      GcpMetadataTaskContextUtil.setGcpMetadataTaskContext(programId.getNamespaceId(), cConf,
+          programId.getApplication());
       LOG.debug("Deploying preview application for {}", programId);
       applicationLifecycleService.deployApp(preview.getParent(), preview.getApplication(),
           preview.getVersion(),
@@ -409,7 +410,7 @@ public class DefaultPreviewRunner extends AbstractIdleService implements Preview
     // delete the temp file
     try {
       // clear the GcpMetadataTaskContext after the preview is completed.
-      GcpMetadataTaskContextUtil.clearGcpMetadataTaskContext(cConf);
+      GcpMetadataTaskContextUtil.clearGcpMetadataTaskContext(cConf, programId.getApplication());
       Files.delete(pid);
     } catch (IOException e) {
       LOG.warn("Error deleting file {} containing preview program id.", pid, e);

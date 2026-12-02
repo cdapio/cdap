@@ -24,6 +24,7 @@ import io.cdap.cdap.common.auditlogging.AuditLogSetterHook;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.encryption.AeadCipher;
+import io.cdap.cdap.common.encryption.CredentialCipherService;
 import io.cdap.cdap.common.encryption.EncryptionExemptionHook;
 import io.cdap.cdap.common.feature.DefaultFeatureFlagsProvider;
 import io.cdap.cdap.common.metrics.MetricsReporterHook;
@@ -66,6 +67,8 @@ public class CommonNettyHttpServiceBuilder extends NettyHttpService.Builder {
   private final AuditLogWriter auditLogWriter;
   @Nullable
   private final AeadCipher userEncryptionAeadCipher;
+  @Nullable
+  private final CredentialCipherService credentialCipherService;
 
   private boolean resolvedHandlerAuthEnabled;
   @Nullable
@@ -82,15 +85,6 @@ public class CommonNettyHttpServiceBuilder extends NettyHttpService.Builder {
    * Creates a {@link CommonNettyHttpServiceBuilder} with an explicit
    * {@link ChannelAuthenticationMode}, {@link ServiceEndpointAuthPolicy}, and
    * {@link CredentialVerifier}.
-   *
-   * @param cConf cluster configuration
-   * @param serviceName name of the HTTP service
-   * @param metricsCollectionService metrics collection service
-   * @param authenticationMode mandatory server authentication mode
-   * @param endpointAuthPolicy endpoint authorization policy
-   * @param credentialVerifier mode-specific credential verifier (required when security is on)
-   * @param auditLogWriter audit log writer
-   * @param userEncryptionAeadCipher user credential AEAD cipher
    */
   public CommonNettyHttpServiceBuilder(CConfiguration cConf, String serviceName,
       MetricsCollectionService metricsCollectionService,
@@ -99,6 +93,21 @@ public class CommonNettyHttpServiceBuilder extends NettyHttpService.Builder {
       @Nullable CredentialVerifier credentialVerifier,
       @Nullable AuditLogWriter auditLogWriter,
       @Nullable AeadCipher userEncryptionAeadCipher) {
+    this(cConf, serviceName, metricsCollectionService, authenticationMode, endpointAuthPolicy,
+        credentialVerifier, auditLogWriter, userEncryptionAeadCipher, null);
+  }
+
+  /**
+   * Package-private constructor accepting {@link CredentialCipherService} for Phase 2 dual-accept.
+   */
+  CommonNettyHttpServiceBuilder(CConfiguration cConf, String serviceName,
+      MetricsCollectionService metricsCollectionService,
+      ChannelAuthenticationMode authenticationMode,
+      ServiceEndpointAuthPolicy endpointAuthPolicy,
+      @Nullable CredentialVerifier credentialVerifier,
+      @Nullable AuditLogWriter auditLogWriter,
+      @Nullable AeadCipher userEncryptionAeadCipher,
+      @Nullable CredentialCipherService credentialCipherService) {
     super(serviceName);
     this.cConf = Objects.requireNonNull(cConf, "cConf");
     this.metricsCollectionService = Objects.requireNonNull(metricsCollectionService,
@@ -108,6 +117,7 @@ public class CommonNettyHttpServiceBuilder extends NettyHttpService.Builder {
     this.credentialVerifier = credentialVerifier;
     this.auditLogWriter = auditLogWriter;
     this.userEncryptionAeadCipher = userEncryptionAeadCipher;
+    this.credentialCipherService = credentialCipherService;
 
     FeatureFlagsProvider featureFlagsProvider = new DefaultFeatureFlagsProvider(cConf);
     this.auditLoggingEnabled = Feature.DATAPLANE_AUDIT_LOGGING.isEnabled(featureFlagsProvider);
@@ -306,7 +316,7 @@ public class CommonNettyHttpServiceBuilder extends NettyHttpService.Builder {
               new AuthenticationChannelHandler(
                   cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED),
                   auditLoggingEnabled, workerDecryptionEnabled,
-                  auditLogWriter, userEncryptionAeadCipher));
+                  auditLogWriter, userEncryptionAeadCipher, credentialCipherService));
         }
       }
     };

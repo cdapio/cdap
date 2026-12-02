@@ -24,6 +24,7 @@ import io.cdap.cdap.api.metrics.MetricsCollectionService;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.encryption.AeadCipher;
+import io.cdap.cdap.common.encryption.CredentialCipherService;
 import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.security.auth.CredentialVerifier;
@@ -47,6 +48,8 @@ public class CommonNettyHttpServiceFactory {
   private final AuditLogWriter auditLogWriter;
   @Nullable
   private final AeadCipher userEncryptionAeadCipher;
+  @Nullable
+  private volatile CredentialCipherService credentialCipherService;
   private final Map<ChannelAuthenticationMode, Provider<CredentialVerifier>> verifierProviders;
   private final ServiceEndpointAuthPolicy defaultPolicy;
 
@@ -75,6 +78,17 @@ public class CommonNettyHttpServiceFactory {
     this.verifierProviders = Collections.unmodifiableMap(
         Objects.requireNonNull(verifierProviders, "verifierProviders"));
     this.defaultPolicy = new ServiceEndpointAuthPolicy();
+  }
+
+  /**
+   * Optionally injects {@link CredentialCipherService} for Phase 2 dual-accept worker envelope
+   * unwrapping.
+   *
+   * @param credentialCipherService unified AEAD credential cipher service
+   */
+  @Inject(optional = true)
+  void setCredentialCipherService(@Nullable CredentialCipherService credentialCipherService) {
+    this.credentialCipherService = credentialCipherService;
   }
 
   /**
@@ -126,7 +140,7 @@ public class CommonNettyHttpServiceFactory {
 
     CredentialVerifier verifier = resolveVerifier(serviceName, mode, verifierOverride);
     return new CommonNettyHttpServiceBuilder(cConf, serviceName, metricsCollectionService,
-        mode, policy, verifier, auditLogWriter, userEncryptionAeadCipher);
+        mode, policy, verifier, auditLogWriter, userEncryptionAeadCipher, credentialCipherService);
   }
 
   /**

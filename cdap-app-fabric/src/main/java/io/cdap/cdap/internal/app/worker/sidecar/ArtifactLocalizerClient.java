@@ -22,6 +22,9 @@ import io.cdap.cdap.common.ArtifactNotFoundException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
+import io.cdap.cdap.common.security.auth.CallerIdentityAccessor;
+import io.cdap.cdap.common.security.auth.VerifiedCaller;
+import io.cdap.cdap.common.utils.GcpMetadataTaskContextUtil;
 import io.cdap.cdap.proto.BasicThrowable;
 import io.cdap.cdap.proto.id.ArtifactId;
 import io.cdap.common.http.HttpMethod;
@@ -34,6 +37,7 @@ import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
+import javax.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -48,6 +52,8 @@ public class ArtifactLocalizerClient {
 
   private final InternalAuthenticator internalAuthenticator;
   private final String sidecarBaseURL;
+  @Nullable
+  private volatile CallerIdentityAccessor callerIdentityAccessor;
 
   @Inject
   ArtifactLocalizerClient(CConfiguration cConf, InternalAuthenticator internalAuthenticator) {
@@ -55,6 +61,17 @@ public class ArtifactLocalizerClient {
     this.sidecarBaseURL = String
         .format("http://localhost:%d/%s/worker", cConf.getInt(Constants.ArtifactLocalizer.PORT),
             Constants.Gateway.INTERNAL_API_VERSION_3_TOKEN);
+  }
+
+  /**
+   * Optionally injects {@link CallerIdentityAccessor} so {@link ArtifactLocalizerClient} resolves
+   * the active per-task identifier dynamically on every call from the verified request caller.
+   *
+   * @param callerIdentityAccessor verified caller accessor
+   */
+  @Inject(optional = true)
+  void setCallerIdentityAccessor(@Nullable CallerIdentityAccessor callerIdentityAccessor) {
+    this.callerIdentityAccessor = callerIdentityAccessor;
   }
 
   /**
@@ -102,6 +119,10 @@ public class ArtifactLocalizerClient {
     HttpRequest httpRequest = HttpRequest.builder(HttpMethod.GET, url).build();
     Multimap<String, String> headers = httpRequest.getHeaders();
     internalAuthenticator.applyInternalAuthenticationHeaders(headers::put);
+    String currentTaskId = resolveActiveTaskId();
+    if (currentTaskId != null && !currentTaskId.isEmpty()) {
+      headers.put(Constants.Security.Headers.TASK_ID, currentTaskId);
+    }
 
     HttpResponse httpResponse = HttpRequests.execute(httpRequest);
 
@@ -118,5 +139,24 @@ public class ArtifactLocalizerClient {
     LOG.debug("ArtifactLocalizer request returned path {}", path);
 
     return new File(path);
+  }
+
+  /**
+   * Resolves the active per-task identifier dynamically from the current verified caller context
+   * or the thread-local task context set by {@code TaskWorkerHttpHandlerInternal} /
+   * {@code DefaultPreviewRunner}.
+   */
+  @Nullable
+  private String resolveActiveTaskId() {
+    CallerIdentityAccessor accessor = this.callerIdentityAccessor;
+    if (accessor != null) {
+      String verifiedTaskId = accessor.getVerifiedCaller()
+          .flatMap(VerifiedCaller::getTaskId)
+          .orElse(null);
+      if (verifiedTaskId != null && !verifiedTaskId.isEmpty()) {
+        return verifiedTaskId;
+      }
+    }
+    return GcpMetadataTaskContextUtil.getActiveTaskId();
   }
 }

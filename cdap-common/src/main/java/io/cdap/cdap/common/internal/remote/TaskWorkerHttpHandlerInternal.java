@@ -25,6 +25,10 @@ import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.Constants.TaskWorker;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
+import io.cdap.cdap.common.security.auth.WorkerRoleTokenSupplier;
+import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.common.utils.GcpMetadataTaskContextUtil;
 import io.cdap.cdap.proto.BasicThrowable;
 import io.cdap.cdap.proto.codec.BasicThrowableCodec;
@@ -107,11 +111,31 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       DiscoveryService discoveryService,
       DiscoveryServiceClient discoveryServiceClient, Consumer<String> stopper,
       MetricsCollectionService metricsCollectionService) {
+    this(cConf, discoveryService, discoveryServiceClient, stopper, metricsCollectionService, null);
+  }
+
+  /**
+   * Constructs the {@link TaskWorkerHttpHandlerInternal} sharing the pod's singleton
+   * {@link WorkerRoleTokenSupplier}.
+   *
+   * @param cConf cluster configuration
+   * @param discoveryService discovery service
+   * @param discoveryServiceClient discovery service client
+   * @param stopper shutdown callback
+   * @param metricsCollectionService metrics collection service
+   * @param workerRoleTokenSupplier optional singleton worker role token supplier
+   */
+  public TaskWorkerHttpHandlerInternal(CConfiguration cConf,
+      DiscoveryService discoveryService,
+      DiscoveryServiceClient discoveryServiceClient, Consumer<String> stopper,
+      MetricsCollectionService metricsCollectionService,
+      @Nullable WorkerRoleTokenSupplier workerRoleTokenSupplier) {
     this.cConf = cConf;
     final int killAfterRequestCount = cConf.getInt(
         Constants.TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 0);
     this.runnableTaskLauncher = new RunnableTaskLauncher(cConf,
-        discoveryService, discoveryServiceClient, metricsCollectionService);
+        discoveryService, discoveryServiceClient, metricsCollectionService,
+        workerRoleTokenSupplier);
     this.metricsCollectionService = metricsCollectionService;
     this.metadataServiceEndpoint = cConf.get(
         Constants.TaskWorker.METADATA_SERVICE_END_POINT);
@@ -210,6 +234,9 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
    */
   @POST
   @Path("/run")
+  @EndpointAuth(
+      workerExternal = {WorkerScope.TASK_WORKER},
+      workerDelegation = {WorkerScope.TASK_WORKER})
   public void run(FullHttpRequest request, HttpResponder responder) {
     if (mustRestart.get()) {
       responder.sendStatus(HttpResponseStatus.TOO_MANY_REQUESTS);
@@ -222,15 +249,20 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
     }
 
     long startTime = System.currentTimeMillis();
+    String taskId = request.headers().get(Constants.Security.Headers.TASK_ID);
     try {
       RunnableTaskRequest runnableTaskRequest = GSON.fromJson(
           request.content().toString(StandardCharsets.UTF_8),
           RunnableTaskRequest.class);
+      if (runnableTaskRequest == null) {
+        throw new IllegalArgumentException("Missing RunnableTaskRequest payload");
+      }
       RunnableTaskContext runnableTaskContext = new RunnableTaskContext(
           runnableTaskRequest);
       try {
         NamespaceId namespaceId;
-        if (runnableTaskRequest.getParam().getEmbeddedTaskRequest() != null) {
+        if (runnableTaskRequest.getParam() != null
+            && runnableTaskRequest.getParam().getEmbeddedTaskRequest() != null) {
           // For system app tasks
           namespaceId = new NamespaceId(
               runnableTaskRequest.getParam().getEmbeddedTaskRequest()
@@ -239,8 +271,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
           namespaceId = new NamespaceId(runnableTaskRequest.getNamespace());
         }
         // set the GcpMetadataTaskContext before running the task.
-        GcpMetadataTaskContextUtil.setGcpMetadataTaskContext(namespaceId,
-            cConf);
+        GcpMetadataTaskContextUtil.setGcpMetadataTaskContext(namespaceId, cConf, taskId);
         runnableTaskLauncher.launchRunnableTask(runnableTaskContext);
         TaskDetails taskDetails = new TaskDetails(metricsCollectionService,
             startTime, runnableTaskContext.isTerminateOnComplete(),
@@ -261,7 +292,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
                 runnableTaskRequest));
       } finally {
         // clear the GcpMetadataTaskContext after the task is completed.
-        GcpMetadataTaskContextUtil.clearGcpMetadataTaskContext(cConf);
+        GcpMetadataTaskContextUtil.clearGcpMetadataTaskContext(cConf, taskId);
       }
     } catch (Exception ex) {
       LOG.error("Failed to run task {}",
@@ -284,6 +315,10 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
    */
   @GET
   @Path("/token")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM},
+      workerExternal = {WorkerScope.TASK_WORKER},
+      workerDelegation = {WorkerScope.TASK_WORKER})
   public void token(io.netty.handler.codec.http.HttpRequest request,
       HttpResponder responder) {
     if (metadataServiceEndpoint == null) {

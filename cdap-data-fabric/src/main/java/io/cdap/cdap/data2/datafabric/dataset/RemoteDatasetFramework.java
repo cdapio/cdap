@@ -23,6 +23,7 @@ import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.inject.Inject;
+import com.google.inject.name.Named;
 import io.cdap.cdap.api.dataset.Dataset;
 import io.cdap.cdap.api.dataset.DatasetAdmin;
 import io.cdap.cdap.api.dataset.DatasetContext;
@@ -33,7 +34,10 @@ import io.cdap.cdap.api.dataset.module.DatasetDefinitionRegistry;
 import io.cdap.cdap.api.dataset.module.DatasetModule;
 import io.cdap.cdap.api.retry.RetryableException;
 import io.cdap.cdap.common.conf.CConfiguration;
+import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
+import io.cdap.cdap.common.security.auth.CallerIdentityAccessor;
 import io.cdap.cdap.common.service.Retries;
 import io.cdap.cdap.common.service.RetryStrategies;
 import io.cdap.cdap.common.service.RetryStrategy;
@@ -79,22 +83,50 @@ public class RemoteDatasetFramework implements DatasetFramework {
   private final LoadingCache<NamespaceId, DatasetServiceClient> clientCache;
   private final DatasetDefinitionRegistryFactory registryFactory;
   private final RetryStrategy retryStrategy;
+  @Nullable
+  private volatile CallerIdentityAccessor callerIdentityAccessor;
 
+  /**
+   * Creates a {@link RemoteDatasetFramework} with an explicit service-scoped internal
+   * authenticator for system-namespace and impersonation hops.
+   */
   @Inject
   public RemoteDatasetFramework(final CConfiguration cConf,
       DatasetDefinitionRegistryFactory registryFactory,
       final AuthenticationContext authenticationContext,
-      RemoteClientFactory remoteClientFactory) {
+      RemoteClientFactory remoteClientFactory,
+      @Named(Constants.Security.Authentication.SERVICE_INTERNAL_AUTHENTICATOR)
+      InternalAuthenticator serviceInternalAuthenticator) {
     this.clientCache = CacheBuilder.newBuilder()
         .build(new CacheLoader<NamespaceId, DatasetServiceClient>() {
           @Override
           public DatasetServiceClient load(NamespaceId namespace) throws Exception {
             return new DatasetServiceClient(namespace, cConf, authenticationContext,
-                remoteClientFactory);
+                remoteClientFactory, serviceInternalAuthenticator, callerIdentityAccessor);
           }
         });
     this.registryFactory = registryFactory;
     this.retryStrategy = RetryStrategies.fromConfiguration(cConf, "system.dataset.remote.");
+  }
+
+  /**
+   * Optionally injects {@link CallerIdentityAccessor} when running inside an HTTP server injector
+   * so {@link DatasetServiceClient} can detect {@code AuthorizationUtil.authorizeAs} hops.
+   */
+  @Inject(optional = true)
+  void setCallerIdentityAccessor(CallerIdentityAccessor callerIdentityAccessor) {
+    this.callerIdentityAccessor = callerIdentityAccessor;
+  }
+
+  /**
+   * Creates a {@link RemoteDatasetFramework} using only the default authenticator configured on
+   * {@code remoteClientFactory}.
+   */
+  public RemoteDatasetFramework(final CConfiguration cConf,
+      DatasetDefinitionRegistryFactory registryFactory,
+      final AuthenticationContext authenticationContext,
+      RemoteClientFactory remoteClientFactory) {
+    this(cConf, registryFactory, authenticationContext, remoteClientFactory, null);
   }
 
   @Override

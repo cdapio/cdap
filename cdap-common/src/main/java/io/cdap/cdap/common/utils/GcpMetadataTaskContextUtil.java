@@ -20,6 +20,7 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import io.cdap.cdap.api.feature.FeatureFlagsProvider;
 import io.cdap.cdap.common.conf.CConfiguration;
+import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.Constants.ArtifactLocalizer;
 import io.cdap.cdap.common.feature.DefaultFeatureFlagsProvider;
 import io.cdap.cdap.features.Feature;
@@ -34,6 +35,7 @@ import io.cdap.common.http.HttpResponse;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.URL;
+import javax.annotation.Nullable;
 import javax.ws.rs.core.HttpHeaders;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -48,6 +50,18 @@ public final class GcpMetadataTaskContextUtil {
   // The sidecar metadata server rejects requests without this header.
   private static final String METADATA_FLAVOR_HEADER_KEY = "Metadata-Flavor";
   private static final String METADATA_FLAVOR_HEADER_VALUE = "Google";
+  private static final ThreadLocal<String> ACTIVE_TASK_ID = new ThreadLocal<>();
+
+  /**
+   * Returns the active per-task identifier bound to the current worker/preview execution thread,
+   * if any.
+   *
+   * @return active task identifier or {@code null} when no task is bound
+   */
+  @Nullable
+  public static String getActiveTaskId() {
+    return ACTIVE_TASK_ID.get();
+  }
 
   private static String getSidecarMetadataServiceEndpoint(CConfiguration cConf) {
     if (cConf.getInt(ArtifactLocalizer.PORT) < 0) {
@@ -63,6 +77,25 @@ public final class GcpMetadataTaskContextUtil {
    */
   public static void setGcpMetadataTaskContext(NamespaceId namespaceId, CConfiguration cConf)
       throws IOException {
+    setGcpMetadataTaskContext(namespaceId, cConf, null);
+  }
+
+  /**
+   * Sets a task-scoped {@link GcpMetadataTaskContext} in the sidecar metadata server when
+   * {@code NAMESPACED_SERVICE_ACCOUNTS} is enabled.
+   *
+   * @param namespaceId target namespace
+   * @param cConf cluster configuration
+   * @param taskId optional per-task identifier propagated in {@code X-CDAP-Task-Id}
+   * @throws IOException if the sidecar call fails
+   */
+  public static void setGcpMetadataTaskContext(NamespaceId namespaceId, CConfiguration cConf,
+      @Nullable String taskId) throws IOException {
+    if (taskId != null && !taskId.trim().isEmpty()) {
+      ACTIVE_TASK_ID.set(taskId.trim());
+    } else {
+      ACTIVE_TASK_ID.remove();
+    }
     FeatureFlagsProvider featureFlagsProvider = new DefaultFeatureFlagsProvider(cConf);
     if (!Feature.NAMESPACED_SERVICE_ACCOUNTS.isEnabled(featureFlagsProvider)
         || getSidecarMetadataServiceEndpoint(cConf) == null) {
@@ -74,13 +107,15 @@ public final class GcpMetadataTaskContextUtil {
         SecurityRequestContext.getUserCredential());
     String setContextEndpoint = String.format("%s/set-context",
         getSidecarMetadataServiceEndpoint(cConf));
-    HttpRequest httpRequest =
+    HttpRequest.Builder builder =
         HttpRequest.put(new URL(setContextEndpoint))
             .withBody(GSON.toJson(gcpMetadataTaskContext))
             .addHeader(HttpHeaders.CONTENT_TYPE, "application/json")
-            .addHeader(METADATA_FLAVOR_HEADER_KEY, METADATA_FLAVOR_HEADER_VALUE)
-            .build();
-    HttpResponse tokenResponse = HttpRequests.execute(httpRequest);
+            .addHeader(METADATA_FLAVOR_HEADER_KEY, METADATA_FLAVOR_HEADER_VALUE);
+    if (taskId != null && !taskId.isEmpty()) {
+      builder.addHeader(Constants.Security.Headers.TASK_ID, taskId);
+    }
+    HttpResponse tokenResponse = HttpRequests.execute(builder.build());
     LOG.debug("Set namespace '{}' response: {}", namespaceId.getNamespace(),
         tokenResponse.getResponseCode());
   }
@@ -90,6 +125,20 @@ public final class GcpMetadataTaskContextUtil {
    * feature is enabled.
    */
   public static void clearGcpMetadataTaskContext(CConfiguration cConf) throws IOException {
+    clearGcpMetadataTaskContext(cConf, null);
+  }
+
+  /**
+   * Clears a task-scoped {@link GcpMetadataTaskContext} in the sidecar metadata server when
+   * {@code NAMESPACED_SERVICE_ACCOUNTS} is enabled.
+   *
+   * @param cConf cluster configuration
+   * @param taskId optional per-task identifier propagated in {@code X-CDAP-Task-Id}
+   * @throws IOException if the sidecar call fails
+   */
+  public static void clearGcpMetadataTaskContext(CConfiguration cConf, @Nullable String taskId)
+      throws IOException {
+    ACTIVE_TASK_ID.remove();
     FeatureFlagsProvider featureFlagsProvider = new DefaultFeatureFlagsProvider(cConf);
     if (!Feature.NAMESPACED_SERVICE_ACCOUNTS.isEnabled(featureFlagsProvider)
         || getSidecarMetadataServiceEndpoint(cConf) == null) {
@@ -97,10 +146,12 @@ public final class GcpMetadataTaskContextUtil {
     }
     String clearContextEndpoint = String.format("%s/clear-context",
         getSidecarMetadataServiceEndpoint(cConf));
-    HttpRequest httpRequest = HttpRequest.delete(new URL(clearContextEndpoint))
-        .addHeader(METADATA_FLAVOR_HEADER_KEY, METADATA_FLAVOR_HEADER_VALUE)
-        .build();
-    HttpResponse tokenResponse = HttpRequests.execute(httpRequest);
+    HttpRequest.Builder builder = HttpRequest.delete(new URL(clearContextEndpoint))
+        .addHeader(METADATA_FLAVOR_HEADER_KEY, METADATA_FLAVOR_HEADER_VALUE);
+    if (taskId != null && !taskId.isEmpty()) {
+      builder.addHeader(Constants.Security.Headers.TASK_ID, taskId);
+    }
+    HttpResponse tokenResponse = HttpRequests.execute(builder.build());
     LOG.debug("Clear context response: {}", tokenResponse.getResponseCode());
   }
 }

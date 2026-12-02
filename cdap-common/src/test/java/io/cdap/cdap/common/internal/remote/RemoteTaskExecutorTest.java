@@ -25,8 +25,13 @@ import io.cdap.cdap.api.service.worker.RunnableTaskContext;
 import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import com.google.inject.Guice;
+import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.encryption.AeadCipher;
+import io.cdap.cdap.common.encryption.CredentialCipherService;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
+import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.security.spi.encryption.CipherException;
@@ -59,6 +64,7 @@ public class RemoteTaskExecutorTest {
   private static NettyHttpService httpService;
   private static InMemoryDiscoveryService discoveryService;
   private static AeadCipher mockAeadCipher;
+  private static CredentialCipherService cipherService;
   Map<Map<String, String>, Map<String, Long>> metricCollectors;
   private MetricsCollectionService mockMetricsCollector;
   private Cancellable registered;
@@ -68,6 +74,10 @@ public class RemoteTaskExecutorTest {
     cConf = CConfiguration.create();
     discoveryService = new InMemoryDiscoveryService();
     mockAeadCipher = createMockAeadCipher();
+    cipherService = Guice.createInjector(
+        new ConfigModule(cConf, new org.apache.hadoop.conf.Configuration(), SConfiguration.create()),
+        new UserCredentialAeadEncryptionModule())
+        .getInstance(CredentialCipherService.class);
     remoteClientFactory = new RemoteClientFactory(discoveryService, new NoOpInternalAuthenticator());
     InMemoryDiscoveryService discoveryService = new InMemoryDiscoveryService();
     httpService = new CommonNettyHttpServiceBuilder(cConf, "test", new NoOpMetricsCollectionService(), false,
@@ -207,8 +217,9 @@ public class RemoteTaskExecutorTest {
 
   @Test
   public void testFailedMetrics() throws Exception {
-    RemoteTaskExecutor remoteTaskExecutor = new RemoteTaskExecutor(cConf, mockMetricsCollector, remoteClientFactory,
-                                                                   RemoteTaskExecutor.Type.TASK_WORKER, mockAeadCipher);
+    RemoteTaskExecutor remoteTaskExecutor = new DefaultRemoteTaskExecutorFactory(
+        cConf, mockMetricsCollector, remoteClientFactory, cipherService)
+        .create(RemoteTaskExecutor.Type.TASK_WORKER);
     RunnableTaskRequest runnableTaskRequest = RunnableTaskRequest.getBuilder(InValidRunnableClass.class.getName()).
       withParam("param").withNamespace("testNamespace").build();
     try {
@@ -231,8 +242,9 @@ public class RemoteTaskExecutorTest {
 
   @Test
   public void testSuccessMetrics() throws Exception {
-    RemoteTaskExecutor remoteTaskExecutor = new RemoteTaskExecutor(cConf, mockMetricsCollector, remoteClientFactory,
-        RemoteTaskExecutor.Type.TASK_WORKER, mockAeadCipher);
+    RemoteTaskExecutor remoteTaskExecutor = new DefaultRemoteTaskExecutorFactory(
+        cConf, mockMetricsCollector, remoteClientFactory, cipherService)
+        .create(RemoteTaskExecutor.Type.TASK_WORKER);
     RunnableTaskRequest runnableTaskRequest = RunnableTaskRequest.getBuilder(ValidRunnableClass.class.getName()).
       withParam("param").withNamespace("testNamespace").build();
     remoteTaskExecutor.runTask(runnableTaskRequest);
@@ -252,8 +264,9 @@ public class RemoteTaskExecutorTest {
   public void testRetryMetrics() throws Exception {
     // Remove the service registration
     registered.cancel();
-    RemoteTaskExecutor remoteTaskExecutor = new RemoteTaskExecutor(cConf, mockMetricsCollector, remoteClientFactory,
-        RemoteTaskExecutor.Type.TASK_WORKER, mockAeadCipher);
+    RemoteTaskExecutor remoteTaskExecutor = new DefaultRemoteTaskExecutorFactory(
+        cConf, mockMetricsCollector, remoteClientFactory, cipherService)
+        .create(RemoteTaskExecutor.Type.TASK_WORKER);
     RunnableTaskRequest runnableTaskRequest = RunnableTaskRequest.getBuilder(ValidRunnableClass.class.getName()).
       withParam("param").withNamespace("testNamespace").build();
     try {

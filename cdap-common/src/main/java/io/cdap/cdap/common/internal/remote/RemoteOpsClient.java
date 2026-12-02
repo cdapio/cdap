@@ -56,6 +56,22 @@ public class RemoteOpsClient {
         "/v1/execute/");
   }
 
+  /**
+   * Creates a {@link RemoteOpsClient} using an explicit {@link InternalAuthenticator} (such as
+   * {@code @Named("system")}).
+   *
+   * @param remoteClientFactory remote client factory
+   * @param discoverableServiceName target service name
+   * @param internalAuthenticator explicit internal authenticator
+   */
+  protected RemoteOpsClient(RemoteClientFactory remoteClientFactory,
+      final String discoverableServiceName, InternalAuthenticator internalAuthenticator) {
+    this.remoteClient = remoteClientFactory.createRemoteClient(discoverableServiceName,
+        new DefaultHttpRequestConfig(false),
+        "/v1/execute/",
+        internalAuthenticator);
+  }
+
   protected HttpResponse executeRequest(String methodName, Object... arguments)
       throws UnauthorizedException {
     return executeRequest(methodName, ImmutableMap.<String, String>of(), arguments);

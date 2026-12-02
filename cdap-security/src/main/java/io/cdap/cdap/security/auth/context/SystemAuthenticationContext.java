@@ -18,10 +18,10 @@ package io.cdap.cdap.security.auth.context;
 
 import com.google.common.base.Throwables;
 import com.google.inject.Inject;
+import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.proto.security.Principal;
 import io.cdap.cdap.security.auth.AccessToken;
-import io.cdap.cdap.security.auth.AccessTokenCodec;
 import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
@@ -44,11 +44,11 @@ public class SystemAuthenticationContext implements AuthenticationContext {
   // Default expiration time of 5 minutes.
   private static final long DEFAULT_EXPIRATION = 300000;
 
-  private final AccessTokenCodec accessTokenCodec;
+  private final Codec<AccessToken> accessTokenCodec;
   private final TokenManager tokenManager;
 
   @Inject
-  SystemAuthenticationContext(AccessTokenCodec accessTokenCodec, TokenManager tokenManager) {
+  SystemAuthenticationContext(Codec<AccessToken> accessTokenCodec, TokenManager tokenManager) {
     this.accessTokenCodec = accessTokenCodec;
     this.tokenManager = tokenManager;
   }

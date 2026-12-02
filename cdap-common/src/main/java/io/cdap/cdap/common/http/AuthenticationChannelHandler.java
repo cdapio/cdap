@@ -20,8 +20,10 @@ import io.cdap.cdap.api.auditlogging.AuditLogWriter;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.Constants.Security.Encryption;
 import io.cdap.cdap.common.encryption.AeadCipher;
+import io.cdap.cdap.common.encryption.CredentialCipherService;
+import io.cdap.cdap.common.encryption.UnwrappedWorkerCredential;
 import io.cdap.cdap.common.encryption.WorkerDecryptionScope;
-import io.cdap.cdap.common.encryption.guice.LazyDelegateAeadCipher;
+import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.common.utils.ImmutablePair;
 import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.proto.security.Credential.CredentialType;
@@ -72,6 +74,8 @@ public class AuthenticationChannelHandler extends ChannelDuplexHandler {
   private final boolean workerDecryptionEnabled;
   private final AuditLogWriter auditLogWriter;
   private final AeadCipher userEncryptionAeadCipher;
+  @Nullable
+  private final CredentialCipherService credentialCipherService;
 
   /**
    * Constructor for {@link AuthenticationChannelHandler}.
@@ -79,11 +83,24 @@ public class AuthenticationChannelHandler extends ChannelDuplexHandler {
   public AuthenticationChannelHandler(boolean internalAuthEnabled, boolean auditLoggingEnabled,
                                       boolean workerDecryptionEnabled, AuditLogWriter auditLogWriter,
                                       AeadCipher userEncryptionAeadCipher) {
+    this(internalAuthEnabled, auditLoggingEnabled, workerDecryptionEnabled, auditLogWriter,
+        userEncryptionAeadCipher, null);
+  }
+
+  /**
+   * Constructor supporting Phase 2 dual-accept of {@code w1:} worker envelopes via
+   * {@link CredentialCipherService} alongside legacy worker encryption.
+   */
+  AuthenticationChannelHandler(boolean internalAuthEnabled, boolean auditLoggingEnabled,
+                               boolean workerDecryptionEnabled, AuditLogWriter auditLogWriter,
+                               AeadCipher userEncryptionAeadCipher,
+                               @Nullable CredentialCipherService credentialCipherService) {
     this.internalAuthEnabled = internalAuthEnabled;
     this.auditLoggingEnabled = auditLoggingEnabled;
     this.workerDecryptionEnabled = workerDecryptionEnabled;
     this.auditLogWriter = auditLogWriter;
     this.userEncryptionAeadCipher = userEncryptionAeadCipher;
+    this.credentialCipherService = credentialCipherService;
   }
 
   /**
@@ -124,9 +141,9 @@ public class AuthenticationChannelHandler extends ChannelDuplexHandler {
       if (authHeader != null) {
         int idx = authHeader.trim().indexOf(' ');
         if (idx < 0) {
-          LOG.error("Invalid Authorization header format for {}@{}", currentUserId, currentUserIp);
+          LOG.debug("Invalid Authorization header format for {}@{}", currentUserId, currentUserIp);
           if (internalAuthEnabled) {
-            throw new UnauthenticatedException("Invalid Authorization header format");
+            throw new UnauthenticatedException("Unauthorized");
           }
         } else {
           String credentialTypeStr = authHeader.substring(0, idx);
@@ -140,11 +157,12 @@ public class AuthenticationChannelHandler extends ChannelDuplexHandler {
             if (!workerDecryptionEnabled) {
               currentUserCredential = new Credential(credentialValue, credentialType);
             } else {
-              currentUserCredential = validateAndGetCredential(request, credentialType, credentialValue);
+              currentUserCredential = validateAndGetCredential(request, currentUserId,
+                  credentialType, credentialValue);
             }
           } catch (IllegalArgumentException e) {
-            LOG.error("Invalid credential type in Authorization header: {}", credentialTypeStr);
-            throw new UnauthenticatedException(e);
+            LOG.debug("Invalid credential type in Authorization header: {}", credentialTypeStr);
+            throw new UnauthenticatedException("Unauthorized");
           }
         }
       }
@@ -202,7 +220,7 @@ public class AuthenticationChannelHandler extends ChannelDuplexHandler {
 
   @Override
   public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
-    LOG.error("Got exception: {}", cause.getMessage(), cause);
+    LOG.debug("Authentication channel rejected request: {}", cause.getMessage());
     // TODO: add WWW-Authenticate header for 401 response -  REACTOR-900
     HttpResponse response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1,
         HttpResponseStatus.UNAUTHORIZED);
@@ -300,24 +318,27 @@ public class AuthenticationChannelHandler extends ChannelDuplexHandler {
   }
 
   /**
-   * Tries to decrypt the credential value with worker associatedData.
+   * Tries to decrypt the credential value with legacy worker associatedData.
    * If decryption is successful, return the decrypted string else return original string.
    *
    * @return the decrypted string if possible, or original string.
    */
   private String decryptIfPossible(String credentialValue, String associatedData) {
-    if (userEncryptionAeadCipher instanceof LazyDelegateAeadCipher) {
-      try {
-        return userEncryptionAeadCipher.decryptStringFromBase64(credentialValue, associatedData.getBytes());
-      } catch (CipherException | IllegalArgumentException e) {
-        return credentialValue;
-      }
+    if (userEncryptionAeadCipher == null
+        || (credentialCipherService != null && !credentialCipherService.isEncryptionEnabled())) {
+      return credentialValue;
     }
-    return credentialValue;
+    try {
+      String decrypted = userEncryptionAeadCipher.decryptStringFromBase64(credentialValue,
+          associatedData.getBytes());
+      return decrypted == null ? credentialValue : decrypted;
+    } catch (CipherException | IllegalArgumentException e) {
+      return credentialValue;
+    }
   }
 
   /**
-   * Determines the worker type by attempting to decrypt the credential with different Associated
+   * Determines the worker type by attempting to decrypt the credential with legacy Associated
    * Data (AD) strings.
    *
    * @param credentialValue the encrypted credential string from the request header.
@@ -344,30 +365,48 @@ public class AuthenticationChannelHandler extends ChannelDuplexHandler {
     return new ImmutablePair<>(WorkerDecryptionScope.NONE, credentialValue);
   }
 
-  private Credential validateAndGetCredential(HttpRequest request, CredentialType credentialType,
-      String credentialValue) {
+  private Credential validateAndGetCredential(HttpRequest request, @Nullable String userId,
+      CredentialType credentialType, String credentialValue) {
     String expectedDecryptionHeader = request.headers().get(HttpHeaderNames.WORKER_DECRYPTION_HDR);
     WorkerDecryptionScope expectedWorkerDecryptionScope =
         (expectedDecryptionHeader == null) ? WorkerDecryptionScope.NONE
             : WorkerDecryptionScope.valueOf(expectedDecryptionHeader);
 
-    // 1. Determine the ACTUAL worker type by trying to decrypt the credential.
+    // Phase 2a dual-accept: unwrap versioned w1: worker envelopes first via CredentialCipherService.
+    if (credentialCipherService != null
+        && credentialCipherService.isWorkerWrappedValue(credentialValue)) {
+      UnwrappedWorkerCredential unwrapped;
+      try {
+        unwrapped = credentialCipherService.unwrapForWorker(userId, credentialValue);
+      } catch (CipherException e) {
+        LOG.debug("Failed to unwrap w1 worker envelope: {}", e.getMessage());
+        throw new UnauthenticatedException("Unauthorized");
+      }
+      WorkerDecryptionScope actualScope = unwrapped.getWorkerScope() == WorkerScope.TASK_WORKER
+          ? WorkerDecryptionScope.TASK_WORKER : WorkerDecryptionScope.PREVIEW_RUNNER;
+      boolean isAuthorized = (expectedWorkerDecryptionScope == WorkerDecryptionScope.ANY_WORKER)
+          || (expectedWorkerDecryptionScope == actualScope);
+      if (!isAuthorized) {
+        LOG.debug("Denied w1 worker envelope for scope {} on URI {}", actualScope, request.uri());
+        throw new UnauthenticatedException("Unauthorized");
+      }
+      return unwrapped.getInnerCredential();
+    }
+
+    // Legacy dual-accept path during Phase 2 cutover (removed in Phase 3/4).
     ImmutablePair<WorkerDecryptionScope, String> workerInfo = determineWorkerTypeAndGetCredential(
         credentialValue);
     WorkerDecryptionScope actualWorkerType = workerInfo.getFirst();
     String decryptedCredentialValue = workerInfo.getSecond();
 
-    // 2. If it's a worker, perform the second phase of validation.
     if (actualWorkerType != WorkerDecryptionScope.NONE) {
-      // 3. FINAL VALIDATION: The actual type must be allowed by the exemption policy.
       boolean isAuthorized = (expectedWorkerDecryptionScope == WorkerDecryptionScope.ANY_WORKER)
           || (expectedWorkerDecryptionScope == actualWorkerType);
 
       if (!isAuthorized) {
-        throw new UnauthenticatedException(String.format(
-            "Request from a %s was denied because the URI '%s' is not "
-                + "exempt for this worker type. Expected %s", actualWorkerType,
-            request.uri(), expectedWorkerDecryptionScope));
+        LOG.debug("Denied legacy worker request for scope {} on URI {}", actualWorkerType,
+            request.uri());
+        throw new UnauthenticatedException("Unauthorized");
       }
     }
     return new Credential(decryptedCredentialValue, credentialType);

@@ -31,10 +31,12 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.reflect.TypeToken;
 import com.google.inject.Inject;
+import com.google.inject.name.Named;
 import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
+import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.security.AuthEnforceUtil;
@@ -153,7 +155,60 @@ public class RemoteAccessEnforcer extends AbstractAccessEnforcer {
   private final LoadingCache<AuthorizationPrivilege, EnforcementResponse> authPolicyCache;
   private final LoadingCache<VisibilityKey, VisibilityValue> visibilityCache;
 
+  /**
+   * Guice-injected constructor authenticating outbound {@code /v1/execute/*} calls with the
+   * service's own internal identity ({@code SYSTEM} in Zone 3 control-plane services,
+   * {@code RUNTIME} in program containers) while keeping the subject {@link Principal} inside the
+   * JSON request body.
+   */
   @Inject
+  public RemoteAccessEnforcer(CConfiguration cConf, RemoteClientFactory remoteClientFactory,
+      @Named(Constants.Security.Authentication.SERVICE_INTERNAL_AUTHENTICATOR)
+      InternalAuthenticator serviceAuthenticator) {
+    super(cConf);
+    this.remoteClient = remoteClientFactory.createRemoteClient(Constants.Service.APP_FABRIC_HTTP,
+        new DefaultHttpRequestConfig(false),
+        "/v1/execute/",
+        serviceAuthenticator);
+    int cacheTTLSecs = cConf.getInt(Constants.Security.Authorization.CACHE_TTL_SECS);
+    int cacheMaxEntries = cConf.getInt(Constants.Security.Authorization.CACHE_MAX_ENTRIES);
+    // Cache can be disabled by setting the number of entries to <= 0
+    this.cacheEnabled = cacheMaxEntries > 0;
+    this.authPolicyCache = CacheBuilder.newBuilder()
+        .expireAfterWrite(cacheTTLSecs, TimeUnit.SECONDS)
+        .maximumSize(cacheMaxEntries)
+        .build(new CacheLoader<AuthorizationPrivilege, EnforcementResponse>() {
+          @Override
+          @ParametersAreNonnullByDefault
+          public EnforcementResponse load(AuthorizationPrivilege authorizationPrivilege) throws IOException {
+            return doEnforce(authorizationPrivilege);
+          }
+        });
+    this.visibilityCache = CacheBuilder.newBuilder()
+        .expireAfterWrite(cacheTTLSecs, TimeUnit.SECONDS)
+        .maximumSize(cacheMaxEntries)
+        .build(new CacheLoader<VisibilityKey, VisibilityValue>() {
+          @Override
+          @ParametersAreNonnullByDefault
+          public VisibilityValue load(VisibilityKey key) throws Exception {
+            LOG.trace("Visibility cache miss for {}", key);
+            Map<VisibilityKey, VisibilityValue> visibilityMap = loadVisibility(Collections.singleton(key));
+            return visibilityMap.get(key);
+          }
+
+          @Override
+          @ParametersAreNonnullByDefault
+          public Map<VisibilityKey, VisibilityValue> loadAll(Iterable<? extends VisibilityKey> keys) throws Exception {
+            LOG.trace("Visibility cache miss for {}", keys);
+            return loadVisibility(keys);
+          }
+        });
+  }
+
+  /**
+   * Non-injected convenience constructor for tests providing a preconfigured
+   * {@link RemoteClientFactory}.
+   */
   public RemoteAccessEnforcer(CConfiguration cConf, RemoteClientFactory remoteClientFactory) {
     super(cConf);
     this.remoteClient = remoteClientFactory.createRemoteClient(Constants.Service.APP_FABRIC_HTTP,
