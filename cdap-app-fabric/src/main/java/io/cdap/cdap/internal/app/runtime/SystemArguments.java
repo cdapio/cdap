@@ -35,6 +35,7 @@ import io.cdap.cdap.proto.id.ProgramId;
 import io.cdap.cdap.proto.profile.Profile;
 import io.cdap.cdap.proto.provisioner.ProvisionerPropertyValue;
 import io.cdap.cdap.runtime.spi.RuntimeMonitorType;
+import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.http.NettyHttpService;
 import java.util.Collections;
 import java.util.HashMap;
@@ -54,6 +55,8 @@ import org.slf4j.LoggerFactory;
 public final class SystemArguments {
 
   private static final Logger LOG = LoggerFactory.getLogger(SystemArguments.class);
+  private static final String CLUSTER_SCOPE = "cluster";
+  private static final String APPLICATION_SCOPE = "app";
 
   // Keys for container resources
   public static final String MEMORY_KEY = "system.resources.memory";
@@ -508,6 +511,25 @@ public final class SystemArguments {
   }
 
   /**
+   * Resolves scoped user arguments for {@code programId} in dispatch order: cluster scope (when
+   * {@link Constants#CLUSTER_NAME} is non-empty in {@code systemArgs}), application scope, and
+   * program scope.
+   */
+  public static Map<String, String> resolveScopedUserArguments(ProgramId programId,
+      @Nullable Map<String, String> systemArgs, @Nullable Map<String, String> userArgs) {
+    Map<String, String> resolved = userArgs;
+    String clusterName = systemArgs == null ? null : systemArgs.get(Constants.CLUSTER_NAME);
+    if (!Strings.isNullOrEmpty(clusterName)) {
+      resolved = RuntimeArguments.extractScope(CLUSTER_SCOPE, clusterName, resolved);
+    }
+    resolved = RuntimeArguments.extractScope(APPLICATION_SCOPE, programId.getApplication(),
+        resolved);
+    resolved = RuntimeArguments.extractScope(programId.getType().getScope(), programId.getProgram(),
+        resolved);
+    return resolved;
+  }
+
+  /**
    * Gets the {@link RuntimeMonitorType} from the given arguments, defaulting to
    * {@link RuntimeMonitorType#URL} when unset or blank.
    *
@@ -516,12 +538,26 @@ public final class SystemArguments {
    */
   public static RuntimeMonitorType getRuntimeMonitorType(CConfiguration cConf,
       ProgramOptions programOptions) {
-    String type = Strings.nullToEmpty(
-        programOptions.getUserArguments().getOption(RUNTIME_MONITOR_TYPE)).trim();
+    return getRuntimeMonitorType(cConf, programOptions.getArguments().asMap(),
+        programOptions.getUserArguments().asMap());
+  }
+
+  /**
+   * Gets the {@link RuntimeMonitorType} from the given system and user argument maps, defaulting to
+   * {@link RuntimeMonitorType#URL} when unset or blank. Callers expecting scoped
+   * {@link #RUNTIME_MONITOR_TYPE} resolution should pass user arguments already resolved via
+   * {@link #resolveScopedUserArguments}.
+   *
+   * @throws IllegalArgumentException if a non-empty value does not match a known
+   *     {@link RuntimeMonitorType}
+   */
+  public static RuntimeMonitorType getRuntimeMonitorType(CConfiguration cConf,
+      Map<String, String> systemArgs, Map<String, String> userArgs) {
+    String type = Strings.nullToEmpty(userArgs.get(RUNTIME_MONITOR_TYPE)).trim();
     if (type.isEmpty()) {
       // If not in the arguments, read it from cConf based on the provisioner name
-      String provisioner = getProfileProvisioner(programOptions.getArguments().asMap());
-      if (provisioner == null) {
+      String provisioner = getProfileProvisioner(systemArgs);
+      if (Strings.isNullOrEmpty(provisioner)) {
         return RuntimeMonitorType.URL;
       }
       type = Strings.nullToEmpty(cConf.getTrimmed(
@@ -537,6 +573,24 @@ public final class SystemArguments {
       throw new IllegalArgumentException(
           "Invalid runtime monitor type '" + type + "'. Only URL runtime monitoring is supported.",
           e);
+    }
+  }
+
+  /**
+   * Returns {@code true} if the program run described by {@code programOptions} should use a
+   * run-scoped {@code RUNTIME} token and matching remote container configuration. Expects
+   * {@code programOptions} to carry dispatch-resolved user arguments (as produced by
+   * {@link #resolveScopedUserArguments}).
+   */
+  public static boolean usesRuntimeToken(CConfiguration cConf, ProgramOptions programOptions) {
+    if (!SecurityUtil.isInternalAuthEnabled(cConf)
+        || programOptions.getArguments().getOption(ProgramOptionConstants.RUNTIME_SCOPES) == null) {
+      return false;
+    }
+    try {
+      return getRuntimeMonitorType(cConf, programOptions) == RuntimeMonitorType.URL;
+    } catch (IllegalArgumentException e) {
+      return false;
     }
   }
 
