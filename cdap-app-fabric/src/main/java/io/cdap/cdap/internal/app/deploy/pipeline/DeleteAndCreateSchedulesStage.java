@@ -25,6 +25,7 @@ import io.cdap.cdap.internal.schedule.ScheduleCreationSpec;
 import io.cdap.cdap.pipeline.AbstractStage;
 import io.cdap.cdap.proto.id.ApplicationId;
 import io.cdap.cdap.proto.id.ProgramId;
+import io.cdap.cdap.security.impersonation.RuntimeImpersonationAuthorizer;
 import java.util.HashSet;
 import java.util.Set;
 
@@ -34,10 +35,13 @@ import java.util.Set;
 public class DeleteAndCreateSchedulesStage extends AbstractStage<ApplicationWithPrograms> {
 
   private final ScheduleManager scheduleManager;
+  private final RuntimeImpersonationAuthorizer runtimeImpersonationAuthorizer;
 
-  public DeleteAndCreateSchedulesStage(ScheduleManager scheduleManager) {
+  public DeleteAndCreateSchedulesStage(ScheduleManager scheduleManager,
+      RuntimeImpersonationAuthorizer runtimeImpersonationAuthorizer) {
     super(TypeToken.of(ApplicationWithPrograms.class));
     this.scheduleManager = scheduleManager;
+    this.runtimeImpersonationAuthorizer = runtimeImpersonationAuthorizer;
   }
 
   @Override
@@ -52,6 +56,9 @@ public class DeleteAndCreateSchedulesStage extends AbstractStage<ApplicationWith
     ApplicationId appId = input.getApplicationId();
     // Get a set of new schedules from the app spec
     Set<ProgramSchedule> newSchedules = getProgramScheduleSet(appId, input.getSpecification());
+    for (ProgramSchedule schedule : newSchedules) {
+      runtimeImpersonationAuthorizer.authorize(schedule.getProperties());
+    }
     for (ProgramSchedule schedule : scheduleManager.listSchedules(appId)) {
       if (newSchedules.contains(schedule)) {
         newSchedules.remove(schedule); // Remove the existing schedule from the newSchedules

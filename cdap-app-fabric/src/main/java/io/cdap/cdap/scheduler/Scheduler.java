@@ -210,6 +210,20 @@ public interface Scheduler {
   Collection<ProgramScheduleRecord> findSchedules(String triggerKey);
 
   /**
+   * Lists all schedules which were disabled or added between startTimeMillis and endTimeMillis in
+   * a given namespace.
+   *
+   * @param namespaceId the namespace to list suspended schedules in
+   * @param startTimeMillis the lower bound in millis for when the schedule was disabled
+   *     (inclusive)
+   * @param endTimeMillis the upper bound in millis for when the schedule was disabled
+   *     (exclusive)
+   * @return list of suspended schedules in the time range
+   */
+  List<ProgramSchedule> listSchedulesSuspended(NamespaceId namespaceId,
+      long startTimeMillis, long endTimeMillis);
+
+  /**
    * Enables all schedules which were disabled or added between startTimeMillis and endTimeMillis in
    * a given namespace.
    *

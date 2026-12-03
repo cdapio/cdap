@@ -551,6 +551,14 @@ public class CoreSchedulerService extends AbstractIdleService implements Schedul
   }
 
   @Override
+  public List<ProgramSchedule> listSchedulesSuspended(NamespaceId namespaceId,
+      long startTimeMillis, long endTimeMillis) {
+    checkStarted();
+    return execute(store -> store.listSchedulesSuspended(namespaceId, startTimeMillis,
+        endTimeMillis), RuntimeException.class);
+  }
+
+  @Override
   public void reEnableSchedules(NamespaceId namespaceId, long startTimeMillis, long endTimeMillis)
       throws ConflictException {
     checkStarted();

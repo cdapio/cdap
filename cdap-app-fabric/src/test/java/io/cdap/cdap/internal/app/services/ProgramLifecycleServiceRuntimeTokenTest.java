@@ -67,8 +67,10 @@ import io.cdap.cdap.proto.profile.Profile;
 import io.cdap.cdap.proto.provisioner.ProvisionerDetail;
 import io.cdap.cdap.proto.provisioner.ProvisionerInfo;
 import io.cdap.cdap.runtime.spi.RuntimeMonitorType;
+import io.cdap.cdap.security.impersonation.RuntimeImpersonationAuthorizer;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
+import io.cdap.cdap.security.spi.authorization.ContextAccessEnforcer;
 import java.io.IOException;
 import java.net.URI;
 import java.util.Collections;
@@ -184,7 +186,8 @@ public class ProgramLifecycleServiceRuntimeTokenTest {
         Mockito.mock(CapabilityReader.class),
         artifactRepository,
         flowControlService,
-        fetcher);
+        fetcher,
+        new RuntimeImpersonationAuthorizer(Mockito.mock(ContextAccessEnforcer.class)));
   }
 
   @Test
