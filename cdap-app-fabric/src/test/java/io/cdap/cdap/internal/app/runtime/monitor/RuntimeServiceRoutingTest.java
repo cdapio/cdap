@@ -17,6 +17,7 @@
 package io.cdap.cdap.internal.app.runtime.monitor;
 
 import com.google.common.base.Strings;
+import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.hash.Hashing;
 import com.google.common.util.concurrent.Service;
@@ -265,7 +266,8 @@ public class RuntimeServiceRoutingTest {
 
     mockService = NettyHttpService.builder(MOCK_SERVICE)
       .setHost(InetAddress.getLocalHost().getCanonicalHostName())
-      .setHttpHandlers(new PingHandler(), new MockServiceHandler())
+      .setHttpHandlers(new PingHandler(), new MockServiceHandler(),
+          new MockAllowlistExtraHandler())
       .build();
 
     mockService.start();
@@ -481,11 +483,11 @@ public class RuntimeServiceRoutingTest {
 
         CConfiguration allowlistConf = CConfiguration.create();
         allowlistConf.setBoolean(Constants.RuntimeMonitor.RUNTIME_TOKEN_VALIDATION_ENABLED, true);
-        allowlistConf.set(Constants.RuntimeMonitor.RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES,
-            "[{\"service\":\"capture\",\"methods\":[\"GET\",\"POST\"],\"pathTemplate\":\"/echo\"},"
-                + "{\"service\":\"nonexistent-service\",\"methods\":[\"GET\"],"
-                + "\"pathTemplate\":\"/echo\"}]");
-        RuntimeCallbackAllowlist allowlist = new RuntimeCallbackAllowlist(allowlistConf);
+        String extraRules = "[{\"service\":\"capture\",\"methods\":[\"GET\",\"POST\"],"
+            + "\"pathTemplate\":\"/echo\"},{\"service\":\"nonexistent-service\","
+            + "\"methods\":[\"GET\"],\"pathTemplate\":\"/echo\"}]";
+        RuntimeCallbackAllowlist allowlist = new RuntimeCallbackAllowlist(
+            allowlistConf, () -> extraRules, Ticker.systemTicker(), Mockito.mock(Logger.class));
         RuntimeValidationReporter validationReporter = new RuntimeValidationReporter(
             allowlistConf, new NoOpMetricsCollectionService());
 
@@ -3241,18 +3243,18 @@ public class RuntimeServiceRoutingTest {
           Constants.Service.LOGSAVER);
 
       // 6. Immutable forbidden-service floor rejects forbidden services even with extra.rules
-      CConfiguration extraConf = CConfiguration.create();
-      extraConf.set(Constants.RuntimeMonitor.RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES,
+      String forbiddenExtraRules =
           "[{\"service\":\"messaging.service\",\"methods\":[\"GET\"],"
               + "\"pathTemplate\":\"/v1/namespaces/{namespace}/topics\","
-              + "\"namespaceRule\":\"RUN\"}]");
+              + "\"namespaceRule\":\"RUN\"}]";
       RuntimeServiceRoutingHandler extraHandler = new RuntimeServiceRoutingHandler(
           injector.getInstance(DiscoveryServiceClient.class),
           (id, req) -> ValidatedRuntimeRequest.runtimeToken(
               new ProgramRunInfo(ProgramRunStatus.RUNNING), runId, scopes),
           tokenManager,
           accessTokenCodec,
-          new RuntimeCallbackAllowlist(extraConf),
+          new RuntimeCallbackAllowlist(CConfiguration.create(), () -> forbiddenExtraRules,
+              Ticker.systemTicker(), Mockito.mock(Logger.class)),
           createReporter(true, new HashMap<>(), Mockito.mock(Logger.class)));
       for (String forbidden : Arrays.asList(
           Constants.Service.MESSAGING_SERVICE,
@@ -3319,6 +3321,19 @@ public class RuntimeServiceRoutingTest {
     AccessToken token = accessTokenCodec.decode(decoded);
     tokenManager.validateSecret(token);
     return token.getIdentifier();
+  }
+
+  /**
+   * Mock App-Fabric internal allowlist endpoint returning an empty extra rules array.
+   */
+  public static final class MockAllowlistExtraHandler extends AbstractHttpHandler {
+
+    @GET
+    @Path(Constants.Gateway.INTERNAL_API_VERSION_3 + "/runtime/allowlist/extra")
+    public void getAllowlistExtra(io.netty.handler.codec.http.HttpRequest request,
+        HttpResponder responder) {
+      responder.sendJson(HttpResponseStatus.OK, "[]");
+    }
   }
 
   /**
