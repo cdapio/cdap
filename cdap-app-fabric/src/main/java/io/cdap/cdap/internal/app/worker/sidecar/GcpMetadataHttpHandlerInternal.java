@@ -16,6 +16,7 @@
 
 package io.cdap.cdap.internal.app.worker.sidecar;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
@@ -52,7 +53,6 @@ import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.IOException;
 import java.time.Clock;
-import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.concurrent.ExecutionException;
@@ -77,9 +77,6 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
   private static final Logger LOG = LoggerFactory.getLogger(GcpMetadataHttpHandlerInternal.class);
   private static final Gson GSON = new GsonBuilder().registerTypeAdapter(BasicThrowable.class,
       new BasicThrowableCodec()).create();
-  // Refetch cached tokens within 5m of expiry so early-refreshing GCP clients get a fresh token.
-  // Matches GCPRemoteAuthenticator.REFRESH_BUFFER.
-  private static final Duration TOKEN_REFRESH_BUFFER = Duration.ofMinutes(5);
   private final CConfiguration cConf;
   private final Clock clock;
   private final RemoteClientFactory remoteClientFactory;
@@ -103,6 +100,7 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
     this(cConf, remoteClientFactory, remoteAuthenticator, Clock.systemUTC());
   }
 
+  @VisibleForTesting
   GcpMetadataHttpHandlerInternal(CConfiguration cConf, RemoteClientFactory remoteClientFactory,
       RemoteAuthenticator remoteAuthenticator, Clock clock) {
     this.cConf = cConf;
@@ -136,7 +134,7 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
               return Futures.immediateFuture(load(key));
             } catch (Exception e) {
               LOG.warn("Failed to refresh token; keeping cached token (expires at {})",
-                  oldValue.expiry, e);
+                  oldValue.getExpiry(), e);
               throw e;
             }
           }
@@ -231,7 +229,7 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
   }
 
   /**
-   * Returns the token for the key. A cached token within {@link #TOKEN_REFRESH_BUFFER} of expiry
+   * Returns the token for the key. A cached token within {@link CachedToken#TOKEN_REFRESH_BUFFER} of expiry
    * is refreshed first; if the refresh fails, the cached token keeps being served for as long as
    * it is valid. An expired token, including one that expires while its refresh is failing, is
    * reloaded, and a failure to load it is propagated. A newly fetched token is returned even if
@@ -399,36 +397,4 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
     return context;
   }
 
-  /**
-   * A token together with the instant it expires, so that {@code expires_in} can be computed
-   * for each response instead of being fixed when the token is cached.
-   */
-  private static final class CachedToken {
-    private final String tokenType;
-    private final String accessToken;
-    private final Instant expiry;
-
-    private CachedToken(String tokenType, String accessToken, Instant expiry) {
-      this.tokenType = tokenType;
-      this.accessToken = accessToken;
-      this.expiry = expiry;
-    }
-
-    private boolean isExpired(Instant now) {
-      return !now.isBefore(expiry);
-    }
-
-    private boolean isNearExpiry(Instant now) {
-      return !now.isBefore(expiry.minus(TOKEN_REFRESH_BUFFER));
-    }
-
-    private boolean isDueForRefresh(Instant now) {
-      return !isExpired(now) && isNearExpiry(now);
-    }
-
-    private GcpTokenResponse toResponse(Instant now) {
-      long expiresInSecs = Math.max(0, Duration.between(now, expiry).getSeconds());
-      return new GcpTokenResponse(tokenType, accessToken, expiresInSecs);
-    }
-  }
 }
