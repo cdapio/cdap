@@ -147,7 +147,7 @@ public abstract class AbstractDataprocProvisioner implements Provisioner {
     String bucket =
         conf.getGcsBucket() != null ? conf.getGcsBucket() : properties.get(DataprocUtils.BUCKET);
     Storage storageClient = StorageOptions.newBuilder().setProjectId(conf.getProjectId())
-        .setCredentials(conf.getDataprocCredentials()).build().getService();
+        .setCredentials(conf.getComputeCredential()).build().getService();
     String runId = context.getProgramRunInfo().getRun();
     String runRootPath = getPath(DataprocUtils.CDAP_GCS_ROOT, runId);
     DataprocUtils.deleteGcsPath(storageClient, bucket, runRootPath);
@@ -213,7 +213,7 @@ public abstract class AbstractDataprocProvisioner implements Provisioner {
       String bucket =
           conf.getGcsBucket() != null ? conf.getGcsBucket() : properties.get(DataprocUtils.BUCKET);
       return new DataprocRuntimeJobManager(
-          new DataprocClusterInfo(context, clusterName, conf.getDataprocCredentials(),
+          new DataprocClusterInfo(context, clusterName, conf.getComputeCredential(),
               getRootUrl(conf), projectId,
               region, bucket, getCommonDataprocLabels(context)),
           Collections.unmodifiableMap(properties), context.getCDAPVersionInfo());
