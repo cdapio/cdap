@@ -183,11 +183,9 @@ public class RemoteTaskExecutor {
           }
 
           if (httpResponse.getResponseCode() == HttpResponseStatus.TOO_MANY_REQUESTS.code()) {
-            String message = String.format("Received response code %s for %s",
-                httpResponse.getResponseCode(), runnableTaskRequest.getClassName());
-            throw taskWorkerManagerEnabled
-                ? new TaskWorkerSaturatedRetryException(message)
-                : new RetryableException(message);
+            throw new RetryableException(
+                String.format("Received response code %s for %s", httpResponse.getResponseCode(),
+                    runnableTaskRequest.getClassName()));
           }
           if (httpResponse.getResponseCode() != HttpURLConnection.HTTP_OK) {
             String responseBody = httpResponse.getResponseBodyAsString();
@@ -225,13 +223,6 @@ public class RemoteTaskExecutor {
     } catch (Exception e) {
       //emit metrics with failed result
       emitMetrics(startTime, false, runnableTaskRequest, getAttempts(e));
-      if (taskWorkerManagerEnabled && e instanceof TaskWorkerSaturatedRetryException) {
-        throw new ServiceException(
-            String.format("Task worker pool is saturated for namespace '%s' (HTTP 429); "
-                    + "request for %s timed out after retries.",
-                getTaskNamespace(runnableTaskRequest), runnableTaskRequest.getClassName()),
-            e, HttpResponseStatus.TOO_MANY_REQUESTS);
-      }
       throw e;
     }
   }
@@ -346,13 +337,4 @@ public class RemoteTaskExecutor {
     TASK_WORKER
   }
 
-  /**
-   * Internal marker for a 429 from the task worker manager so retries continue within the budget
-   * and an exhausted budget is surfaced as a non-retryable {@link ServiceException}.
-   */
-  private static final class TaskWorkerSaturatedRetryException extends RetryableException {
-    private TaskWorkerSaturatedRetryException(String message) {
-      super(message);
-    }
-  }
 }

@@ -306,13 +306,8 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
       String serviceName = managerEnabled
           ? Constants.Service.TASK_WORKER_MANAGER : Constants.Service.TASK_WORKER;
       register(serviceName);
-      if (managerEnabled) {
-        assertTooManyRequestsRetriedAsServiceException(
-            mode.getKey(), newExecutor(cConf), maxRetries + 1);
-      } else {
-        assertTooManyRequestsRetriedAsRetryableException(
-            mode.getKey(), newExecutor(cConf), maxRetries + 1);
-      }
+      assertTooManyRequestsRetriedAsRetryableException(
+          mode.getKey(), newExecutor(cConf), maxRetries + 1);
       registrations.forEach(Cancellable::cancel);
       registrations.clear();
     }
@@ -364,24 +359,6 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
       Assert.assertEquals(mode, RetryableException.class, expected.getClass());
       Assert.assertEquals(mode, "Received response code 429 for " + request.getClassName(),
           expected.getMessage());
-    }
-    Assert.assertEquals(mode, expectedRequests, workerHandler.getRequestCount());
-  }
-
-  /** Asserts a 429 on the manager path is retried and surfaces as non-retryable 429 ServiceException. */
-  private void assertTooManyRequestsRetriedAsServiceException(String mode,
-      RemoteTaskExecutor executor, int expectedRequests) throws Exception {
-    workerHandler.reset();
-    workerHandler.setStatusCode(HttpResponseStatus.TOO_MANY_REQUESTS.code());
-    RunnableTaskRequest request = taskRequest(TENANT_NAMESPACE);
-
-    try {
-      executor.runTask(request);
-      Assert.fail("Expected ServiceException(429) once retry budget was exhausted in mode " + mode);
-    } catch (ServiceException expected) {
-      Assert.assertEquals(mode, HttpResponseStatus.TOO_MANY_REQUESTS.code(),
-          expected.getStatusCode());
-      Assert.assertTrue(mode, expected.getMessage().contains(TENANT_NAMESPACE));
     }
     Assert.assertEquals(mode, expectedRequests, workerHandler.getRequestCount());
   }
@@ -503,28 +480,6 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
       Assert.assertEquals("Post-send reset must deliver the task at most once", 1,
           connections.get());
     }
-  }
-
-  @Test
-  public void testManager429ExhaustedThrowsNonRetryableServiceException() {
-    register(Constants.Service.TASK_WORKER_MANAGER);
-    workerHandler.setStatusCode(HttpResponseStatus.TOO_MANY_REQUESTS.code());
-
-    try {
-      newExecutor(managerEnabledConf()).runTask(taskRequest(TENANT_NAMESPACE));
-      Assert.fail("Expected ServiceException(429) once retries are exhausted");
-    } catch (Exception e) {
-      Assert.assertTrue("Expected ServiceException but got " + e.getClass(),
-          e instanceof ServiceException);
-      Assert.assertFalse("Exhausted saturation must not remain a RetryableException",
-          e instanceof RetryableException);
-      Assert.assertEquals(HttpResponseStatus.TOO_MANY_REQUESTS.code(),
-          ((ServiceException) e).getStatusCode());
-      Assert.assertTrue("Expected namespace in message, got: " + e.getMessage(),
-          e.getMessage().contains(TENANT_NAMESPACE));
-    }
-
-    Assert.assertTrue("Expected retries before failing", workerHandler.getRequestCount() > 1);
   }
 
   @Test
