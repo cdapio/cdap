@@ -16,7 +16,7 @@
 
 package io.cdap.cdap.common.internal.remote;
 
-import io.cdap.cdap.common.internal.remote.StickyLeaseManager.AdmissionStatus;
+import io.cdap.cdap.common.internal.remote.LeaseManager.AdmissionStatus;
 import io.cdap.cdap.proto.id.NamespaceId;
 import java.util.ArrayList;
 import java.util.List;
@@ -24,10 +24,10 @@ import org.junit.Assert;
 import org.junit.Test;
 
 /**
- * Tests for {@link StickyLeaseManager}, especially that the credential is provisioned once per
+ * Tests for {@link LeaseManager}, especially that the credential is provisioned once per
  * burst of tasks and wiped when the worker goes idle.
  */
-public class StickyLeaseManagerTest {
+public class LeaseManagerTest {
 
   private static final NamespaceId NS1 = new NamespaceId("ns1");
   private static final NamespaceId NS2 = new NamespaceId("ns2");
@@ -62,15 +62,15 @@ public class StickyLeaseManagerTest {
       events.add("clear");
     }
 
-    private StickyLeaseManager newManager(int maxConcurrentTasks) {
-      return new StickyLeaseManager(maxConcurrentTasks, this, () -> false);
+    private LeaseManager newManager(int maxConcurrentTasks) {
+      return new LeaseManager(maxConcurrentTasks, this, () -> false);
     }
   }
 
   @Test
   public void testFirstTaskClaimsLeaseAndProvisionsCredential() {
     RecordingCredentialSink sink = new RecordingCredentialSink();
-    StickyLeaseManager manager = sink.newManager(10);
+    LeaseManager manager = sink.newManager(10);
     Assert.assertNull(manager.getActiveLease());
 
     Assert.assertEquals(AdmissionStatus.SUCCESS, manager.admitTask(NS1));
@@ -82,7 +82,7 @@ public class StickyLeaseManagerTest {
   @Test
   public void testOverlappingTasksOnSameNamespaceProvisionOnlyOnce() {
     RecordingCredentialSink sink = new RecordingCredentialSink();
-    StickyLeaseManager manager = sink.newManager(5);
+    LeaseManager manager = sink.newManager(5);
 
     for (int i = 0; i < 5; i++) {
       Assert.assertEquals(AdmissionStatus.SUCCESS, manager.admitTask(NS1));
@@ -96,7 +96,7 @@ public class StickyLeaseManagerTest {
   @Test
   public void testCredentialSurvivesUntilTheLastTaskFinishes() {
     RecordingCredentialSink sink = new RecordingCredentialSink();
-    StickyLeaseManager manager = sink.newManager(10);
+    LeaseManager manager = sink.newManager(10);
 
     manager.admitTask(NS1);
     manager.admitTask(NS1);
@@ -117,7 +117,7 @@ public class StickyLeaseManagerTest {
   @Test
   public void testRejectsOtherNamespaceWhileBusy() {
     RecordingCredentialSink sink = new RecordingCredentialSink();
-    StickyLeaseManager manager = sink.newManager(10);
+    LeaseManager manager = sink.newManager(10);
 
     manager.admitTask(NS1);
 
@@ -129,7 +129,7 @@ public class StickyLeaseManagerTest {
   @Test
   public void testRejectsOwnNamespaceAtConcurrencyLimit() {
     RecordingCredentialSink sink = new RecordingCredentialSink();
-    StickyLeaseManager manager = sink.newManager(2);
+    LeaseManager manager = sink.newManager(2);
 
     Assert.assertEquals(AdmissionStatus.SUCCESS, manager.admitTask(NS1));
     Assert.assertEquals(AdmissionStatus.SUCCESS, manager.admitTask(NS1));
@@ -140,7 +140,7 @@ public class StickyLeaseManagerTest {
   @Test
   public void testIdlePodIsHandedToAnotherNamespace() {
     RecordingCredentialSink sink = new RecordingCredentialSink();
-    StickyLeaseManager manager = sink.newManager(10);
+    LeaseManager manager = sink.newManager(10);
 
     manager.admitTask(NS1);
     manager.releaseTask(NS1);
@@ -157,7 +157,7 @@ public class StickyLeaseManagerTest {
   @Test
   public void testReWakingTheSameNamespaceReprovisions() {
     RecordingCredentialSink sink = new RecordingCredentialSink();
-    StickyLeaseManager manager = sink.newManager(10);
+    LeaseManager manager = sink.newManager(10);
 
     manager.admitTask(NS1);
     manager.releaseTask(NS1);
@@ -172,7 +172,7 @@ public class StickyLeaseManagerTest {
   @Test
   public void testCompletionWithoutMatchingAdmissionIsIgnored() {
     RecordingCredentialSink sink = new RecordingCredentialSink();
-    StickyLeaseManager manager = sink.newManager(10);
+    LeaseManager manager = sink.newManager(10);
 
     manager.releaseTask(NS1);
 
@@ -184,7 +184,7 @@ public class StickyLeaseManagerTest {
   @Test
   public void testDuplicateCompletionDoesNotDriveCountNegative() {
     RecordingCredentialSink sink = new RecordingCredentialSink();
-    StickyLeaseManager manager = sink.newManager(2);
+    LeaseManager manager = sink.newManager(2);
 
     manager.admitTask(NS1);
     manager.releaseTask(NS1);
@@ -202,7 +202,7 @@ public class StickyLeaseManagerTest {
   @Test
   public void testCompletionForAnotherNamespaceIsIgnored() {
     RecordingCredentialSink sink = new RecordingCredentialSink();
-    StickyLeaseManager manager = sink.newManager(10);
+    LeaseManager manager = sink.newManager(10);
 
     manager.admitTask(NS1);
     manager.releaseTask(NS2);
@@ -215,7 +215,7 @@ public class StickyLeaseManagerTest {
   public void testFailedProvisioningLeavesNoLeaseBehind() {
     RecordingCredentialSink sink = new RecordingCredentialSink();
     sink.provisioningFails = true;
-    StickyLeaseManager manager = sink.newManager(10);
+    LeaseManager manager = sink.newManager(10);
 
     try {
       manager.admitTask(NS1);
@@ -233,7 +233,7 @@ public class StickyLeaseManagerTest {
   public void testLeaseIsReusableAfterFailedProvisioning() {
     RecordingCredentialSink sink = new RecordingCredentialSink();
     sink.provisioningFails = true;
-    StickyLeaseManager manager = sink.newManager(10);
+    LeaseManager manager = sink.newManager(10);
 
     try {
       manager.admitTask(NS1);
@@ -251,7 +251,7 @@ public class StickyLeaseManagerTest {
   @Test
   public void testFailedRefreshLeavesActiveLeaseIntact() {
     RecordingCredentialSink sink = new RecordingCredentialSink();
-    StickyLeaseManager manager = sink.newManager(10);
+    LeaseManager manager = sink.newManager(10);
     Assert.assertEquals(AdmissionStatus.SUCCESS, manager.admitTask(NS1));
 
     sink.refreshFails = true;
@@ -274,7 +274,7 @@ public class StickyLeaseManagerTest {
     RecordingCredentialSink sink = new RecordingCredentialSink();
     java.util.concurrent.atomic.AtomicBoolean terminating =
         new java.util.concurrent.atomic.AtomicBoolean(false);
-    StickyLeaseManager manager = new StickyLeaseManager(10, sink, terminating::get);
+    LeaseManager manager = new LeaseManager(10, sink, terminating::get);
     Assert.assertEquals(AdmissionStatus.SUCCESS, manager.admitTask(NS1));
 
     terminating.set(true);
@@ -292,7 +292,7 @@ public class StickyLeaseManagerTest {
   public void testConcurrentAdmissionDuringProvisioningRejectsWithoutBlocking() throws Exception {
     java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
     java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
-    StickyLeaseManager manager = new StickyLeaseManager(10, new NamespaceCredentialContext() {
+    LeaseManager manager = new LeaseManager(10, new NamespaceCredentialContext() {
       @Override
       public void provision(NamespaceId namespace) {
         entered.countDown();
@@ -336,7 +336,7 @@ public class StickyLeaseManagerTest {
   public void testConcurrentAdmissionDuringWipingRejectsWithoutBlocking() throws Exception {
     java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
     java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
-    StickyLeaseManager manager = new StickyLeaseManager(10, new NamespaceCredentialContext() {
+    LeaseManager manager = new LeaseManager(10, new NamespaceCredentialContext() {
       @Override
       public void provision(NamespaceId namespace) {
       }

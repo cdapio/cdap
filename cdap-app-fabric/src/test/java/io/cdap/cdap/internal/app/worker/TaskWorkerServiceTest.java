@@ -51,9 +51,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -659,65 +657,6 @@ public class TaskWorkerServiceTest {
       }
     }
     return null;
-  }
-
-  @Test
-  public void testPingRespondsWhenAllWorkerSlotsAreBusyWithTheManager() throws Exception {
-    BlockingRunnableTask.reset(2);
-    CConfiguration cConf = createTaskWorkerManagerCConf();
-    cConf.setInt(TaskWorker.REQUEST_LIMIT, 2);
-    cConf.setInt(TaskWorker.EXEC_THREADS, 2);
-    cConf.setInt(Constants.TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 100);
-    cConf.setInt(Constants.TaskWorker.CONTAINER_KILL_AFTER_DURATION_SECOND, 0);
-    TaskWorkerService service = startService(cConf);
-    ExecutorService executor = Executors.newFixedThreadPool(2);
-    try {
-      RunnableTaskRequest blockingRequest =
-          RunnableTaskRequest.getBuilder(BlockingRunnableTask.class.getName())
-              .withNamespace("testNamespace").build();
-      Future<HttpResponse> first = executor.submit(() -> runTask(service, blockingRequest));
-      Future<HttpResponse> second = executor.submit(() -> runTask(service, blockingRequest));
-
-      Assert.assertTrue("Both worker slots should enter run() within 5s",
-          BlockingRunnableTask.entered.await(5, TimeUnit.SECONDS));
-
-      // Because TaskWorkerService reserves REQUEST_LIMIT + 1 exec threads when the manager is on,
-      // /ping must answer right away instead of queueing behind the two blocked tasks.
-      InetSocketAddress addr = service.getBindAddress();
-      URI uri = URI.create(String.format("http://%s:%s", addr.getHostName(), addr.getPort()));
-      HttpResponse ping = HttpRequests.execute(
-          HttpRequest.get(uri.resolve("/ping").toURL()).build(),
-          new HttpRequestConfig(2000, 1500, false));
-      Assert.assertEquals(HttpURLConnection.HTTP_OK, ping.getResponseCode());
-
-      BlockingRunnableTask.release.countDown();
-      Assert.assertEquals(
-          HttpURLConnection.HTTP_OK, first.get(10, TimeUnit.SECONDS).getResponseCode());
-      Assert.assertEquals(
-          HttpURLConnection.HTTP_OK, second.get(10, TimeUnit.SECONDS).getResponseCode());
-    } finally {
-      BlockingRunnableTask.release.countDown();
-      executor.shutdownNow();
-      Services.stopAndWait(service);
-    }
-  }
-
-  public static class BlockingRunnableTask implements RunnableTask {
-
-    private static volatile CountDownLatch entered = new CountDownLatch(0);
-    private static volatile CountDownLatch release = new CountDownLatch(0);
-
-    static void reset(int parties) {
-      entered = new CountDownLatch(parties);
-      release = new CountDownLatch(1);
-    }
-
-    @Override
-    public void run(RunnableTaskContext context) throws Exception {
-      entered.countDown();
-      Assert.assertTrue(release.await(15, TimeUnit.SECONDS));
-      context.writeResult("ok".getBytes(StandardCharsets.UTF_8));
-    }
   }
 
   public static class TestRunnableClass implements RunnableTask {

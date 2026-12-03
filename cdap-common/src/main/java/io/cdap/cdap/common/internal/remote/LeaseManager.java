@@ -31,9 +31,9 @@ import org.slf4j.LoggerFactory;
  * the lock again to complete or undo that reservation. While the worker is {@code PROVISIONING}
  * or {@code WIPING}, other tasks are rejected instead of waiting.
  */
-public class StickyLeaseManager {
+public class LeaseManager {
 
-  private static final Logger LOG = LoggerFactory.getLogger(StickyLeaseManager.class);
+  private static final Logger LOG = LoggerFactory.getLogger(LeaseManager.class);
 
   private enum State {
     IDLE,
@@ -68,7 +68,7 @@ public class StickyLeaseManager {
    * @param isTerminating returns true once the worker is draining for restart and must admit no
    *     new tasks; checked under the lock on every admission
    */
-  public StickyLeaseManager(int maxConcurrentTasks,
+  public LeaseManager(int maxConcurrentTasks,
       NamespaceCredentialContext credentialContext, BooleanSupplier isTerminating) {
     this.maxConcurrentTasks = maxConcurrentTasks;
     this.credentialContext = credentialContext;

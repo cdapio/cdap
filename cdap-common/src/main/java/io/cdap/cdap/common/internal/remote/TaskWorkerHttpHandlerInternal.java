@@ -118,7 +118,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
 
   /** Owns the namespace lease and credential when sticky leasing is enabled; null otherwise. */
   @Nullable
-  private final StickyLeaseManager stickyLeaseManager;
+  private final LeaseManager leaseManager;
 
   /**
    * Runs post-response cleanup (metrics, lease release, sidecar wipe, and deferred restart) off
@@ -166,8 +166,8 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       this.concurrentRequestLimit = cConf.getInt(TaskWorker.REQUEST_LIMIT);
     }
 
-    this.stickyLeaseManager = stickyLeaseEnabled
-        ? new StickyLeaseManager(concurrentRequestLimit, new SidecarCredentialContext(),
+    this.leaseManager = stickyLeaseEnabled
+        ? new LeaseManager(concurrentRequestLimit, new SidecarCredentialContext(),
             mustRestart::get)
         : null;
 
@@ -178,13 +178,13 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       try {
         taskDetails.emitMetrics(succeeded);
 
-        if (stickyLeaseManager != null) {
+        if (leaseManager != null) {
           // Release the lease before this task gives up its slot. While the slot is held,
           // runningRequestCount stays above zero, so no other thread can stop the worker until the
           // credential wipe has finished.
           String namespace = getTaskNamespace(taskDetails.getRequest());
           if (namespace != null) {
-            stickyLeaseManager.releaseTask(new NamespaceId(namespace));
+            leaseManager.releaseTask(new NamespaceId(namespace));
           }
         }
       } finally {
@@ -256,7 +256,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   @POST
   @Path("/run")
   public void run(FullHttpRequest request, HttpResponder responder) {
-    if (stickyLeaseManager == null) {
+    if (leaseManager == null) {
       runUnleased(request, responder);
       return;
     }
@@ -325,7 +325,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
     long startTime = System.currentTimeMillis();
     RunnableTaskRequest runnableTaskRequest;
     RunnableTaskContext runnableTaskContext;
-    StickyLeaseManager.AdmissionStatus status;
+    LeaseManager.AdmissionStatus status;
 
     // Admission: nothing here runs user code, so a failure only needs to release the slot.
     try {
@@ -334,9 +334,9 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
           RunnableTaskRequest.class);
       runnableTaskContext = new RunnableTaskContext(runnableTaskRequest);
       NamespaceId namespaceId = new NamespaceId(getTaskNamespace(runnableTaskRequest));
-      // StickyLeaseManager checks mustRestart atomically inside its short monitor before
+      // LeaseManager checks mustRestart atomically inside its short monitor before
       // transitioning to PROVISIONING/ACTIVE, while running sidecar HTTP I/O outside the lock.
-      status = stickyLeaseManager.admitTask(namespaceId);
+      status = leaseManager.admitTask(namespaceId);
     } catch (Exception ex) {
       LOG.error("Failed to admit task {}",
           request.content().toString(StandardCharsets.UTF_8), ex);
@@ -345,7 +345,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       return;
     }
 
-    if (status != StickyLeaseManager.AdmissionStatus.SUCCESS) {
+    if (status != LeaseManager.AdmissionStatus.SUCCESS) {
       // Report the lease holder (or a terminating status) so the manager can route away from this
       // worker.
       rejectAndReleaseSlot(responder);
@@ -375,7 +375,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       TaskDetails taskDetails = newTaskDetails(startTime,
           runnableTaskContext.isTerminateOnComplete(), runnableTaskRequest);
       // Only a leased worker's completion can call the sidecar, so only it leaves Netty's thread.
-      BiConsumer<Boolean, TaskDetails> completionCallback = stickyLeaseManager != null
+      BiConsumer<Boolean, TaskDetails> completionCallback = leaseManager != null
           ? this::completeOffEventLoop : taskCompletionConsumer;
       responder.sendContent(HttpResponseStatus.OK,
           new RunnableTaskBodyProducer(runnableTaskContext, completionCallback, taskDetails),
@@ -481,7 +481,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
 
   private void rejectAndReleaseSlot(HttpResponder responder) {
     try {
-      if (stickyLeaseManager == null) {
+      if (leaseManager == null) {
         responder.sendStatus(HttpResponseStatus.TOO_MANY_REQUESTS);
       } else {
         // Read the active lease before mustRestart so a concurrent transition to terminating
@@ -522,7 +522,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
    */
   private io.netty.handler.codec.http.HttpHeaders withStatus(
       io.netty.handler.codec.http.HttpHeaders headers, TaskWorkerState state) {
-    if (stickyLeaseManager != null) {
+    if (leaseManager != null) {
       headers.set(Constants.TaskWorkerManager.HEADER_TASK_WORKER_STATUS, state.name());
     }
     return headers;
@@ -531,7 +531,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   /** Builds the rejection headers naming the namespace actively running tasks on this worker. */
   private DefaultHttpHeaders leaseRejectionHeaders() {
     DefaultHttpHeaders headers = new DefaultHttpHeaders();
-    NamespaceId leased = stickyLeaseManager.getActiveLease();
+    NamespaceId leased = leaseManager.getActiveLease();
     if (leased != null) {
       headers.set(Constants.TaskWorkerManager.HEADER_LEASED_NAMESPACE, leased.getNamespace());
     }

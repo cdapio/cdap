@@ -20,7 +20,7 @@ import io.cdap.cdap.proto.id.NamespaceId;
 
 /**
  * The single namespaced credential a task worker runs as, held by its metadata sidecar. An
- * interface so {@link StickyLeaseManager} can be tested without a sidecar.
+ * interface so {@link LeaseManager} can be tested without a sidecar.
  */
 public interface NamespaceCredentialContext {
 
