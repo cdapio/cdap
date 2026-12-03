@@ -40,7 +40,6 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.twill.api.LocalFile;
-import org.apache.twill.api.RunId;
 import org.apache.twill.api.TwillApplication;
 import org.apache.twill.api.TwillController;
 import org.apache.twill.api.TwillPreparer;
@@ -92,7 +91,7 @@ public class TaskWorkerManagerServiceLauncherTest {
     Assert.assertEquals("Recreate", config.get("k8s.deployment.strategy"));
     Assert.assertEquals(NamespaceId.SYSTEM.getNamespace(),
         config.get(ProgramOptionConstants.RUNTIME_NAMESPACE));
-    // Nothing else, so the container keeps the default termination grace period.
+    // Nothing else, so the manager keeps the default termination grace period.
     Assert.assertEquals(2, config.size());
   }
 
@@ -240,38 +239,7 @@ public class TaskWorkerManagerServiceLauncherTest {
   }
 
   /**
-   * When tick 0 launches a replacement before the watcher lists a stale Deployment from an unclean
-   * restart, tick 1 must keep the replacement (which owns the K8s Service) even if the stale one
-   * sorts first in {@code lookup()}.
-   */
-  @Test
-  public void testDuplicateCleanupKeepsControllerLaunchedByThisInstance() {
-    TwillController stale = mock(TwillController.class);
-    when(stale.getRunId()).thenReturn(mock(RunId.class));
-    TwillController launched = mock(TwillController.class);
-    RunId launchedRunId = mock(RunId.class);
-    when(launched.getRunId()).thenReturn(launchedRunId);
-
-    TwillPreparer preparer = mockPreparer(TwillPreparer.class);
-    when(preparer.start(anyLong(), any(TimeUnit.class))).thenReturn(launched);
-    when(twillRunner.prepare(any(TwillApplication.class))).thenReturn(preparer);
-    // Tick 0: watcher not yet synced (empty). Tick 1: stale controller sorts ahead of launched.
-    when(twillRunner.lookup(TaskWorkerManagerTwillApplication.NAME))
-        .thenReturn(Collections.emptyList())
-        .thenReturn(Arrays.asList(stale, launched));
-
-    TaskWorkerManagerServiceLauncher launcher =
-        new TaskWorkerManagerServiceLauncher(cConf, new Configuration(), twillRunner);
-    launcher.run();
-    launcher.run();
-
-    verify(stale).terminate();
-    verify(launched, never()).terminate();
-    verify(twillRunner, Mockito.times(1)).prepare(any(TwillApplication.class));
-  }
-
-  /**
-   * The manager's cConf drops the internal cert, which isn't mounted into the manager container.
+   * The manager's cConf drops the internal cert, which isn't mounted into the manager.
    */
   @Test
   public void testLaunchConfiguresCConfForManager() throws Exception {

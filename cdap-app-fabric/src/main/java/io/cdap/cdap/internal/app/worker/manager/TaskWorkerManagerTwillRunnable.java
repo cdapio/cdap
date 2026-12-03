@@ -73,7 +73,7 @@ public class TaskWorkerManagerTwillRunnable extends AbstractTwillRunnable {
   }
 
   /**
-   * Builds the injector for the manager container. The authentication modules are only there because
+   * Builds the injector for the manager. The authentication modules are only there because
    * {@link RemoteLogAppenderModule} needs them to build its {@code RemoteClient}.
    */
   public static Injector createInjector(CConfiguration cConf, Configuration hConf) {
@@ -132,7 +132,7 @@ public class TaskWorkerManagerTwillRunnable extends AbstractTwillRunnable {
       Uninterruptibles.getUninterruptibly(completionFuture);
       LOG.debug("Task worker manager stopped");
     } catch (ExecutionException e) {
-      // Propagate so a crashed manager fails the container instead of looking like a clean stop.
+      // Propagate so a crashed manager fails its run instead of looking like a clean stop.
       LOG.error("Task worker manager failed", e.getCause());
       Throwables.propagateIfPossible(e.getCause());
       throw new RuntimeException(e.getCause());

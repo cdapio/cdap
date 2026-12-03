@@ -31,10 +31,8 @@ import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -119,21 +117,13 @@ public class TaskWorkerManagerServiceLauncher extends AbstractScheduledService {
    * Ensures exactly one task worker manager application is running.
    */
   public void run() {
-    List<TwillController> controllers = new ArrayList<>();
-    twillRunner.lookup(TaskWorkerManagerTwillApplication.NAME).forEach(controllers::add);
-
-    // Prefer the controller this launcher already started: after an unclean launcher restart,
-    // tick 0 can launch a replacement before discovery lists the previous controller, and the
-    // replacement takes ownership of the service endpoint. Keeping it avoids tearing down the
-    // active service when the duplicate is terminated.
-    TwillController activeController = controllers.stream()
-        .filter(c -> twillController != null && twillController.getRunId() != null
-            && twillController.getRunId().equals(c.getRunId()))
-        .findFirst()
-        .orElse(controllers.isEmpty() ? null : controllers.get(0));
-    for (TwillController controller : controllers) {
-      if (controller != activeController) {
+    TwillController activeController = null;
+    for (TwillController controller : twillRunner.lookup(TaskWorkerManagerTwillApplication.NAME)) {
+      // If there is more than one controller, terminate the extra ones.
+      if (activeController != null) {
         controller.terminate();
+      } else {
+        activeController = controller;
       }
     }
 
@@ -146,7 +136,7 @@ public class TaskWorkerManagerServiceLauncher extends AbstractScheduledService {
         Path runDir = Files.createTempDirectory(tmpDir, "task.worker.manager.launcher");
         try {
           // Unset the internal certificate path since the certificate is stored in cdap-security,
-          // which is not mounted into the manager container.
+          // which is not mounted into the manager.
           CConfiguration cConfCopy = CConfiguration.copy(cConf);
           cConfCopy.unset(Constants.Security.SSL.INTERNAL_CERT_PATH);
 
