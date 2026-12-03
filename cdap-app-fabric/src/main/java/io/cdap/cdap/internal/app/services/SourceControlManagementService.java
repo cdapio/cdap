@@ -177,6 +177,7 @@ public class SourceControlManagementService {
       throws NamespaceNotFoundException {
     accessEnforcer.enforce(namespace, authenticationContext.getPrincipal(),
         NamespacePermission.UPDATE_REPOSITORY_METADATA);
+    repository.validate();
     enforceSecureKeyAccess(namespace, repository);
 
     return TransactionRunners.run(transactionRunner, context -> {
@@ -239,6 +240,7 @@ public class SourceControlManagementService {
       throws RemoteRepositoryValidationException {
     accessEnforcer.enforce(namespace, authenticationContext.getPrincipal(),
         NamespacePermission.UPDATE_REPOSITORY_METADATA);
+    repoConfig.validate();
     enforceSecureKeyAccess(namespace, repoConfig);
     RepositoryManager.validateConfig(secureStore,
         new SourceControlConfig(namespace, repoConfig, cConf));
