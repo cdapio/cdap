@@ -16,6 +16,7 @@
 
 package io.cdap.cdap.internal.app.runtime.monitor;
 
+import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableSet;
 import com.google.gson.Gson;
 import io.cdap.cdap.api.dataset.lib.FileSet;
@@ -654,40 +655,42 @@ public class RuntimeCallbackAllowlistTest {
 
   @Test
   public void testExtraRulesAndInvalidConfig() {
-    // Default config, explicit empty string, and empty array do not log a WARN
-    Logger defaultLogger = Mockito.mock(Logger.class);
-    new RuntimeCallbackAllowlist(CConfiguration.create(), defaultLogger);
-    Mockito.verifyNoInteractions(defaultLogger);
-
-    CConfiguration emptyConf = CConfiguration.create();
-    emptyConf.set(Constants.RuntimeMonitor.RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES, "");
-    Logger emptyLogger = Mockito.mock(Logger.class);
-    new RuntimeCallbackAllowlist(emptyConf, emptyLogger);
-    Mockito.verifyNoInteractions(emptyLogger);
-
-    CConfiguration emptyArrayConf = CConfiguration.create();
-    emptyArrayConf.set(Constants.RuntimeMonitor.RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES, "[]");
+    // Empty array does not log a WARN or ERROR
     Logger emptyArrayLogger = Mockito.mock(Logger.class);
-    new RuntimeCallbackAllowlist(emptyArrayConf, emptyArrayLogger);
+    RuntimeCallbackAllowlist emptyArrayExtra = new RuntimeCallbackAllowlist(
+        CConfiguration.create(), () -> "[]", Ticker.systemTicker(), emptyArrayLogger);
+    Assert.assertTrue(emptyArrayExtra.match("/v3/namespaces/runns/securekeys/k",
+        Constants.Service.SECURE_STORE_SERVICE, "GET", tokenRunId, null).isAllowed());
     Mockito.verifyNoInteractions(emptyArrayLogger);
+
+    // Null and empty string responses are logged as ERROR and fail closed to bundled rules
+    assertInvalidExtraRulesIgnored(null, "must be a JSON array");
+    assertInvalidExtraRulesIgnored("", "must be a JSON array");
+
+    // Direct null check on validateAndNormalizeRulesJson
+    IllegalArgumentException thrown = Assert.assertThrows(
+        IllegalArgumentException.class,
+        () -> RuntimeCallbackAllowlist.validateAndNormalizeRulesJson(null));
+    Assert.assertNotNull(thrown.getMessage());
+    Assert.assertTrue("Expected message containing 'must be a JSON array', got: "
+        + thrown.getMessage(), thrown.getMessage().contains("must be a JSON array"));
 
     // Extra rule adds a path and logs a WARN; also verifies an unconditional extra rule on
     // dataset PUT is not shadowed by the bundled DATASET_PUT rule.
-    CConfiguration extraConf = CConfiguration.create();
-    extraConf.set(Constants.RuntimeMonitor.RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES,
-        "[{\"service\":\"custom.service\",\"methods\":[\"GET\"],"
-            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/items/{item}\","
-            + "\"namespaceRule\":\"RUN\"},"
-            + "{\"service\":\"dataset.service\",\"methods\":[\"PUT\"],"
-            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/data/datasets/special-table\","
-            + "\"namespaceRule\":\"RUN\"}]");
+    String extraRulesJson = "[{\"service\":\"custom.service\",\"methods\":[\"GET\"],"
+        + "\"pathTemplate\":\"/v3/namespaces/{namespace}/items/{item}\","
+        + "\"namespaceRule\":\"RUN\"},"
+        + "{\"service\":\"dataset.service\",\"methods\":[\"PUT\"],"
+        + "\"pathTemplate\":\"/v3/namespaces/{namespace}/data/datasets/special-table\","
+        + "\"namespaceRule\":\"RUN\"}]";
     Logger warnLogger = Mockito.mock(Logger.class);
-    RuntimeCallbackAllowlist withExtra = new RuntimeCallbackAllowlist(extraConf, warnLogger);
-    Mockito.verify(warnLogger).warn(Mockito.anyString(), Mockito.eq(2),
-        Mockito.eq(Constants.RuntimeMonitor.RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES));
+    RuntimeCallbackAllowlist withExtra = new RuntimeCallbackAllowlist(
+        CConfiguration.create(), () -> extraRulesJson, Ticker.systemTicker(), warnLogger);
 
     Assert.assertTrue(withExtra.match("/v3/namespaces/runns/items/x",
         "custom.service", "GET", tokenRunId, null).isAllowed());
+    Mockito.verify(warnLogger).warn(Mockito.anyString(), Mockito.eq(2),
+        Mockito.eq(RuntimeCallbackAllowlist.EXTRA_RULES_SOURCE));
     Assert.assertFalse(withExtra.match("/v3/namespaces/other/items/x",
         "custom.service", "GET", tokenRunId, null).isAllowed());
 
@@ -713,10 +716,6 @@ public class RuntimeCallbackAllowlistTest {
     assertInvalidExtraRulesIgnored("{}", "must be a JSON array");
     assertInvalidExtraRulesIgnored("[123]", "must be a JSON object");
     assertInvalidExtraRulesIgnored("[null]", "must be a JSON object");
-
-    // Recursive variable substitution is logged and ignored
-    assertInvalidExtraRulesIgnored("${app.program.runtime.token.allowlist.extra.rules}",
-        "Variable substitution depth");
 
     // One valid rule plus one invalid rule ignores all extra rules (all-or-nothing)
     RuntimeCallbackAllowlist mixedInvalid = assertInvalidExtraRulesIgnored(
@@ -872,10 +871,9 @@ public class RuntimeCallbackAllowlistTest {
 
   private RuntimeCallbackAllowlist assertInvalidExtraRulesIgnored(String extraRulesJson,
       String expectedMessageSubstring) {
-    CConfiguration badConf = CConfiguration.create();
-    badConf.set(Constants.RuntimeMonitor.RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES, extraRulesJson);
     Logger errorLogger = Mockito.mock(Logger.class);
-    RuntimeCallbackAllowlist loaded = new RuntimeCallbackAllowlist(badConf, errorLogger);
+    RuntimeCallbackAllowlist loaded = new RuntimeCallbackAllowlist(
+        CConfiguration.create(), () -> extraRulesJson, Ticker.systemTicker(), errorLogger);
 
     // Non-bundled path is denied while bundled rules remain active
     Assert.assertFalse(loaded.match("/v3/ping", "svc", "GET", tokenRunId, null).isAllowed());
@@ -885,7 +883,7 @@ public class RuntimeCallbackAllowlistTest {
     ArgumentCaptor<Throwable> thrownCaptor = ArgumentCaptor.forClass(Throwable.class);
     Mockito.verify(errorLogger, Mockito.times(1)).error(
         Mockito.anyString(),
-        Mockito.eq(Constants.RuntimeMonitor.RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES),
+        Mockito.eq(RuntimeCallbackAllowlist.EXTRA_RULES_SOURCE),
         thrownCaptor.capture());
     Mockito.verifyNoMoreInteractions(errorLogger);
 
@@ -1053,12 +1051,12 @@ public class RuntimeCallbackAllowlistTest {
 
     // 6. Extra rule with explicit scopeKind=NONE overrides both denied and dynamic-admitted
     //    bundled SECRET checks for a specific secret
-    CConfiguration extraConf = CConfiguration.create();
-    extraConf.set(Constants.RuntimeMonitor.RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES,
-        "[{\"service\":\"secure.store.service\",\"methods\":[\"GET\"],"
-            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/securekeys/shared-key\","
-            + "\"namespaceRule\":\"RUN\",\"scopeKind\":\"NONE\"}]");
-    RuntimeCallbackAllowlist withExtra = new RuntimeCallbackAllowlist(extraConf);
+    String extraSecretRule = "[{\"service\":\"secure.store.service\",\"methods\":[\"GET\"],"
+        + "\"pathTemplate\":\"/v3/namespaces/{namespace}/securekeys/shared-key\","
+        + "\"namespaceRule\":\"RUN\",\"scopeKind\":\"NONE\"}]";
+    RuntimeCallbackAllowlist withExtra = new RuntimeCallbackAllowlist(
+        CConfiguration.create(), () -> extraSecretRule, Ticker.systemTicker(),
+        Mockito.mock(Logger.class));
     RuntimeCallbackAllowlist.MatchResult extraAllowed = withExtra.match(
         "/v3/namespaces/runns/securekeys/shared-key",
         Constants.Service.SECURE_STORE_SERVICE, "GET", tokenRunId, strictScopes);

@@ -16,7 +16,12 @@
 
 package io.cdap.cdap.internal.app.runtime.monitor;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
+import com.google.common.base.Ticker;
+import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.CacheLoader;
+import com.google.common.cache.LoadingCache;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.collect.ImmutableSet;
@@ -37,19 +42,28 @@ import io.cdap.cdap.api.dataset.lib.TimePartitionedFileSet;
 import io.cdap.cdap.api.dataset.table.Table;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.internal.remote.RemoteClient;
+import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.data2.dataset2.lib.external.ExternalDataset;
 import io.cdap.cdap.proto.DatasetInstanceConfiguration;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.ProgramRunId;
+import io.cdap.cdap.security.authorization.AuthorizationUtil;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
+import io.cdap.common.http.HttpMethod;
+import io.cdap.common.http.HttpRequest;
+import io.cdap.common.http.HttpRequestConfig;
+import io.cdap.common.http.HttpResponse;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.Reader;
 import java.io.StringReader;
+import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -59,6 +73,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -66,8 +82,8 @@ import org.slf4j.LoggerFactory;
 /**
  * Callback API allowlist for {@code RUNTIME}-token requests routed by the Runtime Service.
  *
- * <p>Loads the bundled allowlist from {@value #BUNDLED_ALLOWLIST_RESOURCE} and optionally appends
- * extra rules configured via {@link Constants.RuntimeMonitor#RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES}.
+ * <p>Loads the bundled allowlist from {@value #BUNDLED_ALLOWLIST_RESOURCE} and dynamically
+ * refreshes extra rules from App-Fabric's internal allowlist endpoint.
  * For dataset creation ({@code DATASET_PUT}), allows {@link ExternalDataset} registrations,
  * allowlisted built-in system dataset types ({@link Table}, {@link KeyValueTable},
  * {@link FileSet}, {@link PartitionedFileSet}, {@link TimePartitionedFileSet}), and workflow-local
@@ -76,9 +92,15 @@ import org.slf4j.LoggerFactory;
  * values.
  */
 @Singleton
-final class RuntimeCallbackAllowlist {
+public final class RuntimeCallbackAllowlist {
 
   static final String BUNDLED_ALLOWLIST_RESOURCE = "runtime-callback-allowlist.json";
+  @VisibleForTesting
+  static final long REFRESH_INTERVAL_MS = TimeUnit.SECONDS.toMillis(60);
+  @VisibleForTesting
+  static final String EXTRA_RULES_SOURCE = "app-fabric";
+  private static final String EXTRA_RULES_PATH = "runtime/allowlist/extra";
+  private static final int HTTP_TIMEOUT_MS = 5_000;
 
   private static final Logger LOG = LoggerFactory.getLogger(RuntimeCallbackAllowlist.class);
   private static final Gson GSON = new Gson();
@@ -104,8 +126,12 @@ final class RuntimeCallbackAllowlist {
       FileSetProperties.DATA_USE_EXISTING,
       FileSetProperties.DATA_POSSESS_EXISTING);
 
-  private final ListMultimap<String, Rule> rulesByService;
+  private final List<Rule> bundledRules;
+  private final LoadingCache<Boolean, ListMultimap<String, Rule>> rulesCache;
   private final boolean kerberosEnabled;
+  private volatile ListMultimap<String, Rule> lastGoodRulesByService;
+  @Nullable
+  private volatile String lastWarnedExtraRulesJson;
 
   private enum NamespaceRule {
     NONE,
@@ -147,40 +173,112 @@ final class RuntimeCallbackAllowlist {
   }
 
   @Inject
-  RuntimeCallbackAllowlist(CConfiguration cConf) {
-    this(cConf, LOG);
+  RuntimeCallbackAllowlist(CConfiguration cConf, RemoteClientFactory remoteClientFactory) {
+    this(cConf, createRemoteFetcher(remoteClientFactory), Ticker.systemTicker(), LOG);
   }
 
-  RuntimeCallbackAllowlist(CConfiguration cConf, Logger logger) {
-    List<Rule> allRules = new ArrayList<>(loadBundledRules());
-    allRules.addAll(loadExtraRules(cConf, logger));
+  @VisibleForTesting
+  RuntimeCallbackAllowlist(CConfiguration cConf) {
+    this(cConf, () -> "[]", Ticker.systemTicker(), LOG);
+  }
 
+  @VisibleForTesting
+  RuntimeCallbackAllowlist(CConfiguration cConf, Callable<String> extraRulesFetcher,
+      Ticker ticker, Logger logger) {
+    this.bundledRules = ImmutableList.copyOf(loadBundledRules());
+    this.lastGoodRulesByService = buildIndex(this.bundledRules, Collections.emptyList());
+    this.kerberosEnabled = SecurityUtil.isKerberosEnabled(cConf);
+    this.rulesCache = CacheBuilder.newBuilder()
+        .expireAfterWrite(Duration.ofMillis(REFRESH_INTERVAL_MS))
+        .ticker(ticker)
+        .build(new CacheLoader<Boolean, ListMultimap<String, Rule>>() {
+          @Override
+          public ListMultimap<String, Rule> load(Boolean key) {
+            return refreshRules(extraRulesFetcher, logger);
+          }
+        });
+  }
+
+  /**
+   * Validates a JSON array of extra allowlist rules using the single allowlist parser and returns
+   * its canonical JSON representation.
+   *
+   * @param json JSON string representing an array of allowlist rules
+   * @return canonical JSON string of the validated rules array
+   * @throws IllegalArgumentException if {@code json} is null, malformed JSON, or contains an
+   *     invalid rule
+   */
+  public static String validateAndNormalizeRulesJson(@Nullable String json) {
+    if (json == null) {
+      throw new IllegalArgumentException(
+          "Runtime callback allowlist (request body) must be a JSON array");
+    }
+    ParsedRules parsed = parseRulesAndArray(new StringReader(json), "request body");
+    return GSON.toJson(parsed.array);
+  }
+
+  @VisibleForTesting
+  static Callable<String> createRemoteFetcher(RemoteClientFactory remoteClientFactory) {
+    RemoteClient remoteClient = remoteClientFactory.createRemoteClient(
+        Constants.Service.APP_FABRIC_HTTP,
+        new HttpRequestConfig(HTTP_TIMEOUT_MS, HTTP_TIMEOUT_MS, false),
+        Constants.Gateway.INTERNAL_API_VERSION_3);
+    return () -> AuthorizationUtil.callAsSystem(() -> {
+      HttpRequest request = remoteClient.requestBuilder(HttpMethod.GET, EXTRA_RULES_PATH).build();
+      HttpResponse response = remoteClient.execute(request);
+      if (response.getResponseCode() != HttpURLConnection.HTTP_OK) {
+        throw new IOException(String.format(
+            "Failed to fetch extra runtime callback allowlist rules (HTTP %d): %s",
+            response.getResponseCode(), response.getResponseBodyAsString()));
+      }
+      return response.getResponseBodyAsString();
+    });
+  }
+
+  private ListMultimap<String, Rule> refreshRules(Callable<String> extraRulesFetcher,
+      Logger logger) {
+    try {
+      String extraRulesJson = extraRulesFetcher.call();
+      if (extraRulesJson == null) {
+        throw new IllegalArgumentException(
+            "Runtime callback allowlist (" + EXTRA_RULES_SOURCE + ") must be a JSON array");
+      }
+      ParsedRules parsed = parseRulesAndArray(
+          new StringReader(extraRulesJson), EXTRA_RULES_SOURCE);
+      List<Rule> extraRules = parsed.rules;
+      ListMultimap<String, Rule> index = buildIndex(bundledRules, extraRules);
+      if (!extraRules.isEmpty()) {
+        String normalizedJson = GSON.toJson(parsed.array);
+        if (!normalizedJson.equals(lastWarnedExtraRulesJson)) {
+          logger.warn("Loaded {} extra runtime callback allowlist rule(s) from {}",
+              extraRules.size(), EXTRA_RULES_SOURCE);
+          lastWarnedExtraRulesJson = normalizedJson;
+        }
+      } else {
+        lastWarnedExtraRulesJson = null;
+      }
+      lastGoodRulesByService = index;
+      return index;
+    } catch (Exception e) {
+      if (e instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
+      logger.error("Failed to load extra runtime callback allowlist rules from {}; "
+          + "keeping last good allowlist.", EXTRA_RULES_SOURCE, e);
+      return lastGoodRulesByService;
+    }
+  }
+
+  private static ImmutableListMultimap<String, Rule> buildIndex(
+      List<Rule> bundledRules, List<Rule> extraRules) {
     ImmutableListMultimap.Builder<String, Rule> indexBuilder = ImmutableListMultimap.builder();
-    for (Rule rule : allRules) {
+    for (Rule rule : bundledRules) {
       indexBuilder.put(rule.service, rule);
     }
-    this.rulesByService = indexBuilder.build();
-    this.kerberosEnabled = SecurityUtil.isKerberosEnabled(cConf);
-  }
-
-  private static List<Rule> loadExtraRules(CConfiguration cConf, Logger logger) {
-    String key = Constants.RuntimeMonitor.RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES;
-    try {
-      String extraRulesConfig = cConf.getTrimmed(key);
-      if (Strings.isNullOrEmpty(extraRulesConfig)) {
-        return Collections.emptyList();
-      }
-      List<Rule> extraRules = parseRules(new StringReader(extraRulesConfig), key);
-      if (!extraRules.isEmpty()) {
-        logger.warn("Loaded {} extra runtime callback allowlist rule(s) from {}",
-            extraRules.size(), key);
-      }
-      return extraRules;
-    } catch (IllegalArgumentException | IllegalStateException e) {
-      logger.error("Ignoring invalid {}. Only the bundled runtime callback allowlist is in effect.",
-          key, e);
-      return Collections.emptyList();
+    for (Rule rule : extraRules) {
+      indexBuilder.put(rule.service, rule);
     }
+    return indexBuilder.build();
   }
 
   /**
@@ -201,7 +299,7 @@ final class RuntimeCallbackAllowlist {
           RuntimeValidationFailure.API_NOT_ALLOWED, extractLogPath(servicePath));
     }
 
-    List<Rule> serviceRules = rulesByService.get(service);
+    List<Rule> serviceRules = rulesCache.getUnchecked(Boolean.TRUE).get(service);
     if (serviceRules.isEmpty()) {
       return MatchResult.denied(
           RuntimeValidationFailure.API_NOT_ALLOWED, extractLogPath(servicePath));
@@ -250,8 +348,8 @@ final class RuntimeCallbackAllowlist {
       }
 
       if (rule.bodyRule == BodyRule.DATASET_PUT || admission != null) {
-        // Keep scanning so a later unconditional rule (e.g. from extra.rules) can allow without
-        // body checks or wildcard admission.
+        // Keep scanning so a later unconditional rule (e.g. from extra allowlist rules) can allow
+        // without body checks or wildcard admission.
         if (fallbackCandidate == null) {
           fallbackCandidate = MatchResult.allowed(
               rule.pathTemplate, rule.bodyRule, captures, admission);
@@ -552,7 +650,7 @@ final class RuntimeCallbackAllowlist {
           "Missing bundled runtime callback allowlist resource: " + BUNDLED_ALLOWLIST_RESOURCE);
     }
     try (Reader reader = new InputStreamReader(stream, StandardCharsets.UTF_8)) {
-      return parseRules(reader, BUNDLED_ALLOWLIST_RESOURCE);
+      return parseRulesAndArray(reader, BUNDLED_ALLOWLIST_RESOURCE).rules;
     } catch (IOException e) {
       throw new IllegalStateException(
           "Failed to read bundled runtime callback allowlist resource: "
@@ -560,13 +658,13 @@ final class RuntimeCallbackAllowlist {
     }
   }
 
-  private static List<Rule> parseRules(Reader reader, String source) {
+  private static ParsedRules parseRulesAndArray(Reader reader, String source) {
     JsonElement root;
     try {
-      root = new JsonParser().parse(reader);
+      root = JsonParser.parseReader(reader);
     } catch (JsonParseException e) {
       throw new IllegalArgumentException(
-          "Invalid JSON in runtime callback allowlist (" + source + ")", e);
+          "Invalid JSON in runtime callback allowlist (" + source + "): " + e.getMessage(), e);
     }
     if (root == null || !root.isJsonArray()) {
       throw new IllegalArgumentException(
@@ -582,7 +680,17 @@ final class RuntimeCallbackAllowlist {
       }
       rules.add(parseRule(element.getAsJsonObject(), i, source));
     }
-    return rules;
+    return new ParsedRules(array, rules);
+  }
+
+  private static final class ParsedRules {
+    private final JsonArray array;
+    private final List<Rule> rules;
+
+    private ParsedRules(JsonArray array, List<Rule> rules) {
+      this.array = array;
+      this.rules = rules;
+    }
   }
 
   private static Rule parseRule(JsonObject obj, int index, String source) {
