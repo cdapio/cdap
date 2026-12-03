@@ -25,14 +25,14 @@ import org.junit.Test;
 
 /**
  * Tests for {@link LeaseManager}, especially that the credential is provisioned once per
- * burst of tasks and wiped when the worker goes idle.
+ * burst of tasks and cleared when the worker goes idle.
  */
 public class LeaseManagerTest {
 
   private static final NamespaceId NS1 = new NamespaceId("ns1");
   private static final NamespaceId NS2 = new NamespaceId("ns2");
 
-  /** Records provision and wipe calls in order. */
+  /** Records provision and clear calls in order. */
   private static final class RecordingCredentialSink implements NamespaceCredentialContext {
 
     private final List<String> events = new ArrayList<>();
@@ -40,7 +40,7 @@ public class LeaseManagerTest {
     private boolean refreshFails;
 
     @Override
-    public void provision(NamespaceId namespace) {
+    public void initialize(NamespaceId namespace) {
       if (provisioningFails) {
         // Nothing is recorded: a provision that threw did not happen as far as the worker is
         // concerned, and the tests assert exactly that.
@@ -58,7 +58,7 @@ public class LeaseManagerTest {
     }
 
     @Override
-    public void wipe() {
+    public void clear() {
       events.add("clear");
     }
 
@@ -68,7 +68,7 @@ public class LeaseManagerTest {
   }
 
   @Test
-  public void testFirstTaskClaimsLeaseAndProvisionsCredential() {
+  public void testFirstTaskClaimsLeaseAndProvisionsCredential() throws Exception {
     RecordingCredentialSink sink = new RecordingCredentialSink();
     LeaseManager manager = sink.newManager(10);
     Assert.assertNull(manager.getActiveLease());
@@ -80,7 +80,7 @@ public class LeaseManagerTest {
   }
 
   @Test
-  public void testOverlappingTasksOnSameNamespaceProvisionOnlyOnce() {
+  public void testOverlappingTasksOnSameNamespaceProvisionOnlyOnce() throws Exception {
     RecordingCredentialSink sink = new RecordingCredentialSink();
     LeaseManager manager = sink.newManager(5);
 
@@ -88,13 +88,13 @@ public class LeaseManagerTest {
       Assert.assertEquals(AdmissionStatus.SUCCESS, manager.admitTask(NS1));
     }
 
-    Assert.assertEquals(AdmissionStatus.REJECTED_MAX_CONCURRENCY, manager.admitTask(NS1));
+    Assert.assertEquals(AdmissionStatus.LIMIT_REACHED, manager.admitTask(NS1));
     Assert.assertEquals(java.util.Arrays.asList(
         "set:ns1", "refresh:ns1", "refresh:ns1", "refresh:ns1", "refresh:ns1"), sink.events);
   }
 
   @Test
-  public void testCredentialSurvivesUntilTheLastTaskFinishes() {
+  public void testCredentialSurvivesUntilTheLastTaskFinishes() throws Exception {
     RecordingCredentialSink sink = new RecordingCredentialSink();
     LeaseManager manager = sink.newManager(10);
 
@@ -105,7 +105,7 @@ public class LeaseManagerTest {
     manager.releaseTask(NS1);
     manager.releaseTask(NS1);
     Assert.assertEquals(NS1, manager.getActiveLease());
-    Assert.assertEquals("The credential must not be wiped while tasks are still running",
+    Assert.assertEquals("The credential must not be cleared while tasks are still running",
         java.util.Arrays.asList("set:ns1", "refresh:ns1", "refresh:ns1"), sink.events);
 
     manager.releaseTask(NS1);
@@ -115,30 +115,30 @@ public class LeaseManagerTest {
   }
 
   @Test
-  public void testRejectsOtherNamespaceWhileBusy() {
+  public void testRejectsOtherNamespaceWhileBusy() throws Exception {
     RecordingCredentialSink sink = new RecordingCredentialSink();
     LeaseManager manager = sink.newManager(10);
 
     manager.admitTask(NS1);
 
-    Assert.assertEquals(AdmissionStatus.REJECTED_MISMATCH, manager.admitTask(NS2));
+    Assert.assertEquals(AdmissionStatus.CONFLICT, manager.admitTask(NS2));
     Assert.assertEquals("A rejected task must not disturb the lease", NS1, manager.getActiveLease());
     Assert.assertEquals(java.util.Collections.singletonList("set:ns1"), sink.events);
   }
 
   @Test
-  public void testRejectsOwnNamespaceAtConcurrencyLimit() {
+  public void testRejectsOwnNamespaceAtConcurrencyLimit() throws Exception {
     RecordingCredentialSink sink = new RecordingCredentialSink();
     LeaseManager manager = sink.newManager(2);
 
     Assert.assertEquals(AdmissionStatus.SUCCESS, manager.admitTask(NS1));
     Assert.assertEquals(AdmissionStatus.SUCCESS, manager.admitTask(NS1));
-    Assert.assertEquals(AdmissionStatus.REJECTED_MAX_CONCURRENCY, manager.admitTask(NS1));
+    Assert.assertEquals(AdmissionStatus.LIMIT_REACHED, manager.admitTask(NS1));
     Assert.assertEquals(NS1, manager.getActiveLease());
   }
 
   @Test
-  public void testIdlePodIsHandedToAnotherNamespace() {
+  public void testIdlePodIsHandedToAnotherNamespace() throws Exception {
     RecordingCredentialSink sink = new RecordingCredentialSink();
     LeaseManager manager = sink.newManager(10);
 
@@ -155,7 +155,7 @@ public class LeaseManagerTest {
   }
 
   @Test
-  public void testReWakingTheSameNamespaceReprovisions() {
+  public void testReWakingTheSameNamespaceReprovisions() throws Exception {
     RecordingCredentialSink sink = new RecordingCredentialSink();
     LeaseManager manager = sink.newManager(10);
 
@@ -163,26 +163,26 @@ public class LeaseManagerTest {
     manager.releaseTask(NS1);
     manager.admitTask(NS1);
 
-    // Going idle wiped the credential, so the worker genuinely has none to reuse even though the
+    // Going idle cleared the credential, so the worker genuinely has none to reuse even though the
     // lease still names the same namespace.
     Assert.assertEquals(java.util.Arrays.asList("set:ns1", "clear", "set:ns1"), sink.events);
     Assert.assertEquals(NS1, manager.getActiveLease());
   }
 
   @Test
-  public void testCompletionWithoutMatchingAdmissionIsIgnored() {
+  public void testCompletionWithoutMatchingAdmissionIsIgnored() throws Exception {
     RecordingCredentialSink sink = new RecordingCredentialSink();
     LeaseManager manager = sink.newManager(10);
 
     manager.releaseTask(NS1);
 
     Assert.assertNull(manager.getActiveLease());
-    Assert.assertTrue("A stray completion must not wipe a credential that was never set",
+    Assert.assertTrue("A stray completion must not clear a credential that was never set",
         sink.events.isEmpty());
   }
 
   @Test
-  public void testDuplicateCompletionDoesNotDriveCountNegative() {
+  public void testDuplicateCompletionDoesNotDriveCountNegative() throws Exception {
     RecordingCredentialSink sink = new RecordingCredentialSink();
     LeaseManager manager = sink.newManager(2);
 
@@ -190,17 +190,17 @@ public class LeaseManagerTest {
     manager.releaseTask(NS1);
     manager.releaseTask(NS1);
 
-    // A negative count would let the worker admit more tasks than the limit allows, and would wipe
+    // A negative count would let the worker admit more tasks than the limit allows, and would clear
     // the credential a second time underneath whoever claimed the worker next.
     Assert.assertNull(manager.getActiveLease());
     Assert.assertEquals(java.util.Arrays.asList("set:ns1", "clear"), sink.events);
     Assert.assertEquals(AdmissionStatus.SUCCESS, manager.admitTask(NS1));
     Assert.assertEquals(AdmissionStatus.SUCCESS, manager.admitTask(NS1));
-    Assert.assertEquals(AdmissionStatus.REJECTED_MAX_CONCURRENCY, manager.admitTask(NS1));
+    Assert.assertEquals(AdmissionStatus.LIMIT_REACHED, manager.admitTask(NS1));
   }
 
   @Test
-  public void testCompletionForAnotherNamespaceIsIgnored() {
+  public void testCompletionForAnotherNamespaceIsIgnored() throws Exception {
     RecordingCredentialSink sink = new RecordingCredentialSink();
     LeaseManager manager = sink.newManager(10);
 
@@ -212,7 +212,7 @@ public class LeaseManagerTest {
   }
 
   @Test
-  public void testFailedProvisioningLeavesNoLeaseBehind() {
+  public void testFailedProvisioningLeavesNoLeaseBehind() throws Exception {
     RecordingCredentialSink sink = new RecordingCredentialSink();
     sink.provisioningFails = true;
     LeaseManager manager = sink.newManager(10);
@@ -230,7 +230,7 @@ public class LeaseManagerTest {
   }
 
   @Test
-  public void testLeaseIsReusableAfterFailedProvisioning() {
+  public void testLeaseIsReusableAfterFailedProvisioning() throws Exception {
     RecordingCredentialSink sink = new RecordingCredentialSink();
     sink.provisioningFails = true;
     LeaseManager manager = sink.newManager(10);
@@ -249,7 +249,7 @@ public class LeaseManagerTest {
   }
 
   @Test
-  public void testFailedRefreshLeavesActiveLeaseIntact() {
+  public void testFailedRefreshLeavesActiveLeaseIntact() throws Exception {
     RecordingCredentialSink sink = new RecordingCredentialSink();
     LeaseManager manager = sink.newManager(10);
     Assert.assertEquals(AdmissionStatus.SUCCESS, manager.admitTask(NS1));
@@ -262,7 +262,7 @@ public class LeaseManagerTest {
       // expected
     }
 
-    // The first task is still running, so its lease and wipe lifecycle must stay intact.
+    // The first task is still running, so its lease and clear lifecycle must stay intact.
     Assert.assertEquals(NS1, manager.getActiveLease());
     manager.releaseTask(NS1);
     Assert.assertNull(manager.getActiveLease());
@@ -270,7 +270,7 @@ public class LeaseManagerTest {
   }
 
   @Test
-  public void testTerminatingWorkerAdmitsNoTasks() {
+  public void testTerminatingWorkerAdmitsNoTasks() throws Exception {
     RecordingCredentialSink sink = new RecordingCredentialSink();
     java.util.concurrent.atomic.AtomicBoolean terminating =
         new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -280,21 +280,21 @@ public class LeaseManagerTest {
     terminating.set(true);
 
     Assert.assertEquals("A draining worker must not let another task join its lease",
-        AdmissionStatus.REJECTED_TERMINATING, manager.admitTask(NS1));
+        AdmissionStatus.TERMINATING, manager.admitTask(NS1));
     manager.releaseTask(NS1);
     Assert.assertEquals("A draining worker must not provision a new lease once idle",
-        AdmissionStatus.REJECTED_TERMINATING, manager.admitTask(NS2));
+        AdmissionStatus.TERMINATING, manager.admitTask(NS2));
     Assert.assertEquals("Rejected tasks must not touch the credential",
         java.util.Arrays.asList("set:ns1", "clear"), sink.events);
   }
 
   @Test
-  public void testConcurrentAdmissionDuringProvisioningRejectsWithoutBlocking() throws Exception {
+  public void testConcurrentAdmissionDuringInitializingRejectsWithoutBlocking() throws Exception {
     java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
     java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
     LeaseManager manager = new LeaseManager(10, new NamespaceCredentialContext() {
       @Override
-      public void provision(NamespaceId namespace) {
+      public void initialize(NamespaceId namespace) {
         entered.countDown();
         try {
           release.await(10, java.util.concurrent.TimeUnit.SECONDS);
@@ -308,7 +308,7 @@ public class LeaseManagerTest {
       }
 
       @Override
-      public void wipe() {
+      public void clear() {
       }
     }, () -> false);
 
@@ -317,12 +317,12 @@ public class LeaseManagerTest {
     try {
       final java.util.concurrent.Future<AdmissionStatus> first =
           executor.submit(() -> manager.admitTask(NS1));
-      Assert.assertTrue("Timed out waiting for provision() to start",
+      Assert.assertTrue("Timed out waiting for initialize() to start",
           entered.await(10, java.util.concurrent.TimeUnit.SECONDS));
 
       // A concurrent admission while provisioning is in flight must return 429 immediately without
-      // blocking on provision().
-      Assert.assertEquals(AdmissionStatus.REJECTED_MAX_CONCURRENCY, manager.admitTask(NS1));
+      // blocking on initialize().
+      Assert.assertEquals(AdmissionStatus.LIMIT_REACHED, manager.admitTask(NS1));
 
       release.countDown();
       Assert.assertEquals(AdmissionStatus.SUCCESS, first.get(10, java.util.concurrent.TimeUnit.SECONDS));
@@ -333,12 +333,12 @@ public class LeaseManagerTest {
   }
 
   @Test
-  public void testConcurrentAdmissionDuringWipingRejectsWithoutBlocking() throws Exception {
+  public void testConcurrentAdmissionDuringClearingRejectsWithoutBlocking() throws Exception {
     java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
     java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
     LeaseManager manager = new LeaseManager(10, new NamespaceCredentialContext() {
       @Override
-      public void provision(NamespaceId namespace) {
+      public void initialize(NamespaceId namespace) {
       }
 
       @Override
@@ -346,7 +346,7 @@ public class LeaseManagerTest {
       }
 
       @Override
-      public void wipe() {
+      public void clear() {
         entered.countDown();
         try {
           release.await(10, java.util.concurrent.TimeUnit.SECONDS);
@@ -360,17 +360,17 @@ public class LeaseManagerTest {
     java.util.concurrent.ExecutorService executor =
         java.util.concurrent.Executors.newSingleThreadExecutor();
     try {
-      final java.util.concurrent.Future<?> wiping =
+      final java.util.concurrent.Future<?> clearing =
           executor.submit(() -> manager.releaseTask(NS1));
-      Assert.assertTrue("Timed out waiting for wipe() to start",
+      Assert.assertTrue("Timed out waiting for clear() to start",
           entered.await(10, java.util.concurrent.TimeUnit.SECONDS));
 
-      // A concurrent admission while wiping is in flight must return 429 immediately without
-      // blocking on wipe().
-      Assert.assertEquals(AdmissionStatus.REJECTED_MAX_CONCURRENCY, manager.admitTask(NS2));
+      // A concurrent admission while clearing is in flight must return 429 immediately without
+      // blocking on clear().
+      Assert.assertEquals(AdmissionStatus.LIMIT_REACHED, manager.admitTask(NS2));
 
       release.countDown();
-      wiping.get(10, java.util.concurrent.TimeUnit.SECONDS);
+      clearing.get(10, java.util.concurrent.TimeUnit.SECONDS);
       Assert.assertEquals(AdmissionStatus.SUCCESS, manager.admitTask(NS2));
     } finally {
       release.countDown();

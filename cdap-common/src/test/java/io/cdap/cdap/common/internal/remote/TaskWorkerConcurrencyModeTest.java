@@ -466,7 +466,7 @@ public class TaskWorkerConcurrencyModeTest {
   public void testRejected429SlotTriggersDeferredStopOnce() throws Exception {
     // Case 1: Concurrency-limit 429 (limit 1, same namespace) holds the transient slot.
     assertDeferredStopWaitsForRejected429(1, "ns_a");
-    // Case 2: REJECTED_MISMATCH 429 (limit 2, different namespace) holds the transient slot.
+    // Case 2: CONFLICT 429 (limit 2, different namespace) holds the transient slot.
     assertDeferredStopWaitsForRejected429(2, "ns_b");
   }
 
@@ -516,7 +516,7 @@ public class TaskWorkerConcurrencyModeTest {
   }
 
   @Test
-  public void testWipeHoldsSlotUntilCompleteAgainstConcurrentRejected429() throws Exception {
+  public void testClearHoldsSlotUntilCompleteAgainstConcurrentRejected429() throws Exception {
     final CountDownLatch rejectedEnteredSend = new CountDownLatch(1);
     final CountDownLatch releaseRejectedSlot = new CountDownLatch(1);
     final CountDownLatch rejectedFinished = new CountDownLatch(1);
@@ -529,7 +529,7 @@ public class TaskWorkerConcurrencyModeTest {
           try {
             releaseRejectedSlot.countDown();
             Assert.assertTrue(rejectedFinished.await(5, TimeUnit.SECONDS));
-            Assert.assertTrue("Stopper must not fire while credential wipe is still running",
+            Assert.assertTrue("Stopper must not fire while credential clear is still running",
                 stopped.isEmpty());
           } catch (Throwable t) {
             clearContextFailure.set(t);
@@ -601,11 +601,11 @@ public class TaskWorkerConcurrencyModeTest {
             Mockito.eq(HttpResponseStatus.OK), secondProducer.capture(),
             Mockito.any(HttpHeaders.class));
 
-        // Task 1 finishes: activeTaskCount drops 2 -> 1 (no wipe yet).
+        // Task 1 finishes: activeTaskCount drops 2 -> 1 (no clear yet).
         finishBody(firstProducer.getValue());
         Assert.assertTrue(stopped.isEmpty());
 
-        // Task 2 finishes: enters wipe() while overflowResponder releases its rejected 429 slot.
+        // Task 2 finishes: enters clear() while overflowResponder releases its rejected 429 slot.
         finishBody(secondProducer.getValue());
         rejectedFuture.get(5, TimeUnit.SECONDS);
       } finally {
@@ -614,11 +614,11 @@ public class TaskWorkerConcurrencyModeTest {
       }
 
       if (clearContextFailure.get() != null) {
-        throw new AssertionError("Failure inside credential wipe callback",
+        throw new AssertionError("Failure inside credential clear callback",
             clearContextFailure.get());
       }
       Assert.assertEquals(HttpResponseStatus.TOO_MANY_REQUESTS, overflowResponder.status);
-      awaitUntil(() -> stopped.equals(Collections.singletonList("com.example.SomeTask")), "Expected stop after wipe");
+      awaitUntil(() -> stopped.equals(Collections.singletonList("com.example.SomeTask")), "Expected stop after clear");
     } finally {
       releaseRejectedSlot.countDown();
       executor.shutdownNow();
@@ -692,41 +692,41 @@ public class TaskWorkerConcurrencyModeTest {
       killExecutor.shutdownNow();
     }
 
-    // 2. Failed credential wipe sets mustRestart while a racing request is queued before admitTask:
-    // must answer 429 + a TERMINATING status rather than calling provision() and returning 500.
+    // 2. Failed credential clear sets mustRestart while a racing request is queued before admitTask:
+    // must answer 429 + a TERMINATING status rather than calling initialize() and returning 500.
     final NettyHttpService sidecar = NettyHttpService.builder("metadata-sidecar")
         .setHost(InetAddress.getLoopbackAddress().getHostName())
         .setHttpHandlers(new StubSidecarHandler())
         .build();
     sidecar.start();
     try {
-      CConfiguration wipeConf = newCConf(true, true, true);
-      wipeConf.setBoolean("feature." + Feature.NAMESPACED_SERVICE_ACCOUNTS.getFeatureFlagString(),
+      CConfiguration clearConf = newCConf(true, true, true);
+      clearConf.setBoolean("feature." + Feature.NAMESPACED_SERVICE_ACCOUNTS.getFeatureFlagString(),
           true);
-      wipeConf.setInt(ArtifactLocalizer.PORT, sidecar.getBindAddress().getPort());
-      wipeConf.setInt(TaskWorker.REQUEST_LIMIT, 2);
-      wipeConf.setInt(TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 0);
-      final List<String> wipeStopped = new ArrayList<>();
-      final AtomicInteger wipeLaunches = new AtomicInteger();
-      TaskWorkerHttpHandlerInternal wipeHandler = new TaskWorkerHttpHandlerInternal(
-          wipeConf, new CallbackLauncher(wipeLaunches::incrementAndGet), wipeStopped::add,
+      clearConf.setInt(ArtifactLocalizer.PORT, sidecar.getBindAddress().getPort());
+      clearConf.setInt(TaskWorker.REQUEST_LIMIT, 2);
+      clearConf.setInt(TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 0);
+      final List<String> clearStopped = new ArrayList<>();
+      final AtomicInteger clearLaunches = new AtomicInteger();
+      TaskWorkerHttpHandlerInternal clearHandler = new TaskWorkerHttpHandlerInternal(
+          clearConf, new CallbackLauncher(clearLaunches::incrementAndGet), clearStopped::add,
           new NoOpMetricsCollectionService());
 
       HttpResponder activeResponder = Mockito.mock(HttpResponder.class);
-      wipeHandler.run(runRequest("ns_a"), activeResponder);
+      clearHandler.run(runRequest("ns_a"), activeResponder);
       final ArgumentCaptor<BodyProducer> activeProducer =
           ArgumentCaptor.forClass(BodyProducer.class);
       Mockito.verify(activeResponder).sendContent(
           Mockito.eq(HttpResponseStatus.OK), activeProducer.capture(),
           Mockito.any(HttpHeaders.class));
 
-      final AtomicBoolean failedWipeTriggered = new AtomicBoolean(false);
-      FullHttpRequest queuedBehindWipeRequest = new DefaultFullHttpRequest(
+      final AtomicBoolean failedClearTriggered = new AtomicBoolean(false);
+      FullHttpRequest queuedBehindClearRequest = new DefaultFullHttpRequest(
           HttpVersion.HTTP_1_1, HttpMethod.POST, "/v3Internal/worker/run",
           Unpooled.copiedBuffer(racingBody, StandardCharsets.UTF_8)) {
         @Override
         public ByteBuf content() {
-          if (failedWipeTriggered.compareAndSet(false, true)) {
+          if (failedClearTriggered.compareAndSet(false, true)) {
             stopQuietly(sidecar);
             finishBody(activeProducer.getValue());
             try {
@@ -734,28 +734,28 @@ public class TaskWorkerConcurrencyModeTest {
             } catch (InterruptedException ie) {
               Thread.currentThread().interrupt();
             }
-            Assert.assertTrue(wipeStopped.isEmpty());
+            Assert.assertTrue(clearStopped.isEmpty());
           }
           return super.content();
         }
       };
 
-      StatusCapturingResponder postWipeRejected = new StatusCapturingResponder();
-      wipeHandler.run(queuedBehindWipeRequest, postWipeRejected);
-      Assert.assertEquals(HttpResponseStatus.TOO_MANY_REQUESTS, postWipeRejected.status);
+      StatusCapturingResponder postClearRejected = new StatusCapturingResponder();
+      clearHandler.run(queuedBehindClearRequest, postClearRejected);
+      Assert.assertEquals(HttpResponseStatus.TOO_MANY_REQUESTS, postClearRejected.status);
       Assert.assertEquals("TERMINATING",
-          postWipeRejected.headers.get(Constants.TaskWorkerManager.HEADER_TASK_WORKER_STATUS));
+          postClearRejected.headers.get(Constants.TaskWorkerManager.HEADER_TASK_WORKER_STATUS));
       Assert.assertNull(
-          postWipeRejected.headers.get(Constants.TaskWorkerManager.HEADER_LEASED_NAMESPACE));
-      Assert.assertEquals(1, wipeLaunches.get());
-      awaitUntil(() -> wipeStopped.equals(Collections.singletonList("")), "Expected wipe stop");
+          postClearRejected.headers.get(Constants.TaskWorkerManager.HEADER_LEASED_NAMESPACE));
+      Assert.assertEquals(1, clearLaunches.get());
+      awaitUntil(() -> clearStopped.equals(Collections.singletonList("")), "Expected clear stop");
     } finally {
       stopQuietly(sidecar);
     }
   }
 
   @Test
-  public void testFailedCredentialWipeRestartsTheWorker() throws Exception {
+  public void testFailedCredentialClearRestartsTheWorker() throws Exception {
     NettyHttpService sidecar = NettyHttpService.builder("metadata-sidecar")
         .setHost(InetAddress.getLoopbackAddress().getHostName())
         .setHttpHandlers(new StubSidecarHandler())
@@ -766,11 +766,11 @@ public class TaskWorkerConcurrencyModeTest {
       cConf.setBoolean("feature." + Feature.NAMESPACED_SERVICE_ACCOUNTS.getFeatureFlagString(),
           true);
       cConf.setInt(ArtifactLocalizer.PORT, sidecar.getBindAddress().getPort());
-      // Only the failed wipe may restart the worker, not the request count.
+      // Only the failed clear may restart the worker, not the request count.
       cConf.setInt(TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 0);
       List<String> stopped = Collections.synchronizedList(new ArrayList<>());
 
-      // Provisioning succeeds, then the sidecar goes away so the wipe after the task fails.
+      // Provisioning succeeds, then the sidecar goes away so the clear after the task fails.
       TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(cConf,
           new CallbackLauncher(() -> {
             stopQuietly(sidecar);
@@ -778,7 +778,7 @@ public class TaskWorkerConcurrencyModeTest {
           }), stopped::add, new NoOpMetricsCollectionService());
       handler.run(runRequest(NAMESPACE), Mockito.mock(HttpResponder.class));
 
-      Assert.assertEquals("A credential that can't be wiped must not outlive its namespace",
+      Assert.assertEquals("A credential that can't be cleared must not outlive its namespace",
           Collections.singletonList("com.example.SomeTask"), stopped);
     } finally {
       stopQuietly(sidecar);
@@ -971,7 +971,7 @@ public class TaskWorkerConcurrencyModeTest {
 
   /**
    * Accepts the metadata sidecar's set and clear context calls. {@code onClear} runs only when a
-   * clear wipes a context that was set, not for the clear that precedes provisioning.
+   * context that was set is cleared, not for the clear that precedes initializing.
    */
   @Path("/")
   public static final class StubSidecarHandler extends AbstractHttpHandler {

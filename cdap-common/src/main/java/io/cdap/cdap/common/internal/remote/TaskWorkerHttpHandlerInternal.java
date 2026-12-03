@@ -29,7 +29,6 @@ import io.cdap.cdap.common.utils.GcpMetadataTaskContextUtil;
 import io.cdap.cdap.proto.BasicThrowable;
 import io.cdap.cdap.proto.codec.BasicThrowableCodec;
 import io.cdap.cdap.proto.id.NamespaceId;
-import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.common.http.HttpRequest;
 import io.cdap.common.http.HttpRequests;
 import io.cdap.common.http.HttpResponse;
@@ -43,9 +42,9 @@ import io.netty.buffer.Unpooled;
 import io.netty.handler.codec.http.DefaultHttpHeaders;
 import io.netty.handler.codec.http.EmptyHttpHeaders;
 import io.netty.handler.codec.http.FullHttpRequest;
+import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Random;
@@ -62,7 +61,6 @@ import javax.annotation.Nullable;
 import javax.ws.rs.GET;
 import javax.ws.rs.POST;
 import javax.ws.rs.Path;
-import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.MediaType;
 import org.apache.twill.common.Threads;
 import org.apache.twill.discovery.DiscoveryService;
@@ -119,7 +117,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   private final LeaseManager leaseManager;
 
   /**
-   * Runs post-response cleanup (metrics, lease release, sidecar wipe, and deferred restart) off
+   * Runs post-response cleanup (metrics, lease release, sidecar clear, and deferred restart) off
    * the Netty I/O event loop so sidecar HTTP I/O never stalls {@code /ping} or other channels.
    */
   private final ExecutorService taskCompletionExecutor = Executors.newSingleThreadExecutor(
@@ -165,8 +163,8 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
     }
 
     this.leaseManager = stickyLeaseEnabled
-        ? new LeaseManager(concurrentRequestLimit, new SidecarCredentialContext(),
-            mustRestart::get)
+        ? new LeaseManager(concurrentRequestLimit,
+            new SidecarCredentialContext(cConf, mustRestart), mustRestart::get)
         : null;
 
     // Restart the service to clean up and re-claim resources after user code
@@ -179,7 +177,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
         if (leaseManager != null) {
           // Release the lease before this task gives up its slot. While the slot is held,
           // runningRequestCount stays above zero, so no other thread can stop the worker until the
-          // credential wipe has finished.
+          // credential clear has finished.
           String namespace = getTaskNamespace(taskDetails.getRequest());
           if (namespace != null) {
             leaseManager.releaseTask(new NamespaceId(namespace));
@@ -299,13 +297,13 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       launchAndRespond(request, responder, startTime, runnableTaskRequest, runnableTaskContext,
           () -> GcpMetadataTaskContextUtil.setGcpMetadataTaskContext(namespaceId, cConf));
     } finally {
-      wipeCredentialAfterUnleasedTask(namespaceId);
+      clearCredentialAfterUnleasedTask(namespaceId);
     }
   }
 
   /**
    * Runs a task on a worker leased to one namespace at a time. The lease manager provisions the
-   * namespace's credential on admission and wipes it when the last task releases the lease.
+   * namespace's credential on admission and clears it when the last task releases the lease.
    */
   private void runLeased(FullHttpRequest request, HttpResponder responder) {
     if (mustRestart.get()) {
@@ -333,7 +331,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       runnableTaskContext = new RunnableTaskContext(runnableTaskRequest);
       NamespaceId namespaceId = new NamespaceId(getTaskNamespace(runnableTaskRequest));
       // LeaseManager checks mustRestart atomically inside its short monitor before
-      // transitioning to PROVISIONING/ACTIVE, while running sidecar HTTP I/O outside the lock.
+      // transitioning to INITIALIZING/ACTIVE, while running sidecar HTTP I/O outside the lock.
       status = leaseManager.admitTask(namespaceId);
     } catch (Exception ex) {
       LOG.error("Failed to admit task {}",
@@ -377,7 +375,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
           ? this::completeOffEventLoop : taskCompletionConsumer;
       responder.sendContent(HttpResponseStatus.OK,
           new RunnableTaskBodyProducer(runnableTaskContext, completionCallback, taskDetails),
-          withStatus(new DefaultHttpHeaders().add(HttpHeaders.CONTENT_TYPE,
+          withStatus(new DefaultHttpHeaders().add(javax.ws.rs.core.HttpHeaders.CONTENT_TYPE,
               MediaType.APPLICATION_OCTET_STREAM), currentState()));
     } catch (ClassNotFoundException | ClassCastException ex) {
       // Since the user class is not even loaded, no user code ran, hence it's ok to not terminate
@@ -438,7 +436,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
     TaskDetails taskDetails = newTaskDetails(startTime, terminateOnComplete, request);
     try {
       responder.sendString(status, exceptionToJson(ex), withStatus(
-          new DefaultHttpHeaders().set(HttpHeaders.CONTENT_TYPE, "application/json"),
+          new DefaultHttpHeaders().set(javax.ws.rs.core.HttpHeaders.CONTENT_TYPE, "application/json"),
           currentState()));
     } finally {
       taskCompletionConsumer.accept(false, taskDetails);
@@ -446,17 +444,17 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   }
 
   /**
-   * Wipes the namespace credential after a task on a worker without a sticky lease. If the wipe
+   * Clears the namespace credential after a task on a worker without a sticky lease. If the clear
    * fails, the worker is restarted so the credential does not outlive the namespace that provisioned
    * it.
    */
-  private void wipeCredentialAfterUnleasedTask(NamespaceId namespaceId) {
+  private void clearCredentialAfterUnleasedTask(NamespaceId namespaceId) {
     try {
       GcpMetadataTaskContextUtil.clearGcpMetadataTaskContext(cConf);
     } catch (IOException e) {
       // The task's completion releases its slot, possibly later; failing here must not release it
       // again.
-      LOG.error("Failed to wipe credential for namespace {}; restarting task worker.",
+      LOG.error("Failed to clear credential for namespace {}; restarting task worker.",
           namespaceId.getNamespace(), e);
       mustRestart.set(true);
       // Task completion may already have run (synchronously on failure, or on the I/O thread if
@@ -484,8 +482,8 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       } else {
         // Read the active lease before mustRestart so a concurrent transition to terminating
         // still answers TERMINATING rather than RUNNING with no lease header.
-        io.netty.handler.codec.http.HttpHeaders leaseHeaders = leaseRejectionHeaders();
-        io.netty.handler.codec.http.HttpHeaders headers = mustRestart.get()
+        HttpHeaders leaseHeaders = leaseRejectionHeaders();
+        HttpHeaders headers = mustRestart.get()
             ? withStatus(new DefaultHttpHeaders(), TaskWorkerState.TERMINATING)
             : withStatus(leaseHeaders, TaskWorkerState.RUNNING);
         responder.sendStatus(HttpResponseStatus.TOO_MANY_REQUESTS, headers);
@@ -518,8 +516,8 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   /**
    * Adds the worker state to {@code headers} on a leased worker; workers without a lease omit it.
    */
-  private io.netty.handler.codec.http.HttpHeaders withStatus(
-      io.netty.handler.codec.http.HttpHeaders headers, TaskWorkerState state) {
+  private HttpHeaders withStatus(
+      HttpHeaders headers, TaskWorkerState state) {
     if (leaseManager != null) {
       headers.set(Constants.TaskWorkerManager.HEADER_TASK_WORKER_STATUS, state.name());
     }
@@ -659,79 +657,5 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   public void destroy(HandlerContext context) {
     taskCompletionExecutor.shutdown();
     super.destroy(context);
-  }
-
-  /**
-   * The worker's namespaced credential, held by the metadata sidecar.
-   */
-  private final class SidecarCredentialContext implements NamespaceCredentialContext {
-
-    // Serializes concurrent warm-join refreshes against each other without blocking the lease
-    // manager's monitor or task completion.
-    private final Object refreshLock = new Object();
-
-    // True while the current lease was started or refreshed under an authenticated user credential.
-    private volatile boolean hasUserCredential;
-
-    /**
-     * Clears the sidecar's context before setting it. A previous lease may not have cleared it
-     * (for example, the worker crashed mid-lease while the sidecar kept running), and setting the
-     * context alone does not reset all of the sidecar's per-namespace state.
-     */
-    @Override
-    public void provision(NamespaceId namespace) {
-      hasUserCredential = false;
-      try {
-        GcpMetadataTaskContextUtil.clearGcpMetadataTaskContext(cConf);
-        GcpMetadataTaskContextUtil.setGcpMetadataTaskContext(namespace, cConf);
-        hasUserCredential = SecurityRequestContext.getUserCredential() != null;
-      } catch (IOException e) {
-        // The task must not run under the wrong identity; the lease manager unwinds its claim.
-        throw new UncheckedIOException(
-            "Failed to provision the service account credential for namespace "
-                + namespace.getNamespace(), e);
-      }
-    }
-
-    /**
-     * Updates the sidecar with the joining task's user context. The sidecar verifies a different
-     * user's access before overwriting the active context, so a rejected refresh leaves running
-     * tasks untouched.
-     */
-    @Override
-    public void refresh(NamespaceId namespace) {
-      synchronized (refreshLock) {
-        if (SecurityRequestContext.getUserCredential() == null) {
-          if (hasUserCredential) {
-            throw new UncheckedIOException(new IOException(String.format(
-                "Request without a user credential cannot join namespace '%s' while leased under"
-                    + " an authenticated user context", namespace.getNamespace())));
-          }
-          return;
-        }
-        try {
-          GcpMetadataTaskContextUtil.setGcpMetadataTaskContext(namespace, cConf);
-          hasUserCredential = true;
-        } catch (IOException e) {
-          throw new UncheckedIOException(
-              "Failed to refresh the metadata sidecar context for namespace "
-                  + namespace.getNamespace(), e);
-        }
-      }
-    }
-
-    @Override
-    public void wipe() {
-      hasUserCredential = false;
-      try {
-        GcpMetadataTaskContextUtil.clearGcpMetadataTaskContext(cConf);
-      } catch (IOException e) {
-        // Nothing upstream handles this, so restart the idle worker rather than keep the
-        // credential.
-        LOG.error("Failed to wipe namespace credential after lease ended; restarting task worker.",
-            e);
-        mustRestart.set(true);
-      }
-    }
   }
 }

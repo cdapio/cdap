@@ -17,19 +17,20 @@
 package io.cdap.cdap.common.internal.remote;
 
 import io.cdap.cdap.proto.id.NamespaceId;
+import java.io.IOException;
 import java.util.function.BooleanSupplier;
 import javax.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Pins a task worker to one namespace while it has running tasks, provisioning the namespace's
- * credential on the first task and wiping it after the last.
+ * Pins a task worker to one namespace while it has running tasks, initializing the namespace's
+ * credential on the first task and clearing it after the last.
  *
  * <p>Credential calls go over the network, so they never run while holding this manager's lock.
  * Each operation reserves what it needs under the lock, makes the call without it, then takes
- * the lock again to complete or undo that reservation. While the worker is {@code PROVISIONING}
- * or {@code WIPING}, other tasks are rejected instead of waiting.
+ * the lock again to complete or undo that reservation. While the worker is {@code INITIALIZING}
+ * or {@code CLEARING}, other tasks are rejected instead of waiting.
  */
 public class LeaseManager {
 
@@ -37,9 +38,9 @@ public class LeaseManager {
 
   private enum State {
     IDLE,
-    PROVISIONING,
+    INITIALIZING,
     ACTIVE,
-    WIPING
+    CLEARING
   }
 
   private final int maxConcurrentTasks;
@@ -76,49 +77,53 @@ public class LeaseManager {
   }
 
   /**
-   * Admits a task, provisioning the namespace's credential if the worker was idle or refreshing
+   * Admits a task, initializing the namespace's credential if the worker was idle or refreshing
    * the caller's auth context if the lease is already active. Each successful call must be paired
    * with exactly one {@link #releaseTask}.
    *
    * @return {@link AdmissionStatus#SUCCESS} if the task may run, otherwise the rejection reason
-   * @throws RuntimeException if provisioning or refreshing fails; no state is leaked
+   * @throws IOException if initializing or refreshing the credential fails; no state is leaked
    */
-  public AdmissionStatus admitTask(NamespaceId namespace) {
-    Runnable credentialUpdate;
+  public AdmissionStatus admitTask(NamespaceId namespace) throws IOException {
+    boolean wasIdle;
     synchronized (this) {
       AdmissionStatus status = evaluateAdmission(namespace);
       if (status != AdmissionStatus.SUCCESS) {
         return status;
       }
-      if (state == State.IDLE) {
-        state = State.PROVISIONING;
-        credentialUpdate = () -> provisionLease(namespace);
+      wasIdle = state == State.IDLE;
+      if (wasIdle) {
+        state = State.INITIALIZING;
       } else {
         // Reserve the slot before refreshing outside the lock so a concurrent releaseTask()
-        // cannot drop activeTaskCount to zero and wipe the lease out from under refresh().
+        // cannot drop activeTaskCount to zero and clear the lease out from under refresh().
         activeTaskCount++;
-        credentialUpdate = () -> refreshActiveLease(namespace);
       }
     }
 
-    credentialUpdate.run();
+    // The credential calls go over the network, so they run without the lock.
+    if (wasIdle) {
+      initializeLease(namespace);
+    } else {
+      refreshActiveLease(namespace);
+    }
     return AdmissionStatus.SUCCESS;
   }
 
-  /** Provisions the credential for an idle worker, then makes the lease active. */
-  private void provisionLease(NamespaceId namespace) {
+  /** Initializes the credential for an idle worker, then makes the lease active. */
+  private void initializeLease(NamespaceId namespace) throws IOException {
     try {
-      credentialContext.provision(namespace);
+      credentialContext.initialize(namespace);
     } catch (Throwable t) {
-      abortProvisioning();
+      abortInitializing();
       throw t;
     }
 
     activateLease(namespace);
   }
 
-  /** Returns the worker to idle after a failed provision, keeping the last served namespace. */
-  private synchronized void abortProvisioning() {
+  /** Returns the worker to idle after a failed initialize, keeping the last served namespace. */
+  private synchronized void abortInitializing() {
     state = State.IDLE;
   }
 
@@ -135,7 +140,7 @@ public class LeaseManager {
   }
 
   /** Refreshes the caller's auth context on an active lease, giving the slot back on failure. */
-  private void refreshActiveLease(NamespaceId namespace) {
+  private void refreshActiveLease(NamespaceId namespace) throws IOException {
     try {
       credentialContext.refresh(namespace);
     } catch (Throwable t) {
@@ -150,7 +155,7 @@ public class LeaseManager {
   }
 
   /**
-   * Releases a task, wiping the credential if it was the last one. Unmatched releases are logged
+   * Releases a task, clearing the credential if it was the last one. Unmatched releases are logged
    * and ignored rather than corrupting the count.
    */
   public void releaseTask(NamespaceId namespace) {
@@ -158,13 +163,13 @@ public class LeaseManager {
       return;
     }
     try {
-      credentialContext.wipe();
+      credentialContext.clear();
     } finally {
-      finishWiping();
+      finishClearing();
     }
   }
 
-  /** Gives back one task slot. Returns true if it was the last, so the caller must wipe. */
+  /** Gives back one task slot. Returns true if it was the last, so the caller must clear. */
   private synchronized boolean releaseSlot(NamespaceId namespace) {
     if (currentLease == null || !currentLease.equals(namespace)) {
       LOG.warn("Ignoring task completion for namespace {}: worker lease is held by {}.",
@@ -181,12 +186,12 @@ public class LeaseManager {
       return false;
     }
     activeLease = null;
-    state = State.WIPING;
+    state = State.CLEARING;
     return true;
   }
 
-  /** Returns the worker to idle once the credential wipe has finished or failed. */
-  private synchronized void finishWiping() {
+  /** Returns the worker to idle once the credential clear has finished or failed. */
+  private synchronized void finishClearing() {
     state = State.IDLE;
   }
 
@@ -203,25 +208,25 @@ public class LeaseManager {
    */
   private AdmissionStatus evaluateAdmission(NamespaceId namespace) {
     if (isTerminating.getAsBoolean()) {
-      return AdmissionStatus.REJECTED_TERMINATING;
+      return AdmissionStatus.TERMINATING;
     }
     if (maxConcurrentTasks <= 0) {
-      return AdmissionStatus.REJECTED_MAX_CONCURRENCY;
+      return AdmissionStatus.LIMIT_REACHED;
     }
     switch (state) {
       case IDLE:
         // The lease, if any, is only a routing hint and is surrendered on demand.
         return AdmissionStatus.SUCCESS;
-      case PROVISIONING:
-      case WIPING:
-        return AdmissionStatus.REJECTED_MAX_CONCURRENCY;
+      case INITIALIZING:
+      case CLEARING:
+        return AdmissionStatus.LIMIT_REACHED;
       case ACTIVE:
         if (!namespace.equals(currentLease)) {
           // Busy with another namespace; two namespaces must never share a JVM.
-          return AdmissionStatus.REJECTED_MISMATCH;
+          return AdmissionStatus.CONFLICT;
         }
         return activeTaskCount < maxConcurrentTasks
-            ? AdmissionStatus.SUCCESS : AdmissionStatus.REJECTED_MAX_CONCURRENCY;
+            ? AdmissionStatus.SUCCESS : AdmissionStatus.LIMIT_REACHED;
       default:
         throw new IllegalStateException("Unknown lease state " + state);
     }
@@ -239,16 +244,16 @@ public class LeaseManager {
     /**
      * The worker is busy running user code for a different namespace.
      */
-    REJECTED_MISMATCH,
+    CONFLICT,
 
     /**
      * The worker is busy transitioning or already at its concurrency limit.
      */
-    REJECTED_MAX_CONCURRENCY,
+    LIMIT_REACHED,
 
     /**
      * The worker is draining for restart and will not admit new tasks.
      */
-    REJECTED_TERMINATING
+    TERMINATING
   }
 }

@@ -17,6 +17,7 @@
 package io.cdap.cdap.common.internal.remote;
 
 import io.cdap.cdap.proto.id.NamespaceId;
+import java.io.IOException;
 
 /**
  * The single namespaced credential a task worker runs as, held by its metadata sidecar. An
@@ -28,23 +29,23 @@ public interface NamespaceCredentialContext {
    * Makes the worker authenticate as the given namespace. Called exclusively while the lease
    * manager is transitioning from idle to active, outside the lease manager's monitor.
    *
-   * @throws RuntimeException if provisioning fails; the task must then not run
+   * @throws IOException if setting up the credential fails; the task must then not run
    */
-  void provision(NamespaceId namespace);
+  void initialize(NamespaceId namespace) throws IOException;
 
   /**
    * Refreshes the caller's authentication context for an already-leased namespace without clearing
    * cached namespace tokens. Called outside the lease manager's monitor when a task joins an
    * active lease.
    *
-   * @throws RuntimeException if refreshing fails; the task must then not run
+   * @throws IOException if refreshing fails; the task must then not run
    */
-  void refresh(NamespaceId namespace);
+  void refresh(NamespaceId namespace) throws IOException;
 
   /**
    * Removes the credential. Called exclusively while the lease manager is transitioning from
    * active to idle, outside the lease manager's monitor. Must not throw; an implementation that
-   * can't wipe must stop the worker from taking more work.
+   * can't clear must stop the worker from taking more work.
    */
-  void wipe();
+  void clear();
 }

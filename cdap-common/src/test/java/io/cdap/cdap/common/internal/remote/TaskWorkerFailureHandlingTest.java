@@ -246,15 +246,15 @@ public class TaskWorkerFailureHandlingTest {
   }
 
   @Test
-  public void testFailedCredentialWipeReleasesTheSlotOnce() throws Exception {
-    // A failed wipe sets mustRestart = true and calls stopIfRestartPendingAndIdle, which only
+  public void testFailedCredentialClearReleasesTheSlotOnce() throws Exception {
+    // A failed clear sets mustRestart = true and calls stopIfRestartPendingAndIdle, which only
     // fires when runningRequestCount == 0 (a double-release to -1 would miss zero and never call
     // stopper).
     NettyHttpService sidecar = startSidecar();
     try {
       CConfiguration cConf = sidecarCConf(newCConf(false), sidecar);
       List<String> stopped = Collections.synchronizedList(new ArrayList<>());
-      // Provisioning succeeds, then the sidecar goes away so the wipe after the task fails.
+      // Provisioning succeeds, then the sidecar goes away so the clear after the task fails.
       TaskWorkerHttpHandlerInternal handler = newHandler(cConf, () -> {
         stopQuietly(sidecar);
         throw new IllegalStateException("simulated task failure");
@@ -264,7 +264,7 @@ public class TaskWorkerFailureHandlingTest {
       handler.run(runRequest(), responder);
 
       Assert.assertEquals(
-          "A failed wipe must release the slot once so stopIfRestartPendingAndIdle sees zero",
+          "A failed clear must release the slot once so stopIfRestartPendingAndIdle sees zero",
           Collections.singletonList(""), stopped);
       Mockito.verify(responder, Mockito.times(1)).sendString(
           Mockito.eq(HttpResponseStatus.INTERNAL_SERVER_ERROR), Mockito.anyString(),
@@ -290,14 +290,14 @@ public class TaskWorkerFailureHandlingTest {
   }
 
   @Test
-  public void testFailedCredentialWipeRestartsTheWorker() throws Exception {
-    // The wipe runs after a failed task's completion, which has already checked the restart flag,
-    // so the wipe failure has to stop the worker itself.
+  public void testFailedCredentialClearRestartsTheWorker() throws Exception {
+    // The clear runs after a failed task's completion, which has already checked the restart flag,
+    // so the clear failure has to stop the worker itself.
     NettyHttpService sidecar = startSidecar();
     try {
       CConfiguration cConf = sidecarCConf(newCConf(true), sidecar);
       List<String> stopped = Collections.synchronizedList(new ArrayList<>());
-      // Provisioning succeeds, then the sidecar goes away so the wipe after the task fails.
+      // Provisioning succeeds, then the sidecar goes away so the clear after the task fails.
       TaskWorkerHttpHandlerInternal handler = newHandler(cConf, () -> {
         stopQuietly(sidecar);
         throw new IllegalStateException("simulated task failure");
@@ -305,7 +305,7 @@ public class TaskWorkerFailureHandlingTest {
 
       handler.run(runRequest(), Mockito.mock(HttpResponder.class));
 
-      Assert.assertEquals("A credential that can't be wiped must not outlive its namespace",
+      Assert.assertEquals("A credential that can't be cleared must not outlive its namespace",
           Collections.singletonList(""), stopped);
 
       HttpResponder next = Mockito.mock(HttpResponder.class);
@@ -317,14 +317,14 @@ public class TaskWorkerFailureHandlingTest {
   }
 
   @Test
-  public void testFailedCredentialWipeDefersStopWhileATaskRuns() throws Exception {
+  public void testFailedCredentialClearDefersStopWhileATaskRuns() throws Exception {
     NettyHttpService sidecar = startSidecar();
     try {
       CConfiguration cConf = sidecarCConf(newCConf(false), sidecar);
       List<String> stopped = Collections.synchronizedList(new ArrayList<>());
       AtomicInteger launches = new AtomicInteger();
       // The first task succeeds and keeps its slot until its response is sent. The second loses
-      // the sidecar mid-task, so its wipe fails while the first is still holding a slot.
+      // the sidecar mid-task, so its clear fails while the first is still holding a slot.
       TaskWorkerHttpHandlerInternal handler = newHandler(cConf, () -> {
         if (launches.incrementAndGet() == 2) {
           stopQuietly(sidecar);
@@ -429,7 +429,7 @@ public class TaskWorkerFailureHandlingTest {
   }
 
   @Test
-  public void testNon200FromClearContextOnWipeRestartsWorker() throws Exception {
+  public void testNon200FromClearContextOnClearRestartsWorker() throws Exception {
     RecordingSidecarHandler sidecarHandler = new RecordingSidecarHandler();
     NettyHttpService sidecar = startSidecar(sidecarHandler);
     try {
@@ -448,7 +448,7 @@ public class TaskWorkerFailureHandlingTest {
       awaitUntil(() -> leasedStopped.equals(Collections.singletonList(TASK_CLASS)),
           "Expected worker stop after 503 on clear-context");
 
-      // 2. Unleased worker: task throws, then /clear-context answers 503 during finally wipe.
+      // 2. Unleased worker: task throws, then /clear-context answers 503 during finally clear.
       List<String> unleasedStopped = new ArrayList<>();
       TaskWorkerHttpHandlerInternal unleased = newHandler(sidecarCConf(newCConf(true), sidecar),
           () -> {
@@ -556,7 +556,7 @@ public class TaskWorkerFailureHandlingTest {
     }
     assertAvailableSlots(directHandler, "ns1", REQUEST_LIMIT);
 
-    // 2. Leased REJECTED_MISMATCH 429 where sendStatus throws must not enter failTask / send 500,
+    // 2. Leased CONFLICT 429 where sendStatus throws must not enter failTask / send 500,
     // and must leave REQUEST_LIMIT - 1 slots open for the lease holder.
     CConfiguration leasedConf = newCConf(true);
     leasedConf.setBoolean("security.authorization.enabled", true);
@@ -664,7 +664,7 @@ public class TaskWorkerFailureHandlingTest {
       }
 
       Assert.assertEquals("Failed warm refresh must not launch task 2", 1, launches.get());
-      Assert.assertEquals("Failed warm refresh must not wipe the active lease",
+      Assert.assertEquals("Failed warm refresh must not clear the active lease",
           clearCountAfterProvision, Collections.frequency(sidecarHandler.calls, CLEAR_CONTEXT));
 
       // Active lease for ns1 must remain intact against a competing namespace.
@@ -681,7 +681,7 @@ public class TaskWorkerFailureHandlingTest {
       awaitUntil(() -> sidecarHandler.calls.stream().filter(CLEAR_CONTEXT::equals).count() >= 2,
           "Expected async clear-context after task finished");
       sidecarHandler.setContextStatus = HttpResponseStatus.OK;
-      // The sidecar records the wipe before the worker has finished releasing the lease and slot,
+      // The sidecar records the clear before the worker has finished releasing the lease and slot,
       // so wait for the worker to take a new task before counting its free slots.
       BodyProducer nextTask = admitOnceIdle(handler, "ns_other");
       assertAvailableSlots(handler, "ns_other", REQUEST_LIMIT - 1);
