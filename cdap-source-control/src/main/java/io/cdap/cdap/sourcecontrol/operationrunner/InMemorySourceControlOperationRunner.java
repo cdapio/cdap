@@ -44,9 +44,9 @@ import io.cdap.cdap.sourcecontrol.RepositoryManagerFactory;
 import io.cdap.cdap.sourcecontrol.SecureSystemReader;
 import io.cdap.cdap.sourcecontrol.SourceControlAppConfigNotFoundException;
 import io.cdap.cdap.sourcecontrol.SourceControlException;
+import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileFilter;
-import java.io.FileWriter;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -92,14 +92,14 @@ public class InMemorySourceControlOperationRunner extends
     ) {
       cloneAndCreateBaseDir(repositoryManager);
       ApplicationDetail app = pushRequest.getApp();
-      writeAppDetail(repositoryManager, app);
+      Path appRelativePath = writeAppDetail(repositoryManager, app);
 
       return commitAndPush(repositoryManager,
           pushRequest.getCommitDetails(),
           ImmutableList.of(new PushFile(
                   app.getName(),
                   app.getAppVersion(),
-                  repositoryManager.getFileRelativePath(generateConfigFileName(app.getName()))
+                  appRelativePath
               )
           )
       );
@@ -127,9 +127,8 @@ public class InMemorySourceControlOperationRunner extends
             appToPush);
         try {
           ApplicationDetail detail = appManager.get(appRef);
-          writeAppDetail(repositoryManager, detail);
-          filesToPush.add(new PushFile(detail.getName(), detail.getAppVersion(),
-              repositoryManager.getFileRelativePath(generateConfigFileName(detail.getName()))));
+          Path appRelativePath = writeAppDetail(repositoryManager, detail);
+          filesToPush.add(new PushFile(detail.getName(), detail.getAppVersion(), appRelativePath));
         } catch (IOException | NotFoundException e) {
           throw new SourceControlException(
               String.format("Failed to fetch details for app %s", appRef), e);
@@ -180,9 +179,16 @@ public class InMemorySourceControlOperationRunner extends
       String applicationName)
       throws SourceControlException, SourceControlAppConfigNotFoundException {
     String configFileName = generateConfigFileName(applicationName);
-    Path appRelativePath = repositoryManager.getFileRelativePath(configFileName);
-    Path filePathToRead = validateAppConfigRelativePath(repositoryManager, appRelativePath);
-    if (!Files.exists(filePathToRead)) {
+    Path appRelativePath;
+    Path filePathToRead;
+    try {
+      appRelativePath = repositoryManager.getFileRelativePath(configFileName);
+      filePathToRead = validateAppConfigRelativePath(repositoryManager, appRelativePath);
+    } catch (IllegalArgumentException e) {
+      throw new SourceControlException(String.format("Failed to pull application %s: %s",
+          applicationName, e.getMessage()), e);
+    }
+    if (!Files.exists(filePathToRead, LinkOption.NOFOLLOW_LINKS)) {
       throw new SourceControlAppConfigNotFoundException(applicationName, appRelativePath);
     }
     LOG.info("Getting file hash for application {}", applicationName);
@@ -212,10 +218,14 @@ public class InMemorySourceControlOperationRunner extends
       throw new GitOperationException("Failed to clone remote repository.", e);
     }
     try {
+      Path basePath = validatePathWithinRepoRoot(
+          repositoryManager.getRepositoryRoot(),
+          repositoryManager.getBasePath());
       // Creates the base directory if it does not exist. This method does not throw an exception if the directory
       // already exists. This is for the case that the repo is new and user configured prefix path.
-      Files.createDirectories(repositoryManager.getBasePath());
-    } catch (IOException e) {
+      Files.createDirectories(basePath);
+      validatePathWithinRepoRoot(repositoryManager.getRepositoryRoot(), basePath);
+    } catch (IOException | IllegalArgumentException e) {
       throw new SourceControlException("Failed to create repository base directory", e);
     }
   }
@@ -225,15 +235,17 @@ public class InMemorySourceControlOperationRunner extends
    *
    * @param repositoryManager {@link RepositoryManager} to conduct git operations
    * @param appToPush application details to write
+   * @return relative {@link Path} of the written application config file
    * @throws SourceControlException for failures while writing config file or doing git
    *     operations
    */
-  private void writeAppDetail(RepositoryManager repositoryManager, ApplicationDetail appToPush) {
+  private Path writeAppDetail(RepositoryManager repositoryManager, ApplicationDetail appToPush) {
     String configFileName = generateConfigFileName(appToPush.getName());
 
-    Path appRelativePath = repositoryManager.getFileRelativePath(configFileName);
+    Path appRelativePath;
     Path filePathToWrite;
     try {
+      appRelativePath = repositoryManager.getFileRelativePath(configFileName);
       filePathToWrite = validateAppConfigRelativePath(repositoryManager, appRelativePath);
     } catch (IllegalArgumentException e) {
       throw new SourceControlException(String.format("Failed to push application %s: %s",
@@ -242,7 +254,7 @@ public class InMemorySourceControlOperationRunner extends
     }
     // Opens the file for writing, creating the file if it doesn't exist,
     // or truncating an existing regular-file to a size of 0
-    try (FileWriter writer = new FileWriter(filePathToWrite.toString())) {
+    try (BufferedWriter writer = Files.newBufferedWriter(filePathToWrite, StandardCharsets.UTF_8)) {
       GSON.toJson(appToPush, writer);
     } catch (IOException e) {
       throw new ConfigFileWriteException(
@@ -252,6 +264,7 @@ public class InMemorySourceControlOperationRunner extends
 
     LOG.debug("Wrote application configs for {} in file {}", appToPush.getName(),
         appRelativePath);
+    return appRelativePath;
   }
 
   /**
@@ -298,26 +311,97 @@ public class InMemorySourceControlOperationRunner extends
   }
 
   /**
-   * Validates if the resolved path is not a symbolic link and not a directory.
+   * Validates that the resolved path stays within the repository root, has no symbolic links along
+   * any component beneath the repository root, and is not a directory.
    *
    * @param repositoryManager the RepositoryManager
-   * @param appRelativePath the relative {@link Path} of the application to write to
-   * @return A valid application config file relative path
+   * @param appRelativePath the relative {@link Path} of the application to read or write
+   * @return A valid application config file path within the repository root
    */
   private Path validateAppConfigRelativePath(RepositoryManager repositoryManager,
       Path appRelativePath) throws
       IllegalArgumentException {
-    Path filePath = repositoryManager.getRepositoryRoot().resolve(appRelativePath);
-    if (Files.isSymbolicLink(filePath)) {
-      throw new IllegalArgumentException(String.format(
-          "%s exists but refers to a symbolic link. Symbolic links are " + "not allowed.",
-          appRelativePath));
+    if (appRelativePath == null || appRelativePath.isAbsolute() || appRelativePath.getRoot() != null) {
+      throw new IllegalArgumentException(
+          String.format("Invalid application config path '%s': must be a relative path.",
+              appRelativePath));
     }
-    if (Files.isDirectory(filePath)) {
+    for (Path part : appRelativePath) {
+      if ("..".equals(part.toString())) {
+        throw new IllegalArgumentException(
+            String.format("Invalid application config path '%s': must not contain '..'.",
+                appRelativePath));
+      }
+    }
+    Path repositoryRoot = repositoryManager.getRepositoryRoot();
+    if (repositoryRoot == null) {
+      throw new IllegalArgumentException("Repository root must not be null.");
+    }
+    Path filePath = validatePathWithinRepoRoot(repositoryRoot,
+        repositoryRoot.resolve(appRelativePath));
+    if (Files.isDirectory(filePath, LinkOption.NOFOLLOW_LINKS)) {
       throw new IllegalArgumentException(
           String.format("%s refers to a directory not a file.", appRelativePath));
     }
     return filePath;
+  }
+
+  /**
+   * Validates that {@code targetPath} stays within {@code repositoryRoot}, does not traverse into
+   * {@code .git}, and contains no symbolic links in any component beneath {@code repositoryRoot}.
+   * Also verifies canonical real-path containment for existing path prefixes.
+   *
+   * @param repositoryRoot root directory of the cloned repository
+   * @param targetPath target path to validate
+   * @return the normalized target path
+   * @throws IllegalArgumentException if validation fails
+   */
+  private Path validatePathWithinRepoRoot(Path repositoryRoot, Path targetPath) {
+    if (repositoryRoot == null || targetPath == null) {
+      throw new IllegalArgumentException("Repository root and target path must not be null.");
+    }
+    Path normalizedRoot = repositoryRoot.toAbsolutePath().normalize();
+    Path normalizedTarget = targetPath.toAbsolutePath().normalize();
+    if (!normalizedTarget.startsWith(normalizedRoot)) {
+      throw new IllegalArgumentException(
+          String.format("Path %s escapes the repository root.", targetPath));
+    }
+    if (!normalizedTarget.equals(normalizedRoot)) {
+      Path relative = normalizedRoot.relativize(normalizedTarget);
+      Path current = normalizedRoot;
+      for (Path part : relative) {
+        String segment = part.toString();
+        if (".git".equalsIgnoreCase(segment)) {
+          throw new IllegalArgumentException(
+              String.format("%s must not reference '.git' directory.", relative));
+        }
+        current = current.resolve(part);
+        if (Files.isSymbolicLink(current)) {
+          throw new IllegalArgumentException(String.format(
+              "%s exists but refers to a symbolic link. Symbolic links are not allowed.",
+              relative));
+        }
+      }
+    }
+    if (Files.exists(normalizedRoot, LinkOption.NOFOLLOW_LINKS)) {
+      try {
+        Path realRoot = normalizedRoot.toRealPath();
+        Path existing = normalizedTarget;
+        while (!existing.equals(normalizedRoot)
+            && !Files.exists(existing, LinkOption.NOFOLLOW_LINKS)) {
+          existing = existing.getParent();
+        }
+        if (!existing.toRealPath().startsWith(realRoot)) {
+          throw new IllegalArgumentException(
+              String.format("Path %s resolves outside the repository root.", targetPath));
+        }
+      } catch (IOException e) {
+        throw new IllegalArgumentException(
+            String.format("Failed to resolve canonical path for %s: %s",
+                targetPath, e.getMessage()), e);
+      }
+    }
+    return normalizedTarget;
   }
 
   @Override
@@ -327,9 +411,19 @@ public class InMemorySourceControlOperationRunner extends
         nameSpaceRepository.getNamespaceId(),
         nameSpaceRepository.getRepositoryConfig())) {
       String currentCommit = repositoryManager.cloneRemote();
-      Path basePath = repositoryManager.getBasePath();
+      Path basePath;
+      try {
+        basePath = validatePathWithinRepoRoot(
+            repositoryManager.getRepositoryRoot(),
+            repositoryManager.getBasePath());
+      } catch (IllegalArgumentException e) {
+        throw new SourceControlException(
+            String.format("Invalid repository base path for pathPrefix '%s': %s",
+                nameSpaceRepository.getRepositoryConfig().getPathPrefix(),
+                e.getMessage()), e);
+      }
 
-      if (!Files.exists(basePath)) {
+      if (!Files.exists(basePath, LinkOption.NOFOLLOW_LINKS)) {
         throw new NotFoundException(String.format("Missing repository base path %s", basePath));
       }
 

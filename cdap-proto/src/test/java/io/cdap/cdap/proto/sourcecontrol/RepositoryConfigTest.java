@@ -114,4 +114,68 @@ public class RepositoryConfigTest {
       Assert.assertEquals(3, e.getFailures().size());
     }
   }
+
+  @Test
+  public void testValidPathPrefixes() {
+    String[] validPrefixes = new String[]{
+        null,
+        "",
+        "pipelines",
+        "a/b/c",
+        "a/b/c/",
+        ".",
+        "./pipelines",
+        ".github/workflows",
+        "dir..name",
+        "team-1/prod_v2"
+    };
+    for (String prefix : validPrefixes) {
+      RepositoryConfig repo = new RepositoryConfig.Builder()
+          .setProvider(PROVIDER)
+          .setLink(LINK)
+          .setDefaultBranch(DEFAULT_BRANCH)
+          .setPathPrefix(prefix)
+          .setAuth(AUTH_CONFIG)
+          .build();
+      Assert.assertEquals(prefix, repo.getPathPrefix());
+    }
+  }
+
+  @Test
+  public void testInvalidPathPrefixes() {
+    String[] invalidPrefixes = new String[]{
+        "/",
+        "/tmp/escape",
+        "///etc/passwd",
+        "..",
+        "../escape",
+        "../../../../tmp/escape",
+        "a/../../escape",
+        "a/../b",
+        "a/b/..",
+        "..\\escape",
+        "\\tmp\\escape",
+        "a\\b",
+        "a\0b",
+        ".git",
+        ".git/hooks",
+        "sub/.git",
+        ".GIT/config"
+    };
+    for (String prefix : invalidPrefixes) {
+      try {
+        new RepositoryConfig.Builder()
+            .setProvider(PROVIDER)
+            .setLink(LINK)
+            .setDefaultBranch(DEFAULT_BRANCH)
+            .setPathPrefix(prefix)
+            .setAuth(AUTH_CONFIG)
+            .build();
+        Assert.fail("Expected RepositoryConfigValidationException for pathPrefix: " + prefix);
+      } catch (RepositoryConfigValidationException e) {
+        Assert.assertFalse("Expected validation failure for pathPrefix: " + prefix,
+            e.getFailures().isEmpty());
+      }
+    }
+  }
 }

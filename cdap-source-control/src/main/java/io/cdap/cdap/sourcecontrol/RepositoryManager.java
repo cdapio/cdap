@@ -33,9 +33,11 @@ import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.sourcecontrol.RemoteRepositoryValidationException;
 import io.cdap.cdap.proto.sourcecontrol.RepositoryConfig;
 import io.cdap.cdap.proto.sourcecontrol.RepositoryConfigValidationException;
+import io.cdap.cdap.proto.sourcecontrol.RepositoryValidationFailure;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -132,15 +134,24 @@ public class RepositoryManager implements AutoCloseable {
    * provided in the repository configuration, the returned path includes it.
    *
    * @return the path for the repository base directory.
+   * @throws IllegalArgumentException if the configured path prefix is invalid or escapes the
+   *     repository root.
    */
   public Path getBasePath() {
-    Path localRepoPath = getRepositoryRoot();
-    String pathPrefix = sourceControlConfig.getRepositoryConfig()
-        .getPathPrefix();
-    if (Strings.isNullOrEmpty(pathPrefix)) {
+    Path localRepoPath = getRepositoryRoot().normalize();
+    Path normalizedPrefix = getValidatedPathPrefix();
+    if (normalizedPrefix == null) {
       return localRepoPath;
     }
-    return localRepoPath.resolve(pathPrefix);
+    Path resolved = localRepoPath.resolve(normalizedPrefix).normalize();
+    if (!resolved.startsWith(localRepoPath)
+        || !resolved.toAbsolutePath().normalize()
+            .startsWith(localRepoPath.toAbsolutePath().normalize())) {
+      throw new IllegalArgumentException(
+          String.format("Invalid pathPrefix '%s': resolved path escapes repository root.",
+              sourceControlConfig.getRepositoryConfig().getPathPrefix()));
+    }
+    return resolved;
   }
 
   /**
@@ -148,14 +159,71 @@ public class RepositoryManager implements AutoCloseable {
    *
    * @param fileName The filename
    * @return the relative {@link Path}
+   * @throws IllegalArgumentException if {@code fileName} or the configured path prefix is invalid
+   *     or escapes the repository root.
    */
   public Path getFileRelativePath(final String fileName) {
-    String pathPrefix = sourceControlConfig.getRepositoryConfig()
-        .getPathPrefix();
-    if (Strings.isNullOrEmpty(pathPrefix)) {
-      return Paths.get(fileName);
+    if (Strings.isNullOrEmpty(fileName)
+        || fileName.indexOf('\0') >= 0
+        || fileName.contains("/")
+        || fileName.contains("\\")) {
+      throw new IllegalArgumentException(
+          String.format("Invalid file name '%s': must be a simple file name.", fileName));
     }
-    return Paths.get(pathPrefix, fileName);
+    Path filePath;
+    try {
+      filePath = Paths.get(fileName);
+    } catch (InvalidPathException e) {
+      throw new IllegalArgumentException(
+          String.format("Invalid file name '%s': %s", fileName, e.getMessage()), e);
+    }
+    if (filePath.isAbsolute()
+        || filePath.getRoot() != null
+        || filePath.getNameCount() != 1
+        || ".".equals(fileName)
+        || "..".equals(fileName)
+        || ".git".equalsIgnoreCase(fileName)) {
+      throw new IllegalArgumentException(
+          String.format("Invalid file name '%s': must be a simple file name.", fileName));
+    }
+
+    Path normalizedPrefix = getValidatedPathPrefix();
+    Path relativePath = normalizedPrefix == null
+        ? filePath
+        : normalizedPrefix.resolve(filePath).normalize();
+    Path localRepoPath = getRepositoryRoot().normalize();
+    Path resolved = localRepoPath.resolve(relativePath).normalize();
+    if (relativePath.isAbsolute()
+        || relativePath.getRoot() != null
+        || relativePath.startsWith("..")
+        || !resolved.startsWith(localRepoPath)
+        || !resolved.toAbsolutePath().normalize()
+            .startsWith(localRepoPath.toAbsolutePath().normalize())) {
+      throw new IllegalArgumentException(
+          String.format("Invalid relative path '%s': resolved path escapes repository root.",
+              relativePath));
+    }
+    return relativePath;
+  }
+
+  @Nullable
+  private Path getValidatedPathPrefix() {
+    String pathPrefix = sourceControlConfig.getRepositoryConfig().getPathPrefix();
+    if (Strings.isNullOrEmpty(pathPrefix)) {
+      return null;
+    }
+    Collection<RepositoryValidationFailure> failures =
+        RepositoryConfig.validatePathPrefix(pathPrefix);
+    if (!failures.isEmpty()) {
+      throw new IllegalArgumentException(failures.iterator().next().getMessage());
+    }
+    Path normalized = Paths.get(pathPrefix).normalize();
+    if (normalized.isAbsolute() || normalized.getRoot() != null || normalized.startsWith("..")) {
+      throw new IllegalArgumentException(
+          String.format("Invalid pathPrefix '%s': resolved path escapes repository root.",
+              pathPrefix));
+    }
+    return normalized.toString().isEmpty() ? null : normalized;
   }
 
   /**
@@ -170,6 +238,7 @@ public class RepositoryManager implements AutoCloseable {
       final SourceControlConfig sourceControlConfig)
       throws RemoteRepositoryValidationException {
     RepositoryConfig config = sourceControlConfig.getRepositoryConfig();
+    config.validate();
     RefreshableCredentialsProvider credentialsProvider;
     try {
       credentialsProvider = new AuthenticationStrategyProvider(
