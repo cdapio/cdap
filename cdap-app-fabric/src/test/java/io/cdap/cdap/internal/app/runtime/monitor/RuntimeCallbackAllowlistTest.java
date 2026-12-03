@@ -16,6 +16,7 @@
 
 package io.cdap.cdap.internal.app.runtime.monitor;
 
+import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableSet;
 import com.google.gson.Gson;
 import io.cdap.cdap.api.dataset.lib.FileSet;
@@ -49,6 +50,8 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 import javax.ws.rs.DELETE;
 import javax.ws.rs.GET;
@@ -99,6 +102,26 @@ public class RuntimeCallbackAllowlistTest {
   private RuntimeCallbackAllowlist.MatchResult matchForRun(String service, String method,
       String servicePath, ProgramRunId runId) {
     return allowlist.match(servicePath, service, method, runId, null);
+  }
+
+  @Test
+  public void testAllowlistEndpointsAlwaysDeniedForRuntimeToken() {
+    List<String> paths = Arrays.asList(
+        Constants.Gateway.API_VERSION_3 + "/runtime/allowlist/extra",
+        Constants.Gateway.INTERNAL_API_VERSION_3 + "/runtime/allowlist/extra");
+    List<String> methods = Arrays.asList("GET", "PUT", "POST", "DELETE");
+
+    for (String path : paths) {
+      for (String method : methods) {
+        RuntimeCallbackAllowlist.MatchResult result =
+            match(Constants.Service.APP_FABRIC_HTTP, method, path);
+        Assert.assertFalse("Expected denied for " + method + " " + path, result.isAllowed());
+        Assert.assertFalse("Expected loaded denial (not unavailable) for " + method + " " + path,
+            result.isAllowlistUnavailable());
+        Assert.assertEquals("Unexpected failure for " + method + " " + path,
+            RuntimeValidationFailure.API_NOT_ALLOWED, result.getFailure());
+      }
+    }
   }
 
   @Test
@@ -653,51 +676,96 @@ public class RuntimeCallbackAllowlistTest {
   }
 
   @Test
+  public void testMaxExtraRulesEnforcedOnWriteOnlyNotReload() {
+    String atLimit = buildSyntheticExtraRulesJson(RuntimeCallbackAllowlist.MAX_EXTRA_RULES);
+    String overLimit = buildSyntheticExtraRulesJson(RuntimeCallbackAllowlist.MAX_EXTRA_RULES + 1);
+
+    // Write-path validator accepts MAX_EXTRA_RULES and rejects MAX_EXTRA_RULES + 1
+    Assert.assertEquals(atLimit, RuntimeCallbackAllowlist.validateAndNormalizeRulesJson(atLimit));
+    IllegalArgumentException thrown = Assert.assertThrows(
+        IllegalArgumentException.class,
+        () -> RuntimeCallbackAllowlist.validateAndNormalizeRulesJson(overLimit));
+    Assert.assertNotNull(thrown.getMessage());
+    Assert.assertTrue("Expected max rules message, got: " + thrown.getMessage(),
+        thrown.getMessage().contains("exceeds maximum of "
+            + RuntimeCallbackAllowlist.MAX_EXTRA_RULES));
+
+    // Reload path still loads > MAX_EXTRA_RULES stored rules without rejecting them
+    Logger logger = Mockito.mock(Logger.class);
+    RuntimeCallbackAllowlist allowlistOverLimit = new RuntimeCallbackAllowlist(
+        CConfiguration.create(), () -> overLimit, Ticker.systemTicker(), logger);
+    Assert.assertTrue(allowlistOverLimit.match(
+        "/v3/r/" + RuntimeCallbackAllowlist.MAX_EXTRA_RULES,
+        "custom.service", "GET", tokenRunId, null).isAllowed());
+    Mockito.verify(logger, Mockito.never()).error(
+        Mockito.anyString(), Mockito.any(), Mockito.any(Throwable.class));
+  }
+
+  private static String buildSyntheticExtraRulesJson(int count) {
+    StringBuilder sb = new StringBuilder("[");
+    for (int i = 0; i < count; i++) {
+      if (i > 0) {
+        sb.append(',');
+      }
+      sb.append("{\"service\":\"custom.service\",\"methods\":[\"GET\"],"
+          + "\"pathTemplate\":\"/v3/r/").append(i).append("\"}");
+    }
+    return sb.append(']').toString();
+  }
+
+  @Test
   public void testExtraRulesAndInvalidConfig() {
-    // Default config, explicit empty string, and empty array do not log a WARN
-    Logger defaultLogger = Mockito.mock(Logger.class);
-    new RuntimeCallbackAllowlist(CConfiguration.create(), defaultLogger);
-    Mockito.verifyNoInteractions(defaultLogger);
-
-    CConfiguration emptyConf = CConfiguration.create();
-    emptyConf.set(Constants.RuntimeMonitor.RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES, "");
-    Logger emptyLogger = Mockito.mock(Logger.class);
-    new RuntimeCallbackAllowlist(emptyConf, emptyLogger);
-    Mockito.verifyNoInteractions(emptyLogger);
-
-    CConfiguration emptyArrayConf = CConfiguration.create();
-    emptyArrayConf.set(Constants.RuntimeMonitor.RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES, "[]");
+    // Empty array does not log a WARN or ERROR (trigger load with non-bundled path)
     Logger emptyArrayLogger = Mockito.mock(Logger.class);
-    new RuntimeCallbackAllowlist(emptyArrayConf, emptyArrayLogger);
+    RuntimeCallbackAllowlist emptyArrayExtra = new RuntimeCallbackAllowlist(
+        CConfiguration.create(), () -> "[]", Ticker.systemTicker(), emptyArrayLogger);
+    RuntimeCallbackAllowlist.MatchResult emptyNonBundled =
+        emptyArrayExtra.match("/v3/ping", "svc", "GET", tokenRunId, null);
+    Assert.assertFalse(emptyNonBundled.isAllowed());
+    Assert.assertFalse(emptyNonBundled.isAllowlistUnavailable());
+    Assert.assertEquals(RuntimeValidationFailure.API_NOT_ALLOWED, emptyNonBundled.getFailure());
+    Assert.assertTrue(emptyArrayExtra.match("/v3/namespaces/runns/securekeys/k",
+        Constants.Service.SECURE_STORE_SERVICE, "GET", tokenRunId, null).isAllowed());
     Mockito.verifyNoInteractions(emptyArrayLogger);
 
-    // Extra rule adds a path and logs a WARN; also verifies an unconditional extra rule on
-    // dataset PUT is not shadowed by the bundled DATASET_PUT rule.
-    CConfiguration extraConf = CConfiguration.create();
-    extraConf.set(Constants.RuntimeMonitor.RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES,
-        "[{\"service\":\"custom.service\",\"methods\":[\"GET\"],"
-            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/items/{item}\","
-            + "\"namespaceRule\":\"RUN\"},"
-            + "{\"service\":\"dataset.service\",\"methods\":[\"PUT\"],"
-            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/data/datasets/special-table\","
-            + "\"namespaceRule\":\"RUN\"}]");
+    // Null and empty string responses are logged as ERROR and fail closed to bundled rules
+    assertInvalidExtraRulesIgnored(null, "must be a JSON array");
+    assertInvalidExtraRulesIgnored("", "must be a JSON array");
+
+    // Direct null check on validateAndNormalizeRulesJson
+    IllegalArgumentException thrown = Assert.assertThrows(
+        IllegalArgumentException.class,
+        () -> RuntimeCallbackAllowlist.validateAndNormalizeRulesJson(null));
+    Assert.assertNotNull(thrown.getMessage());
+    Assert.assertTrue("Expected message containing 'must be a JSON array', got: "
+        + thrown.getMessage(), thrown.getMessage().contains("must be a JSON array"));
+
+    // Extra rule adds a path and logs a WARN
+    String extraRulesJson = "[{\"service\":\"custom.service\",\"methods\":[\"GET\"],"
+        + "\"pathTemplate\":\"/v3/namespaces/{namespace}/items/{item}\","
+        + "\"namespaceRule\":\"RUN\"}]";
     Logger warnLogger = Mockito.mock(Logger.class);
-    RuntimeCallbackAllowlist withExtra = new RuntimeCallbackAllowlist(extraConf, warnLogger);
-    Mockito.verify(warnLogger).warn(Mockito.anyString(), Mockito.eq(2),
-        Mockito.eq(Constants.RuntimeMonitor.RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES));
+    RuntimeCallbackAllowlist withExtra = new RuntimeCallbackAllowlist(
+        CConfiguration.create(), () -> extraRulesJson, Ticker.systemTicker(), warnLogger);
 
     Assert.assertTrue(withExtra.match("/v3/namespaces/runns/items/x",
         "custom.service", "GET", tokenRunId, null).isAllowed());
+    Mockito.verify(warnLogger).warn(Mockito.anyString(), Mockito.eq(1),
+        Mockito.eq(RuntimeCallbackAllowlist.EXTRA_RULES_SOURCE));
     Assert.assertFalse(withExtra.match("/v3/namespaces/other/items/x",
         "custom.service", "GET", tokenRunId, null).isAllowed());
 
-    // Extra dataset PUT rule with bodyRule=NONE overrides bundled DATASET_PUT for special-table
-    RuntimeCallbackAllowlist.MatchResult overriddenPut = withExtra.match(
+    // Extra dataset PUT rule with bodyRule=NONE cannot weaken bundled DATASET_PUT
+    RuntimeCallbackAllowlist rejectedPutOverride = assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"dataset.service\",\"methods\":[\"PUT\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/data/datasets/special-table\","
+            + "\"namespaceRule\":\"RUN\"}]",
+        "overlaps restricted bundled rule");
+    RuntimeCallbackAllowlist.MatchResult specialPut = rejectedPutOverride.match(
         "/v3/namespaces/runns/data/datasets/special-table",
         Constants.Service.DATASET_MANAGER, "PUT", tokenRunId, null);
-    Assert.assertTrue(overriddenPut.isAllowed());
-    Assert.assertFalse(overriddenPut.requiresBodyCheck());
-    // Other dataset names still require body check from bundled rule
+    Assert.assertTrue(specialPut.isAllowed());
+    Assert.assertTrue(specialPut.requiresBodyCheck());
     RuntimeCallbackAllowlist.MatchResult normalPut = withExtra.match(
         "/v3/namespaces/runns/data/datasets/other-table",
         Constants.Service.DATASET_MANAGER, "PUT", tokenRunId, null);
@@ -713,10 +781,6 @@ public class RuntimeCallbackAllowlistTest {
     assertInvalidExtraRulesIgnored("{}", "must be a JSON array");
     assertInvalidExtraRulesIgnored("[123]", "must be a JSON object");
     assertInvalidExtraRulesIgnored("[null]", "must be a JSON object");
-
-    // Recursive variable substitution is logged and ignored
-    assertInvalidExtraRulesIgnored("${app.program.runtime.token.allowlist.extra.rules}",
-        "Variable substitution depth");
 
     // One valid rule plus one invalid rule ignores all extra rules (all-or-nothing)
     RuntimeCallbackAllowlist mixedInvalid = assertInvalidExtraRulesIgnored(
@@ -918,34 +982,498 @@ public class RuntimeCallbackAllowlistTest {
     }
 
     // Legitimate non-forbidden appfabric path in extra.rules is still accepted.
-    CConfiguration validAppFabricConf = CConfiguration.create();
-    validAppFabricConf.set(Constants.RuntimeMonitor.RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES,
-        "[{\"service\":\"appfabric\",\"methods\":[\"GET\"],"
-            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/apps/{app}/custom\","
-            + "\"namespaceRule\":\"RUN\",\"applicationRule\":\"RUN\"}]");
-    RuntimeCallbackAllowlist validAllowlist = new RuntimeCallbackAllowlist(validAppFabricConf);
+    String validRules = "[{\"service\":\"appfabric\",\"methods\":[\"GET\"],"
+        + "\"pathTemplate\":\"/v3/namespaces/{namespace}/apps/{app}/custom\","
+        + "\"namespaceRule\":\"RUN\",\"applicationRule\":\"RUN\"}]";
+    RuntimeCallbackAllowlist validAllowlist = new RuntimeCallbackAllowlist(
+        CConfiguration.create(), () -> validRules, Ticker.systemTicker(),
+        Mockito.mock(Logger.class));
     Assert.assertTrue(validAllowlist.match("/v3/namespaces/runns/apps/myApp/custom",
         Constants.Service.APP_FABRIC_HTTP, "GET", tokenRunId, null).isAllowed());
     Assert.assertFalse(validAllowlist.match("/v3/namespaces/otherns/apps/myApp/custom",
         Constants.Service.APP_FABRIC_HTTP, "GET", tokenRunId, null).isAllowed());
   }
 
+  @Test
+  public void testExtraRulesCannotSkipRunScopingOrWeakenBundledGuards() {
+    // 1. Secret rule dropping both namespaceRule and scopeKind is rejected
+    String unrestrictedSecretRule = "[{\"service\":\"secure.store.service\",\"methods\":[\"GET\"],"
+        + "\"pathTemplate\":\"/v3/namespaces/{namespace}/securekeys/{name}\","
+        + "\"namespaceRule\":\"NONE\",\"scopeKind\":\"NONE\"}]";
+    RuntimeCallbackAllowlist coldRejected = assertInvalidExtraRulesIgnored(
+        unrestrictedSecretRule, "captures {namespace} and cannot use namespaceRule=NONE");
+    RuntimeScopes strictScopes = new RuntimeScopes(
+        Collections.emptySet(), Collections.emptySet(),
+        Collections.singleton("allowed-secret"), false);
+    RuntimeCallbackAllowlist.MatchResult coldSecret = coldRejected.match(
+        "/v3/namespaces/runns/securekeys/other-secret",
+        Constants.Service.SECURE_STORE_SERVICE, "GET", tokenRunId, strictScopes);
+    Assert.assertFalse(coldSecret.isAllowed());
+    Assert.assertTrue(coldSecret.isAllowlistUnavailable());
+
+    // After a valid initial load ([]), a rejected reload keeps bundled enforcement active
+    RuntimeCallbackAllowlist postLoadRejected = loadEmptyThenRejectReload(unrestrictedSecretRule);
+    RuntimeCallbackAllowlist.MatchResult postLoadSecret = postLoadRejected.match(
+        "/v3/namespaces/runns/securekeys/other-secret",
+        Constants.Service.SECURE_STORE_SERVICE, "GET", tokenRunId, strictScopes);
+    Assert.assertFalse(postLoadSecret.isAllowed());
+    Assert.assertFalse(postLoadSecret.isAllowlistUnavailable());
+    Assert.assertEquals(RuntimeValidationFailure.SECRET, postLoadSecret.getFailure());
+
+    // 2. {namespace} with namespaceRule=NONE rejected; with RUN accepted
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"custom.service\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/items\","
+            + "\"namespaceRule\":\"NONE\"}]",
+        "captures {namespace} and cannot use namespaceRule=NONE");
+    String validNsRule = "[{\"service\":\"custom.service\",\"methods\":[\"GET\"],"
+        + "\"pathTemplate\":\"/v3/namespaces/{namespace}/items\","
+        + "\"namespaceRule\":\"RUN\"}]";
+    RuntimeCallbackAllowlist withValidNs = new RuntimeCallbackAllowlist(
+        CConfiguration.create(), () -> validNsRule, Ticker.systemTicker(),
+        Mockito.mock(Logger.class));
+    Assert.assertTrue(withValidNs.match("/v3/namespaces/runns/items",
+        "custom.service", "GET", tokenRunId, null).isAllowed());
+
+    // 3. {app} with applicationRule=NONE rejected; with RUN accepted
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"custom.service\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/apps/{app}/custom\","
+            + "\"namespaceRule\":\"RUN\",\"applicationRule\":\"NONE\"}]",
+        "captures {app} and cannot use applicationRule=NONE");
+    String validAppRule = "[{\"service\":\"custom.service\",\"methods\":[\"GET\"],"
+        + "\"pathTemplate\":\"/v3/namespaces/{namespace}/apps/{app}/custom\","
+        + "\"namespaceRule\":\"RUN\",\"applicationRule\":\"RUN\"}]";
+    RuntimeCallbackAllowlist withValidApp = new RuntimeCallbackAllowlist(
+        CConfiguration.create(), () -> validAppRule, Ticker.systemTicker(),
+        Mockito.mock(Logger.class));
+    Assert.assertTrue(withValidApp.match("/v3/namespaces/runns/apps/myApp/custom",
+        "custom.service", "GET", tokenRunId, null).isAllowed());
+
+    // 4. Overlap with every guarded bundled rule (literal last segment and capture variants)
+    //    4a. Secret (literal and capture)
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"secure.store.service\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/securekeys/shared-key\","
+            + "\"namespaceRule\":\"RUN\",\"scopeKind\":\"NONE\"}]",
+        "overlaps restricted bundled rule");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"secure.store.service\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/securekeys/{key}\","
+            + "\"namespaceRule\":\"RUN\",\"scopeKind\":\"NONE\"}]",
+        "overlaps restricted bundled rule");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"secure.store.service\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/{resource}/{name}\","
+            + "\"namespaceRule\":\"RUN\",\"scopeKind\":\"NONE\"}]",
+        "overlaps restricted bundled rule");
+    //    4b. Secret metadata (literal and capture)
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"secure.store.service\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/securekeys/shared-key/metadata\","
+            + "\"namespaceRule\":\"RUN\",\"scopeKind\":\"NONE\"}]",
+        "overlaps restricted bundled rule");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"secure.store.service\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/securekeys/{key}/metadata\","
+            + "\"namespaceRule\":\"RUN\",\"scopeKind\":\"NONE\"}]",
+        "overlaps restricted bundled rule");
+    //    4c. Connection (literal and capture)
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"" + STUDIO_SERVICE + "\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/system/apps/pipeline/services/studio/methods/"
+            + "v1/contexts/{namespace}/connections/shared-conn\","
+            + "\"namespaceRule\":\"RUN\",\"scopeKind\":\"NONE\"}]",
+        "overlaps restricted bundled rule");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"" + STUDIO_SERVICE + "\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/system/apps/pipeline/services/studio/methods/"
+            + "v1/contexts/{namespace}/connections/{conn}\","
+            + "\"namespaceRule\":\"RUN\",\"scopeKind\":\"NONE\"}]",
+        "overlaps restricted bundled rule");
+    //    4d. OAuth (literal and capture)
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"" + STUDIO_SERVICE + "\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/system/apps/pipeline/services/studio/methods/"
+            + "v1/oauth/provider/github/credential/shared-cred\","
+            + "\"scopeKind\":\"NONE\"}]",
+        "overlaps restricted bundled rule");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"" + STUDIO_SERVICE + "\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/system/apps/pipeline/services/studio/methods/"
+            + "v1/oauth/provider/{provider}/credential/{cred}\","
+            + "\"scopeKind\":\"NONE\"}]",
+        "overlaps restricted bundled rule");
+    //    4e. Dataset PUT (literal and capture, including multi-method overlap)
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"dataset.service\",\"methods\":[\"PUT\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/data/datasets/special-table\","
+            + "\"namespaceRule\":\"RUN\",\"bodyRule\":\"NONE\"}]",
+        "overlaps restricted bundled rule");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"dataset.service\",\"methods\":[\"POST\",\"PUT\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/data/datasets/{ds}\","
+            + "\"namespaceRule\":\"RUN\",\"bodyRule\":\"NONE\"}]",
+        "overlaps restricted bundled rule");
+    //    4f. Dataset DELETE (literal and capture)
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"dataset.service\",\"methods\":[\"DELETE\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/data/datasets/special-table\","
+            + "\"namespaceRule\":\"RUN\",\"bodyRule\":\"NONE\"}]",
+        "overlaps restricted bundled rule");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"dataset.service\",\"methods\":[\"DELETE\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/data/datasets/{ds}\","
+            + "\"namespaceRule\":\"RUN\",\"bodyRule\":\"NONE\"}]",
+        "overlaps restricted bundled rule");
+
+    // 5. Overlapping rules with matching scopeKind/bodyRule are rejected; non-overlapping
+    //    paths on the same service and disjoint HTTP methods remain accepted
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"secure.store.service\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/securekeys/{name}\","
+            + "\"namespaceRule\":\"RUN\",\"scopeKind\":\"SECRET\"}]",
+        "overlaps restricted bundled rule");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"dataset.service\",\"methods\":[\"PUT\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/data/datasets/{name}\","
+            + "\"namespaceRule\":\"RUN\",\"bodyRule\":\"DATASET_PUT\"}]",
+        "overlaps restricted bundled rule");
+
+    String acceptedRules = "["
+        + "{\"service\":\"secure.store.service\",\"methods\":[\"GET\"],"
+        + "\"pathTemplate\":\"/v3/namespaces/{namespace}/securekeys\","
+        + "\"namespaceRule\":\"RUN\"},"
+        + "{\"service\":\"secure.store.service\",\"methods\":[\"GET\"],"
+        + "\"pathTemplate\":\"/v3/namespaces/{namespace}/other/{name}\","
+        + "\"namespaceRule\":\"RUN\"},"
+        + "{\"service\":\"dataset.service\",\"methods\":[\"POST\"],"
+        + "\"pathTemplate\":\"/v3/namespaces/{namespace}/data/datasets/{name}\","
+        + "\"namespaceRule\":\"RUN\"}"
+        + "]";
+    Logger acceptedLogger = Mockito.mock(Logger.class);
+    RuntimeCallbackAllowlist accepted = new RuntimeCallbackAllowlist(
+        CConfiguration.create(), () -> acceptedRules, Ticker.systemTicker(), acceptedLogger);
+    Assert.assertTrue(accepted.match("/v3/namespaces/runns/securekeys",
+        Constants.Service.SECURE_STORE_SERVICE, "GET", tokenRunId, strictScopes).isAllowed());
+    Assert.assertTrue(accepted.match("/v3/namespaces/runns/other/k",
+        Constants.Service.SECURE_STORE_SERVICE, "GET", tokenRunId, strictScopes).isAllowed());
+    Assert.assertTrue(accepted.match("/v3/namespaces/runns/data/datasets/myTable",
+        Constants.Service.DATASET_MANAGER, "POST", tokenRunId, null).isAllowed());
+    Mockito.verify(acceptedLogger, Mockito.never()).error(
+        Mockito.anyString(), Mockito.any(), Mockito.any(Throwable.class));
+  }
+
+  @Test
+  public void testExtraRulesCloseAliasVersionedAndStructuralBypassGaps() {
+    // 1. Bypass shapes rejected (asserting exact first-matching check per validation order)
+    //    Alias service (appfabric -> securekeys)
+    String aliasSecretRule = "[{\"service\":\"appfabric\",\"methods\":[\"GET\"],"
+        + "\"pathTemplate\":\"/v3/namespaces/{namespace}/securekeys/{name}\","
+        + "\"namespaceRule\":\"RUN\"}]";
+    assertInvalidExtraRulesIgnored(aliasSecretRule,
+        "overlaps restricted bundled rule '/v3/namespaces/{namespace}/securekeys/{name}'");
+
+    //    Versioned user-service path on studio connection
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"" + STUDIO_SERVICE + "\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/system/apps/pipeline/versions/{version}/"
+            + "services/studio/methods/v1/contexts/{namespace}/connections/{connection}\","
+            + "\"namespaceRule\":\"RUN\"}]",
+        "overlaps restricted bundled rule");
+
+    //    Protected App-Fabric path via alias service secure.store.service
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"secure.store.service\",\"methods\":[\"POST\"],"
+            + "\"pathTemplate\":\"/v1/execute/grant\"}]",
+        "targets forbidden appfabric path '/v1/execute/grant' via alias service");
+
+    //    Same guard with renamed namespace capture -> caught first by structural capture naming
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"secure.store.service\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/{ns}/securekeys/{name}\","
+            + "\"scopeKind\":\"SECRET\"}]",
+        "captures '{ns}' after 'namespaces' and must name it '{namespace}'");
+
+    //    Same guard with widened namespace scoping -> caught by restricted bundled-rule overlap
+    String widenedSecretRule = "[{\"service\":\"secure.store.service\",\"methods\":[\"GET\"],"
+        + "\"pathTemplate\":\"/v3/namespaces/{namespace}/securekeys/{name}\","
+        + "\"namespaceRule\":\"RUN_OR_SYSTEM\",\"scopeKind\":\"SECRET\"}]";
+    assertInvalidExtraRulesIgnored(widenedSecretRule, "overlaps restricted bundled rule");
+
+    //    Renamed captures on namespace- and app-scoped bundled states rule -> structural check
+    String renamedStatesRule = "[{\"service\":\"appfabric\","
+        + "\"methods\":[\"GET\",\"PUT\",\"DELETE\"],"
+        + "\"pathTemplate\":\"/v3Internal/namespaces/{namespace-id}/apps/{app-id}/"
+        + "states/{key}\"}]";
+    assertInvalidExtraRulesIgnored(renamedStatesRule,
+        "captures '{namespace-id}' after 'namespaces' and must name it '{namespace}'");
+
+    //    Capture in keyword position -> caught by restricted bundled-rule overlap
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"appfabric\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/{a}/{nsid}\"}]",
+        "overlaps restricted bundled rule '/v3/namespaces/{namespace}'");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"" + DELTA_ASSESSOR_SERVICE + "\","
+            + "\"methods\":[\"GET\",\"PUT\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/system/apps/delta/services/assessor/methods/"
+            + "v1/{c}/{nsid}/{a}/{appid}/generations/{generation}/instances/{instance}/offset\"}]",
+        "overlaps restricted bundled rule");
+
+    // 2. Alias checks in both directions
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"appfabric\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/securekeys/{name}/metadata\","
+            + "\"namespaceRule\":\"RUN\"}]",
+        "overlaps restricted bundled rule '/v3/namespaces/{namespace}/securekeys/{name}/metadata'");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"secure.store.service\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3Internal/location/anything\"}]",
+        "targets forbidden appfabric path '/v3Internal/location/anything' via alias service");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"secure.store.service\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3Internal/previews/p1\"}]",
+        "targets forbidden appfabric path '/v3Internal/previews/p1' via alias service");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"secure.store.service\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3Internal/namespaces/{namespace}/apps/{app}/states/{key}\","
+            + "\"namespaceRule\":\"RUN\",\"applicationRule\":\"RUN\"}]",
+        "overlaps restricted bundled rule '/v3Internal/namespaces/{namespace}/apps/{app}/"
+            + "states/{key}'");
+
+    // 3. Versioned user-service paths (literal version, capture version, capture in versions pos)
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"" + STUDIO_SERVICE + "\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/system/apps/pipeline/versions/1.0/"
+            + "services/studio/methods/v1/contexts/{namespace}/connections/{connection}\","
+            + "\"namespaceRule\":\"RUN\"}]",
+        "overlaps restricted bundled rule");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"" + STUDIO_SERVICE + "\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/system/apps/pipeline/{ver}/{version}/"
+            + "services/studio/methods/v1/contexts/{namespace}/connections/{connection}\","
+            + "\"namespaceRule\":\"RUN\"}]",
+        "overlaps restricted bundled rule");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"" + STUDIO_SERVICE + "\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/system/apps/pipeline/versions/1.0/"
+            + "services/studio/methods/v1/oauth/provider/{provider}/credential/{credential}\"}]",
+        "overlaps restricted bundled rule");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"" + STUDIO_SERVICE + "\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/system/apps/pipeline/{ver}/{version}/"
+            + "services/studio/methods/v1/oauth/provider/{provider}/credential/{credential}\"}]",
+        "overlaps restricted bundled rule");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"" + DELTA_ASSESSOR_SERVICE + "\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/system/apps/delta/versions/1.0/"
+            + "services/assessor/methods/v1/contexts/{namespace}/apps/{app}/"
+            + "generations/{generation}/instances/{instance}/offset\","
+            + "\"namespaceRule\":\"RUN\",\"applicationRule\":\"RUN\"}]",
+        "overlaps restricted bundled rule");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"" + DELTA_ASSESSOR_SERVICE + "\",\"methods\":[\"PUT\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/system/apps/delta/{ver}/{version}/"
+            + "services/assessor/methods/v1/contexts/{namespace}/apps/{app}/"
+            + "generations/{generation}/instances/{instance}/offset\","
+            + "\"namespaceRule\":\"RUN\",\"applicationRule\":\"RUN\"}]",
+        "overlaps restricted bundled rule");
+
+    // 4. Overlap rejected for all 7 namespace/app-only restricted bundled rules (the 6 guarded
+    //    rules are already covered above and in testExtraRulesCannotSkipRunScopingOrWeaken...)
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"appfabric\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3Internal/namespaces/{namespace}/artifacts/{artifact}/"
+            + "versions/{version}/download\",\"namespaceRule\":\"RUN_OR_SYSTEM\"}]",
+        "overlaps restricted bundled rule");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"appfabric\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/artifacts/{artifact}/"
+            + "versions/{version}/extensions/{type}/plugins/{plugin}\","
+            + "\"namespaceRule\":\"RUN_OR_SYSTEM\"}]",
+        "overlaps restricted bundled rule");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"appfabric\",\"methods\":[\"PUT\"],"
+            + "\"pathTemplate\":\"/v3Internal/namespaces/{namespace}/apps/{app}/states/{key}\","
+            + "\"namespaceRule\":\"RUN\",\"applicationRule\":\"RUN\"}]",
+        "overlaps restricted bundled rule");
+    //    Dropping app scoping on bundled states rule by renaming {app} -> structural check
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"appfabric\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3Internal/namespaces/{namespace}/apps/{app-id}/"
+            + "states/{key}\",\"namespaceRule\":\"RUN\"}]",
+        "captures '{app-id}' after 'apps' and must name it '{app}'");
+    //    Widening namespaceRule=RUN_OR_SYSTEM on /v3/namespaces/{namespace} -> overlap check
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"appfabric\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/{namespace}\","
+            + "\"namespaceRule\":\"RUN_OR_SYSTEM\"}]",
+        "overlaps restricted bundled rule '/v3/namespaces/{namespace}'");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"" + DELTA_ASSESSOR_SERVICE + "\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/system/apps/delta/services/assessor/methods/"
+            + "v1/contexts/{namespace}/apps/{app}/generations/{generation}/instances/{instance}/"
+            + "offset\",\"namespaceRule\":\"RUN\",\"applicationRule\":\"RUN\"}]",
+        "overlaps restricted bundled rule");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"" + DELTA_ASSESSOR_SERVICE + "\",\"methods\":[\"PUT\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/system/apps/delta/services/assessor/methods/"
+            + "v1/contexts/{namespace}/apps/{app}/generations/{generation}/instances/{instance}/"
+            + "states/{key}\",\"namespaceRule\":\"RUN\",\"applicationRule\":\"RUN\"}]",
+        "overlaps restricted bundled rule");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"dataset.service\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/data/datasets/{name}\","
+            + "\"namespaceRule\":\"RUN_OR_SYSTEM\"}]",
+        "overlaps restricted bundled rule");
+
+    // 5. Structural capture naming on new non-overlapping paths (including index-0 keyword)
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"custom.service\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/{ns}/items\"}]",
+        "captures '{ns}' after 'namespaces' and must name it '{namespace}'");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"custom.service\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/namespaces/{ns}/items\"}]",
+        "captures '{ns}' after 'namespaces' and must name it '{namespace}'");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"" + STUDIO_SERVICE + "\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/system/apps/pipeline/services/studio/methods/"
+            + "v1/contexts/{x}/custom\"}]",
+        "captures '{x}' after 'contexts' and must name it '{namespace}'");
+    assertInvalidExtraRulesIgnored(
+        "[{\"service\":\"custom.service\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/apps/{app-id}/custom\","
+            + "\"namespaceRule\":\"RUN\"}]",
+        "captures '{app-id}' after 'apps' and must name it '{app}'");
+
+    // 6. Still accepted: new non-overlapping paths on appfabric, secure.store.service, and svc.*,
+    //    same-length appfabric template with conflicting literal, restricted path with a disjoint
+    //    HTTP method, and overlap with the sole unrestricted bundled rule (dataprep config)
+    String acceptedNeighbours = "["
+        + "{\"service\":\"appfabric\",\"methods\":[\"GET\"],"
+        + "\"pathTemplate\":\"/v3/namespaces/{namespace}/apps/{app}/custom/{item}\","
+        + "\"namespaceRule\":\"RUN\",\"applicationRule\":\"RUN\"},"
+        + "{\"service\":\"appfabric\",\"methods\":[\"GET\"],"
+        + "\"pathTemplate\":\"/v3/custom/{item}\"},"
+        + "{\"service\":\"appfabric\",\"methods\":[\"POST\"],"
+        + "\"pathTemplate\":\"/v3Internal/namespaces/{namespace}/apps/{app}/states/{key}\","
+        + "\"namespaceRule\":\"RUN\",\"applicationRule\":\"RUN\"},"
+        + "{\"service\":\"secure.store.service\",\"methods\":[\"GET\"],"
+        + "\"pathTemplate\":\"/v3/namespaces/{namespace}/custom-keys/{item}\","
+        + "\"namespaceRule\":\"RUN\"},"
+        + "{\"service\":\"" + STUDIO_SERVICE + "\",\"methods\":[\"GET\"],"
+        + "\"pathTemplate\":\"/v3/namespaces/system/apps/pipeline/services/studio/methods/"
+        + "v1/contexts/{namespace}/custom/{id}\",\"namespaceRule\":\"RUN\"},"
+        + "{\"service\":\"" + DATAPREP_SERVICE + "\",\"methods\":[\"GET\"],"
+        + "\"pathTemplate\":\"" + DATAPREP_CONFIG_PATH + "\"}"
+        + "]";
+    Logger acceptedLogger = Mockito.mock(Logger.class);
+    RuntimeCallbackAllowlist accepted = new RuntimeCallbackAllowlist(
+        CConfiguration.create(), () -> acceptedNeighbours, Ticker.systemTicker(), acceptedLogger);
+    Assert.assertTrue(accepted.match("/v3/namespaces/runns/apps/myApp/custom/foo",
+        Constants.Service.APP_FABRIC_HTTP, "GET", tokenRunId, null).isAllowed());
+    Assert.assertTrue(accepted.match("/v3/custom/foo",
+        Constants.Service.APP_FABRIC_HTTP, "GET", tokenRunId, null).isAllowed());
+    Assert.assertTrue(accepted.match("/v3Internal/namespaces/runns/apps/myApp/states/k1",
+        Constants.Service.APP_FABRIC_HTTP, "POST", tokenRunId, null).isAllowed());
+    Assert.assertTrue(accepted.match("/v3/namespaces/runns/custom-keys/foo",
+        Constants.Service.SECURE_STORE_SERVICE, "GET", tokenRunId, null).isAllowed());
+    Assert.assertTrue(accepted.match(
+        "/v3/namespaces/system/apps/pipeline/services/studio/methods/v1/contexts/runns/custom/1",
+        STUDIO_SERVICE, "GET", tokenRunId, null).isAllowed());
+    Mockito.verify(acceptedLogger, Mockito.never()).error(
+        Mockito.anyString(), Mockito.any(), Mockito.any(Throwable.class));
+
+    // 7. After rejected reloads, bundled rules still enforce cross-ns secret, undeclared secret,
+    //    and cross-app states denials
+    RuntimeScopes strictScopes = new RuntimeScopes(
+        Collections.emptySet(), Collections.emptySet(), ImmutableSet.of("allowed-secret"), false);
+    RuntimeCallbackAllowlist afterAliasReject = loadEmptyThenRejectReload(aliasSecretRule);
+    RuntimeCallbackAllowlist.MatchResult crossNsSecret = afterAliasReject.match(
+        "/v3/namespaces/other/securekeys/allowed-secret",
+        Constants.Service.SECURE_STORE_SERVICE, "GET", tokenRunId, strictScopes);
+    Assert.assertFalse(crossNsSecret.isAllowed());
+    Assert.assertFalse(crossNsSecret.isAllowlistUnavailable());
+    Assert.assertEquals(RuntimeValidationFailure.API_NOT_ALLOWED, crossNsSecret.getFailure());
+
+    RuntimeCallbackAllowlist afterWidenedReject = loadEmptyThenRejectReload(widenedSecretRule);
+    RuntimeCallbackAllowlist.MatchResult undeclaredSecret = afterWidenedReject.match(
+        "/v3/namespaces/runns/securekeys/other-secret",
+        Constants.Service.SECURE_STORE_SERVICE, "GET", tokenRunId, strictScopes);
+    Assert.assertFalse(undeclaredSecret.isAllowed());
+    Assert.assertFalse(undeclaredSecret.isAllowlistUnavailable());
+    Assert.assertEquals(RuntimeValidationFailure.SECRET, undeclaredSecret.getFailure());
+
+    RuntimeCallbackAllowlist afterRenamedReject = loadEmptyThenRejectReload(renamedStatesRule);
+    RuntimeCallbackAllowlist.MatchResult crossAppStates = afterRenamedReject.match(
+        "/v3Internal/namespaces/runns/apps/otherApp/states/k1",
+        Constants.Service.APP_FABRIC_HTTP, "GET", tokenRunId, null);
+    Assert.assertFalse(crossAppStates.isAllowed());
+    Assert.assertFalse(crossAppStates.isAllowlistUnavailable());
+    Assert.assertEquals(RuntimeValidationFailure.API_NOT_ALLOWED, crossAppStates.getFailure());
+  }
+
+  private RuntimeCallbackAllowlist loadEmptyThenRejectReload(String rejectedExtraRulesJson) {
+    long[] nowNanos = {0L};
+    Ticker ticker = new Ticker() {
+      @Override
+      public long read() {
+        return nowNanos[0];
+      }
+    };
+    AtomicReference<String> response = new AtomicReference<>("[]");
+    Logger logger = Mockito.mock(Logger.class);
+    RuntimeCallbackAllowlist loaded = new RuntimeCallbackAllowlist(
+        CConfiguration.create(), response::get, ticker, logger);
+    // Initial load succeeds with [] (non-bundled path triggers extra-rules load)
+    RuntimeCallbackAllowlist.MatchResult initial =
+        loaded.match("/v3/ping", "svc", "GET", tokenRunId, null);
+    Assert.assertFalse(initial.isAllowed());
+    Assert.assertFalse(initial.isAllowlistUnavailable());
+    Assert.assertEquals(RuntimeValidationFailure.API_NOT_ALLOWED, initial.getFailure());
+    // Trigger synchronous reload past HARD_MAX_AGE_MS with rejected payload
+    response.set(rejectedExtraRulesJson);
+    nowNanos[0] = TimeUnit.MILLISECONDS.toNanos(RuntimeCallbackAllowlist.HARD_MAX_AGE_MS);
+    RuntimeCallbackAllowlist.MatchResult reloaded =
+        loaded.match("/v3/ping", "svc", "GET", tokenRunId, null);
+    Assert.assertFalse(reloaded.isAllowed());
+    Assert.assertFalse(reloaded.isAllowlistUnavailable());
+    Assert.assertEquals(RuntimeValidationFailure.API_NOT_ALLOWED, reloaded.getFailure());
+    Mockito.verify(logger, Mockito.times(1)).error(
+        Mockito.anyString(),
+        Mockito.eq(RuntimeCallbackAllowlist.EXTRA_RULES_SOURCE),
+        Mockito.any(IllegalArgumentException.class));
+    return loaded;
+  }
+
   private RuntimeCallbackAllowlist assertInvalidExtraRulesIgnored(String extraRulesJson,
       String expectedMessageSubstring) {
-    CConfiguration badConf = CConfiguration.create();
-    badConf.set(Constants.RuntimeMonitor.RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES, extraRulesJson);
     Logger errorLogger = Mockito.mock(Logger.class);
-    RuntimeCallbackAllowlist loaded = new RuntimeCallbackAllowlist(badConf, errorLogger);
+    Ticker fixedTicker = new Ticker() {
+      @Override
+      public long read() {
+        return 0L;
+      }
+    };
+    RuntimeCallbackAllowlist loaded = new RuntimeCallbackAllowlist(
+        CConfiguration.create(), () -> extraRulesJson, fixedTicker, errorLogger);
 
-    // Non-bundled path is denied while bundled rules remain active
-    Assert.assertFalse(loaded.match("/v3/ping", "svc", "GET", tokenRunId, null).isAllowed());
+    // Non-bundled path reports allowlistUnavailable on cold-start parse failure while bundled
+    // rules remain active
+    RuntimeCallbackAllowlist.MatchResult nonBundled =
+        loaded.match("/v3/ping", "svc", "GET", tokenRunId, null);
+    Assert.assertFalse(nonBundled.isAllowed());
+    Assert.assertTrue(nonBundled.isAllowlistUnavailable());
+    Assert.assertNull(nonBundled.getFailure());
     Assert.assertTrue(loaded.match("/v3/namespaces/runns/securekeys/k",
         Constants.Service.SECURE_STORE_SERVICE, "GET", tokenRunId, null).isAllowed());
 
     ArgumentCaptor<Throwable> thrownCaptor = ArgumentCaptor.forClass(Throwable.class);
     Mockito.verify(errorLogger, Mockito.times(1)).error(
         Mockito.anyString(),
-        Mockito.eq(Constants.RuntimeMonitor.RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES),
+        Mockito.eq(RuntimeCallbackAllowlist.EXTRA_RULES_SOURCE),
         thrownCaptor.capture());
     Mockito.verifyNoMoreInteractions(errorLogger);
 
@@ -1111,27 +1639,33 @@ public class RuntimeCallbackAllowlistTest {
     Assert.assertTrue(nullScopesSecret.isAllowed());
     Assert.assertNull(nullScopesSecret.getAdmission());
 
-    // 6. Extra rule with explicit scopeKind=NONE overrides both denied and dynamic-admitted
-    //    bundled SECRET checks for a specific secret
-    CConfiguration extraConf = CConfiguration.create();
-    extraConf.set(Constants.RuntimeMonitor.RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES,
-        "[{\"service\":\"secure.store.service\",\"methods\":[\"GET\"],"
-            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/securekeys/shared-key\","
-            + "\"namespaceRule\":\"RUN\",\"scopeKind\":\"NONE\"}]");
-    RuntimeCallbackAllowlist withExtra = new RuntimeCallbackAllowlist(extraConf);
-    RuntimeCallbackAllowlist.MatchResult extraAllowed = withExtra.match(
+    // 6. Extra rule with scopeKind=NONE cannot weaken bundled SECRET checks for a specific secret
+    String extraSecretRule = "[{\"service\":\"secure.store.service\",\"methods\":[\"GET\"],"
+        + "\"pathTemplate\":\"/v3/namespaces/{namespace}/securekeys/shared-key\","
+        + "\"namespaceRule\":\"RUN\",\"scopeKind\":\"NONE\"}]";
+    RuntimeCallbackAllowlist coldRejected = assertInvalidExtraRulesIgnored(
+        extraSecretRule, "overlaps restricted bundled rule");
+    RuntimeCallbackAllowlist.MatchResult coldDenied = coldRejected.match(
         "/v3/namespaces/runns/securekeys/shared-key",
         Constants.Service.SECURE_STORE_SERVICE, "GET", tokenRunId, strictScopes);
-    Assert.assertTrue(extraAllowed.isAllowed());
-    Assert.assertNull(extraAllowed.getAdmission());
+    Assert.assertFalse(coldDenied.isAllowed());
+    Assert.assertTrue(coldDenied.isAllowlistUnavailable());
 
-    RuntimeCallbackAllowlist.MatchResult extraOverridesDynamic = withExtra.match(
+    RuntimeCallbackAllowlist postLoadRejected = loadEmptyThenRejectReload(extraSecretRule);
+    RuntimeCallbackAllowlist.MatchResult strictStillDenied = postLoadRejected.match(
+        "/v3/namespaces/runns/securekeys/shared-key",
+        Constants.Service.SECURE_STORE_SERVICE, "GET", tokenRunId, strictScopes);
+    Assert.assertFalse(strictStillDenied.isAllowed());
+    Assert.assertFalse(strictStillDenied.isAllowlistUnavailable());
+    Assert.assertEquals(RuntimeValidationFailure.SECRET, strictStillDenied.getFailure());
+
+    RuntimeCallbackAllowlist.MatchResult sharedStillDynamic = postLoadRejected.match(
         "/v3/namespaces/runns/securekeys/shared-key",
         Constants.Service.SECURE_STORE_SERVICE, "GET", tokenRunId, dynamicScopes);
-    Assert.assertTrue(extraOverridesDynamic.isAllowed());
-    Assert.assertNull(extraOverridesDynamic.getAdmission());
+    Assert.assertTrue(sharedStillDynamic.isAllowed());
+    Assert.assertEquals(RuntimeScopeAdmission.DYNAMIC_SECRET, sharedStillDynamic.getAdmission());
 
-    RuntimeCallbackAllowlist.MatchResult otherStillDynamic = withExtra.match(
+    RuntimeCallbackAllowlist.MatchResult otherStillDynamic = postLoadRejected.match(
         "/v3/namespaces/runns/securekeys/other-key",
         Constants.Service.SECURE_STORE_SERVICE, "GET", tokenRunId, dynamicScopes);
     Assert.assertTrue(otherStillDynamic.isAllowed());
