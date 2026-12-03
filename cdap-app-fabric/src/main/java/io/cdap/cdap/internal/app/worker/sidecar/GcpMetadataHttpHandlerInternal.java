@@ -38,6 +38,7 @@ import io.cdap.cdap.internal.namespace.credential.RemoteNamespaceCredentialProvi
 import io.cdap.cdap.proto.BasicThrowable;
 import io.cdap.cdap.proto.codec.BasicThrowableCodec;
 import io.cdap.cdap.proto.credential.NamespaceCredentialProvider;
+import io.cdap.cdap.proto.credential.CredentialProvisioningException;
 import io.cdap.cdap.proto.credential.NotFoundException;
 import io.cdap.cdap.proto.credential.ProvisionedCredential;
 import io.cdap.cdap.proto.security.Credential;
@@ -53,6 +54,7 @@ import java.io.IOException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Objects;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
@@ -80,6 +82,7 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
   private static final Duration TOKEN_REFRESH_BUFFER = Duration.ofMinutes(5);
   private final CConfiguration cConf;
   private final Clock clock;
+  private final RemoteClientFactory remoteClientFactory;
   private final NamespaceCredentialProvider credentialProvider;
   private final RemoteAuthenticator remoteAuthenticator;
   private final GcpWorkloadIdentityInternalAuthenticator gcpWorkloadIdentityInternalAuthenticator;
@@ -104,6 +107,7 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
       RemoteAuthenticator remoteAuthenticator, Clock clock) {
     this.cConf = cConf;
     this.clock = clock;
+    this.remoteClientFactory = remoteClientFactory;
     this.remoteAuthenticator = remoteAuthenticator;
     this.gcpWorkloadIdentityInternalAuthenticator =
         new GcpWorkloadIdentityInternalAuthenticator(gcpMetadataTaskContext);
@@ -302,14 +306,40 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
   @PUT
   @Path("/set-context")
   public void setContext(FullHttpRequest request, HttpResponder responder)
-      throws BadRequestException, ForbiddenException {
+      throws Exception {
     requireMetadataFlavorHeader(request);
     GcpMetadataTaskContext context = getGcpMetadataTaskContext(request);
+    GcpMetadataTaskContext current = this.gcpMetadataTaskContext;
+    if (current != null && !Objects.equals(current.getUserId(), context.getUserId())) {
+      verifyUserAccess(context);
+    }
     this.gcpWorkloadIdentityInternalAuthenticator.setGcpMetadataTaskContext(context);
     this.gcpMetadataTaskContext = context;
     responder.sendJson(HttpResponseStatus.OK,
         String.format("Context was set successfully with namespace '%s'.",
             context.getNamespace()));
+  }
+
+  /**
+   * Verifies that a different user joining an active context can provision a credential for the
+   * namespace before overwriting the shared context. Uses a separate authenticator so concurrent
+   * token requests under the previous user are unaffected while the check runs or if it fails.
+   */
+  private void verifyUserAccess(GcpMetadataTaskContext joining)
+      throws CredentialProvisioningException, IOException {
+    ProvisionedCredentialCacheKey key = new ProvisionedCredentialCacheKey(joining, null);
+    CachedToken cached = credentialLoadingCache.getIfPresent(key);
+    if (cached != null && !cached.isExpired(clock.instant())) {
+      return;
+    }
+    NamespaceCredentialProvider provider = new RemoteNamespaceCredentialProvider(
+        remoteClientFactory, new GcpWorkloadIdentityInternalAuthenticator(joining));
+    try {
+      ProvisionedCredential provisioned = provider.provision(joining.getNamespace(), null);
+      credentialLoadingCache.put(key, convert(provisioned));
+    } catch (NotFoundException e) {
+      // Namespace has no service account (fallback mode); switching context is allowed.
+    }
   }
 
   /**

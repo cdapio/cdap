@@ -42,6 +42,7 @@ import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.proto.security.GcpMetadataTaskContext;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authenticator.RemoteAuthenticator;
+import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.common.http.HttpMethod;
 import io.cdap.common.http.HttpRequest;
 import io.cdap.common.http.HttpRequests;
@@ -785,6 +786,82 @@ public class GcpMetadataHttpHandlerInternalTest {
     }
   }
 
+  @Test
+  public void testSetContextDifferentUserDeniedKeepsPreviousContext() throws Exception {
+    FakeAppFabric appFabric = new FakeAppFabric();
+    appFabric.issue("token-alice", START.plus(Duration.ofMinutes(60)));
+    appFabric.respond(FakeAppFabric.forbidden());
+    NettyHttpService service = startHandler(appFabric, new NoOpRemoteAuthenticator(),
+        new MutableClock(START));
+    try {
+      setContext(service, "alice", "alice-token");
+      assertToken(service, "token-alice", 3600);
+
+      HttpResponse response = setContextResponse(service, "test", "bob", "bob-token");
+      Assert.assertEquals(403, response.getResponseCode());
+      Assert.assertEquals("Bearer bob-token",
+          appFabric.lastAuthHeaders.get(Constants.Security.Headers.RUNTIME_TOKEN));
+
+      // Alice's context and cached token were never overwritten.
+      assertToken(service, "token-alice", 3600);
+      Assert.assertEquals(2, appFabric.provisionCount.get());
+    } finally {
+      service.stop();
+    }
+  }
+
+  @Test
+  public void testSetContextDifferentUserOnFallbackNamespaceSucceeds() throws Exception {
+    FakeAppFabric appFabric = new FakeAppFabric();
+    // No queued responses -> App Fabric returns 404 (no namespace service account).
+    Credential fallback = new Credential("default-token", Credential.CredentialType.EXTERNAL_BEARER,
+        START.plus(Duration.ofMinutes(60)).getEpochSecond());
+    NettyHttpService service = startHandler(appFabric, new FixedRemoteAuthenticator(fallback),
+        new MutableClock(START));
+    try {
+      setContext(service, "alice", "alice-token");
+      assertToken(service, "default-token", 3600);
+
+      // Bob switching on a fallback namespace is allowed even though provision returns 404.
+      setContext(service, "bob", "bob-token");
+      assertToken(service, "default-token", 3600);
+    } finally {
+      service.stop();
+    }
+  }
+
+  @Test
+  public void testSetContextDifferentUserDoesNotAffectConcurrentTokenFetch() throws Exception {
+    FakeAppFabric appFabric = new FakeAppFabric();
+    appFabric.issue("token-alice", START.plus(Duration.ofMinutes(60)));
+    CountDownLatch entered = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    appFabric.respond(FakeAppFabric.blockingResponse(entered, release, FakeAppFabric.forbidden()));
+    NettyHttpService service = startHandler(appFabric, new NoOpRemoteAuthenticator(),
+        new MutableClock(START));
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try {
+      setContext(service, "alice", "alice-token");
+      assertToken(service, "token-alice", 3600);
+
+      final Future<HttpResponse> bobSwitch = executor.submit(
+          () -> setContextResponse(service, "test", "bob", "bob-token"));
+      Assert.assertTrue("Bob's verification should reach App Fabric",
+          entered.await(5, TimeUnit.SECONDS));
+
+      // While Bob's check is in flight, Alice's token requests still see Alice's context.
+      assertToken(service, "token-alice", 3600);
+
+      release.countDown();
+      Assert.assertEquals(403, bobSwitch.get(5, TimeUnit.SECONDS).getResponseCode());
+      assertToken(service, "token-alice", 3600);
+    } finally {
+      release.countDown();
+      executor.shutdownNow();
+      service.stop();
+    }
+  }
+
   private static CConfiguration createCConf() throws Exception {
     CConfiguration cConf = CConfiguration.create();
     cConf.set(Constants.CFG_LOCAL_DATA_DIR, TEMP_FOLDER.newFolder().getAbsolutePath());
@@ -830,14 +907,19 @@ public class GcpMetadataHttpHandlerInternalTest {
 
   private static void setContext(NettyHttpService service, String namespace,
       @Nullable String userId, @Nullable String userToken) throws Exception {
+    Assert.assertEquals(200,
+        setContextResponse(service, namespace, userId, userToken).getResponseCode());
+  }
+
+  private static HttpResponse setContextResponse(NettyHttpService service, String namespace,
+      @Nullable String userId, @Nullable String userToken) throws Exception {
     Credential credential = userToken == null
         ? null : new Credential(userToken, Credential.CredentialType.EXTERNAL_BEARER);
     GcpMetadataTaskContext context =
         new GcpMetadataTaskContext(namespace, userId, "0.0.0.0", credential);
-    HttpResponse response = HttpRequests.execute(
+    return HttpRequests.execute(
         withMetadataFlavor(HttpRequest.put(new URL(baseUrl(service) + "/set-context")))
             .withBody(GSON.toJson(context, GcpMetadataTaskContext.class)).build());
-    Assert.assertEquals(200, response.getResponseCode());
   }
 
   private static void clearContext(NettyHttpService service) throws Exception {
@@ -885,8 +967,6 @@ public class GcpMetadataHttpHandlerInternalTest {
     private final Queue<Supplier<HttpResponse>> responses = new ConcurrentLinkedQueue<>();
     private final AtomicInteger provisionCount = new AtomicInteger();
     private volatile Map<String, String> lastAuthHeaders = new HashMap<>();
-    private volatile InternalAuthenticator internalAuthenticator;
-
     /**
      * Queues a successful response carrying the given token.
      */
@@ -902,34 +982,40 @@ public class GcpMetadataHttpHandlerInternalTest {
     }
 
     RemoteClientFactory remoteClientFactory() throws Exception {
-      RemoteClient remoteClient = Mockito.mock(RemoteClient.class);
-      Mockito.when(remoteClient.requestBuilder(ArgumentMatchers.any(HttpMethod.class),
-              ArgumentMatchers.anyString()))
-          .thenAnswer(invocation -> HttpRequest.get(
-              new URL("http://app-fabric/" + invocation.getArgument(1))));
-      Mockito.when(remoteClient.execute(ArgumentMatchers.any(HttpRequest.class),
-              ArgumentMatchers.any()))
-          .thenAnswer(invocation -> provision());
-
       RemoteClientFactory remoteClientFactory = Mockito.mock(RemoteClientFactory.class);
       Mockito.when(remoteClientFactory.createRemoteClient(ArgumentMatchers.anyString(),
               ArgumentMatchers.any(), ArgumentMatchers.anyString(), ArgumentMatchers.any()))
           .thenAnswer(invocation -> {
-            internalAuthenticator = invocation.getArgument(3);
+            InternalAuthenticator auth = invocation.getArgument(3);
+            RemoteClient remoteClient = Mockito.mock(RemoteClient.class);
+            Mockito.when(remoteClient.requestBuilder(ArgumentMatchers.any(HttpMethod.class),
+                    ArgumentMatchers.anyString()))
+                .thenAnswer(req -> HttpRequest.get(
+                    new URL("http://app-fabric/" + req.getArgument(1))));
+            Mockito.when(remoteClient.execute(ArgumentMatchers.any(HttpRequest.class),
+                    ArgumentMatchers.any()))
+                .thenAnswer(req -> provision(auth));
             return remoteClient;
           });
       return remoteClientFactory;
     }
 
-    private HttpResponse provision() {
+    private HttpResponse provision(@Nullable InternalAuthenticator auth) {
       provisionCount.incrementAndGet();
       Map<String, String> authHeaders = new HashMap<>();
-      if (internalAuthenticator != null) {
-        internalAuthenticator.applyInternalAuthenticationHeaders(authHeaders::put);
+      if (auth != null) {
+        auth.applyInternalAuthenticationHeaders(authHeaders::put);
       }
       lastAuthHeaders = authHeaders;
       Supplier<HttpResponse> response = responses.poll();
       return response == null ? response(404) : response.get();
+    }
+
+    // Mirrors RemoteClient, which throws UnauthorizedException for a 403 response.
+    static Supplier<HttpResponse> forbidden() {
+      return () -> {
+        throw new UnauthorizedException("User is not authorized to provision credentials");
+      };
     }
 
     // Mirrors RemoteClient, which throws for a 500 response instead of returning it.
