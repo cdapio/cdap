@@ -50,15 +50,12 @@ public final class GcpMetadataTaskContextUtil {
   // The sidecar metadata server rejects requests without this header.
   private static final String METADATA_FLAVOR_HEADER_KEY = "Metadata-Flavor";
   private static final String METADATA_FLAVOR_HEADER_VALUE = "Google";
-  // Served by GcpMetadataHttpHandlerInternal in the sidecar, the same path GCE clients call.
-  private static final String SIDECAR_TOKEN_PATH =
-      "/computeMetadata/v1/instance/service-accounts/default/token";
   // Bounded timeouts prevent a hung sidecar or App Fabric call from stalling task admission or
-  // cleanup indefinitely.
-  private static final HttpRequestConfig SIDECAR_HTTP_CONFIG =
-      new HttpRequestConfig(5000, 5000, false);
-  private static final HttpRequestConfig VERIFY_TOKEN_HTTP_CONFIG =
+  // cleanup indefinitely. set-context may verify a joining user against App Fabric (10s read).
+  private static final HttpRequestConfig SET_CONTEXT_HTTP_CONFIG =
       new HttpRequestConfig(5000, 10000, false);
+  private static final HttpRequestConfig CLEAR_CONTEXT_HTTP_CONFIG =
+      new HttpRequestConfig(5000, 5000, false);
 
   private static String getSidecarMetadataServiceEndpoint(CConfiguration cConf) {
     if (cConf.getInt(ArtifactLocalizer.PORT) < 0) {
@@ -76,23 +73,15 @@ public final class GcpMetadataTaskContextUtil {
    */
   public static void setGcpMetadataTaskContext(NamespaceId namespaceId, CConfiguration cConf)
       throws IOException {
-    setGcpMetadataTaskContext(newGcpMetadataTaskContext(namespaceId), cConf);
-  }
-
-  /**
-   * Sets the given GcpMetadataTaskContext in the sidecar metadata server if
-   * NAMESPACED_SERVICE_ACCOUNTS feature is enabled.
-   *
-   * @throws IOException if the request fails or the sidecar responds with a non-200 status
-   */
-  public static void setGcpMetadataTaskContext(GcpMetadataTaskContext gcpMetadataTaskContext,
-      CConfiguration cConf) throws IOException {
     FeatureFlagsProvider featureFlagsProvider = new DefaultFeatureFlagsProvider(cConf);
     if (!Feature.NAMESPACED_SERVICE_ACCOUNTS.isEnabled(featureFlagsProvider)
         || getSidecarMetadataServiceEndpoint(cConf) == null) {
       return;
     }
-    NamespaceId namespaceId = new NamespaceId(gcpMetadataTaskContext.getNamespace());
+    GcpMetadataTaskContext gcpMetadataTaskContext = new GcpMetadataTaskContext(
+        namespaceId.getNamespace(),
+        SecurityRequestContext.getUserId(), SecurityRequestContext.getUserIp(),
+        SecurityRequestContext.getUserCredential());
     String setContextEndpoint = String.format("%s/set-context",
         getSidecarMetadataServiceEndpoint(cConf));
     HttpRequest httpRequest =
@@ -101,22 +90,12 @@ public final class GcpMetadataTaskContextUtil {
             .addHeader(HttpHeaders.CONTENT_TYPE, "application/json")
             .addHeader(METADATA_FLAVOR_HEADER_KEY, METADATA_FLAVOR_HEADER_VALUE)
             .build();
-    HttpResponse tokenResponse = HttpRequests.execute(httpRequest, SIDECAR_HTTP_CONFIG);
+    HttpResponse tokenResponse = HttpRequests.execute(httpRequest, SET_CONTEXT_HTTP_CONFIG);
     int responseCode = tokenResponse.getResponseCode();
     LOG.debug("Set namespace '{}' response: {}", namespaceId.getNamespace(), responseCode);
     if (responseCode != HttpURLConnection.HTTP_OK) {
       throw new IOException("Setting the metadata sidecar context returned status " + responseCode);
     }
-  }
-
-  /**
-   * Returns the context for {@code namespaceId} as the caller of the current request, taken from
-   * {@link SecurityRequestContext}.
-   */
-  public static GcpMetadataTaskContext newGcpMetadataTaskContext(NamespaceId namespaceId) {
-    return new GcpMetadataTaskContext(namespaceId.getNamespace(),
-        SecurityRequestContext.getUserId(), SecurityRequestContext.getUserIp(),
-        SecurityRequestContext.getUserCredential());
   }
 
   /**
@@ -136,7 +115,7 @@ public final class GcpMetadataTaskContextUtil {
     HttpRequest httpRequest = HttpRequest.delete(new URL(clearContextEndpoint))
         .addHeader(METADATA_FLAVOR_HEADER_KEY, METADATA_FLAVOR_HEADER_VALUE)
         .build();
-    HttpResponse tokenResponse = HttpRequests.execute(httpRequest, SIDECAR_HTTP_CONFIG);
+    HttpResponse tokenResponse = HttpRequests.execute(httpRequest, CLEAR_CONTEXT_HTTP_CONFIG);
     int responseCode = tokenResponse.getResponseCode();
     LOG.debug("Clear context response: {}", responseCode);
     if (responseCode != HttpURLConnection.HTTP_OK) {
@@ -145,32 +124,4 @@ public final class GcpMetadataTaskContextUtil {
     }
   }
 
-  /**
-   * Requests a token from the sidecar metadata server under its current context if
-   * NAMESPACED_SERVICE_ACCOUNTS feature is enabled. When the context's namespace has a service
-   * account, the sidecar provisions the token through App Fabric, which checks that the context's
-   * user may provision credentials in that namespace. A cached token for the same user is reused.
-   *
-   * @throws IOException if the request fails or the sidecar responds with a non-200 status,
-   *     including when the context's user is not allowed to provision credentials
-   */
-  public static void verifyTokenAccess(CConfiguration cConf) throws IOException {
-    FeatureFlagsProvider featureFlagsProvider = new DefaultFeatureFlagsProvider(cConf);
-    if (!Feature.NAMESPACED_SERVICE_ACCOUNTS.isEnabled(featureFlagsProvider)
-        || getSidecarMetadataServiceEndpoint(cConf) == null) {
-      return;
-    }
-    String tokenEndpoint = String.format("%s%s", getSidecarMetadataServiceEndpoint(cConf),
-        SIDECAR_TOKEN_PATH);
-    HttpRequest httpRequest = HttpRequest.get(new URL(tokenEndpoint))
-        .addHeader(METADATA_FLAVOR_HEADER_KEY, METADATA_FLAVOR_HEADER_VALUE)
-        .build();
-    HttpResponse tokenResponse = HttpRequests.execute(httpRequest, VERIFY_TOKEN_HTTP_CONFIG);
-    int responseCode = tokenResponse.getResponseCode();
-    LOG.debug("Verify token access response: {}", responseCode);
-    if (responseCode != HttpURLConnection.HTTP_OK) {
-      throw new IOException("Requesting a token from the metadata sidecar returned status "
-          + responseCode + ": " + tokenResponse.getResponseBodyAsString());
-    }
-  }
 }

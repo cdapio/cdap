@@ -29,7 +29,6 @@ import io.cdap.cdap.common.utils.GcpMetadataTaskContextUtil;
 import io.cdap.cdap.proto.BasicThrowable;
 import io.cdap.cdap.proto.codec.BasicThrowableCodec;
 import io.cdap.cdap.proto.id.NamespaceId;
-import io.cdap.cdap.proto.security.GcpMetadataTaskContext;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.common.http.HttpRequest;
 import io.cdap.common.http.HttpRequests;
@@ -49,7 +48,6 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.util.Objects;
 import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -672,13 +670,8 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
     // manager's monitor or task completion.
     private final Object refreshLock = new Object();
 
-    /**
-     * The context last set in the sidecar during the current lease, or {@code null} when the
-     * worker is idle. The sidecar holds one context for the whole worker, so every task in the
-     * lease fetches tokens under it.
-     */
-    @Nullable
-    private volatile GcpMetadataTaskContext activeContext;
+    // True while the current lease was started or refreshed under an authenticated user credential.
+    private volatile boolean hasUserCredential;
 
     /**
      * Clears the sidecar's context before setting it. A previous lease may not have cleared it
@@ -687,13 +680,11 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
      */
     @Override
     public void provision(NamespaceId namespace) {
-      activeContext = null;
+      hasUserCredential = false;
       try {
         GcpMetadataTaskContextUtil.clearGcpMetadataTaskContext(cConf);
-        GcpMetadataTaskContext context =
-            GcpMetadataTaskContextUtil.newGcpMetadataTaskContext(namespace);
-        GcpMetadataTaskContextUtil.setGcpMetadataTaskContext(context, cConf);
-        activeContext = context;
+        GcpMetadataTaskContextUtil.setGcpMetadataTaskContext(namespace, cConf);
+        hasUserCredential = SecurityRequestContext.getUserCredential() != null;
       } catch (IOException e) {
         // The task must not run under the wrong identity; the lease manager unwinds its claim.
         throw new UncheckedIOException(
@@ -703,83 +694,35 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
     }
 
     /**
-     * Points the sidecar at the joining task's user. If that is a different user from the one the
-     * sidecar holds, the tasks already running will fetch tokens as the joining user from now on,
-     * so the joining user's access is checked first and the previous context is kept if the check
-     * fails.
+     * Updates the sidecar with the joining task's user context. The sidecar verifies a different
+     * user's access before overwriting the active context, so a rejected refresh leaves running
+     * tasks untouched.
      */
     @Override
     public void refresh(NamespaceId namespace) {
       synchronized (refreshLock) {
-        GcpMetadataTaskContext previous = activeContext;
         if (SecurityRequestContext.getUserCredential() == null) {
-          rejectIfLeaseHasUserCredential(previous, namespace);
+          if (hasUserCredential) {
+            throw new UncheckedIOException(new IOException(String.format(
+                "Request without a user credential cannot join namespace '%s' while leased under"
+                    + " an authenticated user context", namespace.getNamespace())));
+          }
           return;
         }
-        GcpMetadataTaskContext joining =
-            GcpMetadataTaskContextUtil.newGcpMetadataTaskContext(namespace);
-        setSidecarContext(joining);
-        if (isDifferentUser(previous, joining)) {
-          verifyAccessOrRestore(joining, previous);
+        try {
+          GcpMetadataTaskContextUtil.setGcpMetadataTaskContext(namespace, cConf);
+          hasUserCredential = true;
+        } catch (IOException e) {
+          throw new UncheckedIOException(
+              "Failed to refresh the metadata sidecar context for namespace "
+                  + namespace.getNamespace(), e);
         }
-        activeContext = joining;
-      }
-    }
-
-    private void rejectIfLeaseHasUserCredential(@Nullable GcpMetadataTaskContext previous,
-        NamespaceId namespace) {
-      if (previous != null && previous.getUserCredential() != null) {
-        throw new UncheckedIOException(new IOException(String.format(
-            "Request without a user credential cannot join namespace '%s' while leased under"
-                + " an authenticated user context", namespace.getNamespace())));
-      }
-    }
-
-    private void setSidecarContext(GcpMetadataTaskContext context) {
-      try {
-        GcpMetadataTaskContextUtil.setGcpMetadataTaskContext(context, cConf);
-      } catch (IOException e) {
-        throw new UncheckedIOException(
-            "Failed to refresh the metadata sidecar context for namespace "
-                + context.getNamespace(), e);
-      }
-    }
-
-    private boolean isDifferentUser(@Nullable GcpMetadataTaskContext previous,
-        GcpMetadataTaskContext joining) {
-      return previous != null && !Objects.equals(previous.getUserId(), joining.getUserId());
-    }
-
-    /** Checks the joining user's access; on refusal, puts the previous user's context back. */
-    private void verifyAccessOrRestore(GcpMetadataTaskContext joining,
-        GcpMetadataTaskContext previous) {
-      try {
-        GcpMetadataTaskContextUtil.verifyTokenAccess(cConf);
-      } catch (IOException e) {
-        restore(previous);
-        throw new UncheckedIOException(String.format(
-            "User '%s' can't use the service account credential for namespace '%s', which is"
-                + " leased by this task worker", joining.getUserId(), joining.getNamespace()), e);
-      }
-    }
-
-    /**
-     * Puts back the context the running tasks were using. If that fails, the sidecar still holds
-     * a user who was refused, so the worker takes no more work and restarts once its tasks finish.
-     */
-    private void restore(GcpMetadataTaskContext previous) {
-      try {
-        GcpMetadataTaskContextUtil.setGcpMetadataTaskContext(previous, cConf);
-      } catch (IOException e) {
-        LOG.error("Failed to restore the metadata sidecar context for namespace {} after a"
-            + " refused credential refresh; restarting task worker.", previous.getNamespace(), e);
-        mustRestart.set(true);
       }
     }
 
     @Override
     public void wipe() {
-      activeContext = null;
+      hasUserCredential = false;
       try {
         GcpMetadataTaskContextUtil.clearGcpMetadataTaskContext(cConf);
       } catch (IOException e) {
