@@ -35,14 +35,20 @@ import io.cdap.cdap.api.Config;
 import io.cdap.cdap.api.app.ApplicationSpecification;
 import io.cdap.cdap.api.artifact.ArtifactSummary;
 import io.cdap.cdap.api.metrics.MetricsSystemClient;
+import io.cdap.cdap.api.service.worker.RemoteExecutionException;
 import io.cdap.cdap.app.deploy.ManagerFactory;
 import io.cdap.cdap.app.store.Store;
+import io.cdap.cdap.common.ArtifactNotFoundException;
+import io.cdap.cdap.common.BadRequestException;
+import io.cdap.cdap.common.InvalidArtifactException;
 import io.cdap.cdap.common.NamespaceNotFoundException;
 import io.cdap.cdap.common.NotFoundException;
+import io.cdap.cdap.common.NotImplementedException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.Constants.Gateway;
 import io.cdap.cdap.common.id.Id;
+import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.utils.ImmutablePair;
 import io.cdap.cdap.config.PreferencesService;
@@ -66,6 +72,8 @@ import io.cdap.cdap.messaging.spi.MessagingService;
 import io.cdap.cdap.metadata.MetadataSubscriberService;
 import io.cdap.cdap.proto.ApplicationDetail;
 import io.cdap.cdap.proto.ApplicationRecord;
+import io.cdap.cdap.proto.ApplicationUpdateDetail;
+import io.cdap.cdap.proto.BasicThrowable;
 import io.cdap.cdap.proto.BatchApplicationDetail;
 import io.cdap.cdap.proto.DatasetDetail;
 import io.cdap.cdap.proto.ProgramRecord;
@@ -87,6 +95,7 @@ import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 import io.cdap.common.http.HttpRequest;
 import io.cdap.common.http.HttpResponse;
+import java.net.HttpURLConnection;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -155,12 +164,14 @@ public class AppLifecycleHttpHandlerTest extends AppFabricTestBase {
           MetadataServiceClient metadataServiceClient,
           AccessEnforcer accessEnforcer, AuthenticationContext authenticationContext,
           MessagingService messagingService, Impersonator impersonator,
-          CapabilityReader capabilityReader) {
+          CapabilityReader capabilityReader,
+          RemoteClientFactory remoteClientFactory) {
 
         return Mockito.spy(new ApplicationLifecycleService(cConf, store, scheduleManager,
             usageRegistry, preferencesService, metricsSystemClient, ownerAdmin, artifactRepository,
             managerFactory, metadataServiceClient, accessEnforcer, authenticationContext,
-            messagingService, impersonator, capabilityReader, new NoOpMetricsCollectionService()));
+            messagingService, impersonator, capabilityReader, new NoOpMetricsCollectionService(),
+            remoteClientFactory));
       }
     });
   }
@@ -1854,6 +1865,116 @@ public class AppLifecycleHttpHandlerTest extends AppFabricTestBase {
 
     result = getAppCount(TEST_NAMESPACE1);
     Assert.assertEquals(0, result);
+  }
+
+  @Test
+  public void testUpgradeRemoteExecutionExceptionPropagation() throws Exception {
+    ApplicationLifecycleService lifecycleService =
+        getInjector().getInstance(ApplicationLifecycleService.class);
+
+    ApplicationReference app501 = new ApplicationReference(TEST_NAMESPACE1, "app501");
+    ApplicationReference app400Invalid = new ApplicationReference(TEST_NAMESPACE1, "app400Invalid");
+    ApplicationReference app400BadReq = new ApplicationReference(TEST_NAMESPACE1, "app400BadReq");
+    ApplicationReference app404NotFound =
+        new ApplicationReference(TEST_NAMESPACE1, "app404NotFound");
+    ApplicationReference app404Artifact =
+        new ApplicationReference(TEST_NAMESPACE1, "app404Artifact");
+    ApplicationReference app500 = new ApplicationReference(TEST_NAMESPACE1, "app500");
+
+    ArtifactId missingArtifactId = new ArtifactId(TEST_NAMESPACE1, "missing-art", "1.0.0");
+    ArtifactNotFoundException artifactNotFoundEx = new ArtifactNotFoundException(missingArtifactId);
+
+    Mockito.doThrow(RemoteExecutionException.fromBasicThrowable(
+            new BasicThrowable(new NotImplementedException("App does not support update"))))
+        .when(lifecycleService)
+        .upgradeLatestApplication(Mockito.eq(app501), Mockito.anySet(), Mockito.anyBoolean());
+    Mockito.doThrow(RemoteExecutionException.fromBasicThrowable(
+            new BasicThrowable(new InvalidArtifactException("Invalid user artifact"))))
+        .when(lifecycleService)
+        .upgradeLatestApplication(
+            Mockito.eq(app400Invalid), Mockito.anySet(), Mockito.anyBoolean());
+    Mockito.doThrow(RemoteExecutionException.fromBasicThrowable(
+            new BasicThrowable(new BadRequestException("Invalid config payload"))))
+        .when(lifecycleService)
+        .upgradeLatestApplication(
+            Mockito.eq(app400BadReq), Mockito.anySet(), Mockito.anyBoolean());
+    Mockito.doThrow(RemoteExecutionException.fromBasicThrowable(
+            new BasicThrowable(new NotFoundException("Plugin missing in task worker"))))
+        .when(lifecycleService)
+        .upgradeLatestApplication(
+            Mockito.eq(app404NotFound), Mockito.anySet(), Mockito.anyBoolean());
+    Mockito.doThrow(RemoteExecutionException.fromBasicThrowable(
+            new BasicThrowable(artifactNotFoundEx)))
+        .when(lifecycleService)
+        .upgradeLatestApplication(
+            Mockito.eq(app404Artifact), Mockito.anySet(), Mockito.anyBoolean());
+    Mockito.doThrow(RemoteExecutionException.fromBasicThrowable(
+            new BasicThrowable(new RuntimeException("unexpected worker crash"))))
+        .when(lifecycleService)
+        .upgradeLatestApplication(Mockito.eq(app500), Mockito.anySet(), Mockito.anyBoolean());
+
+    // Single POST /apps/{app-id}/upgrade (mapped in handler and propagated via HttpExceptionHandler)
+    HttpResponse single501 = doPost(getVersionedApiPath(
+        "apps/app501/upgrade", Constants.Gateway.API_VERSION_3_TOKEN, TEST_NAMESPACE1));
+    Assert.assertEquals(HttpURLConnection.HTTP_NOT_IMPLEMENTED, single501.getResponseCode());
+    Assert.assertEquals("App does not support update", single501.getResponseBodyAsString());
+
+    HttpResponse single400Invalid = doPost(getVersionedApiPath(
+        "apps/app400Invalid/upgrade", Constants.Gateway.API_VERSION_3_TOKEN, TEST_NAMESPACE1));
+    Assert.assertEquals(HttpURLConnection.HTTP_BAD_REQUEST, single400Invalid.getResponseCode());
+    Assert.assertEquals("Invalid user artifact", single400Invalid.getResponseBodyAsString());
+
+    HttpResponse single400BadReq = doPost(getVersionedApiPath(
+        "apps/app400BadReq/upgrade", Constants.Gateway.API_VERSION_3_TOKEN, TEST_NAMESPACE1));
+    Assert.assertEquals(HttpURLConnection.HTTP_BAD_REQUEST, single400BadReq.getResponseCode());
+    Assert.assertEquals("Invalid config payload", single400BadReq.getResponseBodyAsString());
+
+    HttpResponse single404NotFound = doPost(getVersionedApiPath(
+        "apps/app404NotFound/upgrade", Constants.Gateway.API_VERSION_3_TOKEN, TEST_NAMESPACE1));
+    Assert.assertEquals(HttpURLConnection.HTTP_NOT_FOUND, single404NotFound.getResponseCode());
+    Assert.assertEquals("Plugin missing in task worker",
+        single404NotFound.getResponseBodyAsString());
+
+    HttpResponse single404Artifact = doPost(getVersionedApiPath(
+        "apps/app404Artifact/upgrade", Constants.Gateway.API_VERSION_3_TOKEN, TEST_NAMESPACE1));
+    Assert.assertEquals(HttpURLConnection.HTTP_NOT_FOUND, single404Artifact.getResponseCode());
+    Assert.assertEquals(artifactNotFoundEx.getMessage(),
+        single404Artifact.getResponseBodyAsString());
+
+    HttpResponse single500 = doPost(getVersionedApiPath(
+        "apps/app500/upgrade", Constants.Gateway.API_VERSION_3_TOKEN, TEST_NAMESPACE1));
+    Assert.assertEquals(HttpURLConnection.HTTP_INTERNAL_ERROR, single500.getResponseCode());
+    Assert.assertEquals("Upgrade failed due to internal error.",
+        single500.getResponseBodyAsString());
+
+    // Batch POST /upgrade
+    String batchBody = "[{\"name\":\"app501\"},{\"name\":\"app400Invalid\"},"
+        + "{\"name\":\"app400BadReq\"},{\"name\":\"app404NotFound\"},"
+        + "{\"name\":\"app404Artifact\"},{\"name\":\"app500\"}]";
+    HttpResponse batchResp = doPost(getVersionedApiPath(
+        "upgrade", Constants.Gateway.API_VERSION_3_TOKEN, TEST_NAMESPACE1), batchBody);
+    Assert.assertEquals(HttpURLConnection.HTTP_OK, batchResp.getResponseCode());
+    List<ApplicationUpdateDetail> details = readResponse(
+        batchResp, new TypeToken<List<ApplicationUpdateDetail>>() { }.getType());
+    Assert.assertEquals(6, details.size());
+
+    Assert.assertEquals(HttpURLConnection.HTTP_NOT_IMPLEMENTED, details.get(0).getStatusCode());
+    Assert.assertEquals("App does not support update", details.get(0).getError());
+
+    Assert.assertEquals(HttpURLConnection.HTTP_BAD_REQUEST, details.get(1).getStatusCode());
+    Assert.assertEquals("Invalid user artifact", details.get(1).getError());
+
+    Assert.assertEquals(HttpURLConnection.HTTP_BAD_REQUEST, details.get(2).getStatusCode());
+    Assert.assertEquals("Invalid config payload", details.get(2).getError());
+
+    Assert.assertEquals(HttpURLConnection.HTTP_NOT_FOUND, details.get(3).getStatusCode());
+    Assert.assertEquals("Plugin missing in task worker", details.get(3).getError());
+
+    Assert.assertEquals(HttpURLConnection.HTTP_NOT_FOUND, details.get(4).getStatusCode());
+    Assert.assertEquals(artifactNotFoundEx.getMessage(), details.get(4).getError());
+
+    Assert.assertEquals(HttpURLConnection.HTTP_INTERNAL_ERROR, details.get(5).getStatusCode());
+    Assert.assertEquals("Upgrade failed due to internal error.", details.get(5).getError());
   }
 
   @After

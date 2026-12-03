@@ -22,6 +22,9 @@ import io.cdap.cdap.api.metrics.MetricsCollectionService;
 import io.cdap.cdap.api.service.worker.RunnableTask;
 import io.cdap.cdap.api.service.worker.RunnableTaskContext;
 import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
+import io.cdap.cdap.common.BadRequestException;
+import io.cdap.cdap.common.NotFoundException;
+import io.cdap.cdap.common.NotImplementedException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.Constants.TaskWorker;
@@ -492,6 +495,82 @@ public class TaskWorkerServiceTest {
     Assert.assertEquals(Service.State.TERMINATED, taskWorkerService.state());
   }
 
+  @Test
+  public void testBadRequestTerminatesWorker() throws Exception {
+    assertErrorResponseAndTermination(BadRequestRunnableClass.class,
+        HttpURLConnection.HTTP_BAD_REQUEST, BadRequestException.class.getName(),
+        "bad request failure");
+  }
+
+  @Test
+  public void testNotFoundTerminatesWorker() throws Exception {
+    assertErrorResponseAndTermination(NotFoundRunnableClass.class,
+        HttpURLConnection.HTTP_BAD_REQUEST, NotFoundException.class.getName(),
+        "not found failure");
+  }
+
+  @Test
+  public void testUnsupportedOperationTerminatesWorker() throws Exception {
+    assertErrorResponseAndTermination(UnsupportedOpRunnableClass.class,
+        HttpURLConnection.HTTP_NOT_IMPLEMENTED, NotImplementedException.class.getName(),
+        "unsupported failure");
+  }
+
+  @Test
+  public void testErrorResponsesDecrementRunningRequestCount() throws Exception {
+    CConfiguration cConf = createCConf();
+    cConf.setBoolean(TaskWorker.USER_CODE_ISOLATION_ENABLED, true);
+    cConf.setInt(Constants.TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 0);
+    InMemoryDiscoveryService discoveryService = new InMemoryDiscoveryService();
+    TaskWorkerService reusableWorker = new TaskWorkerService(cConf, createSConf(),
+        discoveryService, discoveryService, metricsCollectionService,
+        new CommonNettyHttpServiceFactory(cConf, metricsCollectionService, auditLogContexts -> {}));
+    Services.startAndWait(reusableWorker);
+    try {
+      InetSocketAddress addr = reusableWorker.getBindAddress();
+      URI uri = URI.create(String.format("http://%s:%s", addr.getHostName(), addr.getPort()));
+
+      HttpResponse badReqResp = executeTask(uri, BadRequestRunnableClass.class.getName(), "");
+      Assert.assertEquals(HttpURLConnection.HTTP_BAD_REQUEST, badReqResp.getResponseCode());
+
+      HttpResponse notFoundResp = executeTask(uri, NotFoundRunnableClass.class.getName(), "");
+      Assert.assertEquals(HttpURLConnection.HTTP_BAD_REQUEST, notFoundResp.getResponseCode());
+
+      HttpResponse notImplResp = executeTask(uri, UnsupportedOpRunnableClass.class.getName(), "");
+      Assert.assertEquals(HttpURLConnection.HTTP_NOT_IMPLEMENTED, notImplResp.getResponseCode());
+
+      // Verify runningRequestCount was decremented after each failure (no 429 slot leak).
+      HttpResponse okResp = executeTask(uri, TestRunnableClass.class.getName(), "0");
+      Assert.assertEquals(HttpURLConnection.HTTP_OK, okResp.getResponseCode());
+      Assert.assertEquals("0", okResp.getResponseBodyAsString());
+    } finally {
+      Services.stopAndWait(reusableWorker);
+    }
+  }
+
+  private void assertErrorResponseAndTermination(Class<? extends RunnableTask> taskClass,
+      int expectedStatus, String expectedExceptionClass, String expectedMessage) throws Exception {
+    InetSocketAddress addr = taskWorkerService.getBindAddress();
+    URI uri = URI.create(String.format("http://%s:%s", addr.getHostName(), addr.getPort()));
+    HttpResponse response = executeTask(uri, taskClass.getName(), "");
+    Assert.assertEquals(expectedStatus, response.getResponseCode());
+    BasicThrowable basicThrowable = GSON.fromJson(response.getResponseBodyAsString(),
+        BasicThrowable.class);
+    Assert.assertEquals(expectedExceptionClass, basicThrowable.getClassName());
+    Assert.assertEquals(expectedMessage, basicThrowable.getMessage());
+    TaskWorkerTestUtil.waitForServiceCompletion(serviceCompletionFuture);
+    Assert.assertEquals(Service.State.TERMINATED, taskWorkerService.state());
+  }
+
+  private HttpResponse executeTask(URI uri, String className, String param) throws IOException {
+    RunnableTaskRequest req = RunnableTaskRequest.getBuilder(className)
+        .withParam(param).withNamespace("testNamespace").build();
+    return HttpRequests.execute(
+        HttpRequest.post(uri.resolve("/v3Internal/worker/run").toURL())
+            .withBody(GSON.toJson(req)).build(),
+        new DefaultHttpRequestConfig(false));
+  }
+
   public static class TestRunnableClass implements RunnableTask {
 
     @Override
@@ -500,6 +579,27 @@ public class TaskWorkerServiceTest {
         Thread.sleep(Integer.parseInt(context.getParam()));
       }
       context.writeResult(context.getParam().getBytes(StandardCharsets.UTF_8));
+    }
+  }
+
+  public static class BadRequestRunnableClass implements RunnableTask {
+    @Override
+    public void run(RunnableTaskContext context) throws Exception {
+      throw new BadRequestException("bad request failure");
+    }
+  }
+
+  public static class NotFoundRunnableClass implements RunnableTask {
+    @Override
+    public void run(RunnableTaskContext context) throws Exception {
+      throw new NotFoundException("not found failure");
+    }
+  }
+
+  public static class UnsupportedOpRunnableClass implements RunnableTask {
+    @Override
+    public void run(RunnableTaskContext context) throws Exception {
+      throw new UnsupportedOperationException("unsupported failure");
     }
   }
 
