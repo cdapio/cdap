@@ -42,7 +42,6 @@ import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.encryption.AeadCipher;
-import io.cdap.cdap.common.http.AuthenticationChannelHandler;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.internal.remote.RemoteTaskExecutorFactory;
@@ -51,12 +50,8 @@ import io.cdap.cdap.common.lang.PropertyFieldSetter;
 import io.cdap.cdap.common.logging.LoggingContext;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
 import io.cdap.cdap.common.security.HttpsEnabler;
-import io.cdap.cdap.common.security.auth.CallerTrustTier;
 import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
-import io.cdap.cdap.common.security.auth.EndpointAuthPolicyFragment;
-import io.cdap.cdap.common.security.auth.EndpointAuthRule;
 import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
-import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.data2.dataset2.DatasetFramework;
 import io.cdap.cdap.data2.metadata.writer.FieldLineageWriter;
 import io.cdap.cdap.data2.metadata.writer.MetadataPublisher;
@@ -82,11 +77,9 @@ import io.cdap.cdap.security.spi.authorization.ContextAccessEnforcer;
 import io.cdap.cdap.spi.data.transaction.TransactionRunner;
 import io.cdap.http.NettyHttpService;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Predicate;
 import javax.annotation.Nullable;
 import org.apache.tephra.TransactionSystemClient;
 import org.apache.twill.api.ServiceAnnouncer;
@@ -233,9 +226,8 @@ public class ServiceHttpServer extends AbstractServiceHttpServer<HttpServiceHand
   }
 
   /**
-   * @return a service builder preconfigured with common settings. {@link
-   *     AuthenticationChannelHandler} will be added if security is on in the configuration. Also
-   *     {@link io.cdap.cdap.common.HttpExceptionHandler} will be installed.
+   * @return a service builder preconfigured with CDAP's mandatory 3-stage security pipeline when
+   *     security is enabled, along with {@link io.cdap.cdap.common.HttpExceptionHandler}.
    */
   @Override
   protected NettyHttpService.Builder createHttpServiceBuilder(String serviceName) {
@@ -255,75 +247,12 @@ public class ServiceHttpServer extends AbstractServiceHttpServer<HttpServiceHand
   /**
    * Constructs a {@link ServiceEndpointAuthPolicy} scoped strictly to this
    * {@code NamespaceId.SYSTEM} service's {@code (system, appName, serviceName)} prefix for
-   * connection, OAuth, dataprep config, and delta assessor state/offset endpoints invoked by
-   * workers and remote runtimes.
+   * connection, OAuth credential read, dataprep config, and delta assessor state/offset endpoints
+   * invoked by workers and remote runtimes.
    */
   private ServiceEndpointAuthPolicy createSystemAppPolicy() {
-    String appName = program.getId().getApplication();
-    String svcName = program.getId().getProgram();
-    String methodsBase = String.format(
-        "%s/namespaces/%s/apps/%s/services/%s/methods/",
-        Constants.Gateway.API_VERSION_3, NamespaceId.SYSTEM.getNamespace(), appName, svcName);
-    String methodPrefix = methodsBase + "v1/";
-    EndpointAuthRule delegatedReadRule = new EndpointAuthRule.Builder()
-        .allowDirectTiers(
-            CallerTrustTier.SYSTEM,
-            CallerTrustTier.EXTERNAL_USER,
-            CallerTrustTier.RUNTIME)
-        .allowWorkerWrappedExternal(
-            WorkerScope.TASK_WORKER,
-            WorkerScope.PREVIEW_RUNNER)
-        .allowWorkerWrappedTaskDelegation(
-            WorkerScope.TASK_WORKER,
-            WorkerScope.PREVIEW_RUNNER)
-        .build();
-    EndpointAuthRule runtimeCallbackRule = new EndpointAuthRule.Builder()
-        .allowDirectTiers(
-            CallerTrustTier.SYSTEM,
-            CallerTrustTier.EXTERNAL_USER,
-            CallerTrustTier.RUNTIME)
-        .build();
-    EndpointAuthPolicyFragment.Builder fragment =
-        new EndpointAuthPolicyFragment.Builder("system-service-" + appName + "-" + svcName);
-    Predicate<String> anchoredConnectionsPath = path -> {
-      String contextsPrefix = methodPrefix + "contexts/";
-      if (!path.startsWith(contextsPrefix)) {
-        return false;
-      }
-      int nextSlash = path.indexOf('/', contextsPrefix.length());
-      if (nextSlash <= contextsPrefix.length()) {
-        return false;
-      }
-      String afterNamespace = path.substring(nextSlash);
-      return "/connections".equals(afterNamespace) || afterNamespace.startsWith("/connections/");
-    };
-    Predicate<String> oauthReadPath = path -> path.startsWith(methodPrefix + "oauth/provider/");
-    Predicate<String> dataprepConfigPath = path ->
-        "dataprep".equals(appName) && "service".equals(svcName)
-            && (methodsBase + "config").equals(path);
-    Predicate<String> deltaAssessorStatePath = path -> {
-      if (!"delta".equals(appName) || !"assessor".equals(svcName)) {
-        return false;
-      }
-      String contextsPrefix = methodPrefix + "contexts/";
-      if (!path.startsWith(contextsPrefix)) {
-        return false;
-      }
-      return path.endsWith("/offset") || path.contains("/states/");
-    };
-    fragment.addDynamicRule(
-        (method, path) ->
-            (("GET".equalsIgnoreCase(method) || "POST".equalsIgnoreCase(method))
-                && anchoredConnectionsPath.test(path))
-            || ("GET".equalsIgnoreCase(method) && oauthReadPath.test(path)),
-        delegatedReadRule);
-    fragment.addDynamicRule(
-        (method, path) ->
-            ("GET".equalsIgnoreCase(method) && dataprepConfigPath.test(path))
-            || (("GET".equalsIgnoreCase(method) || "PUT".equalsIgnoreCase(method))
-                && deltaAssessorStatePath.test(path)),
-        runtimeCallbackRule);
-    return new ServiceEndpointAuthPolicy(Collections.singletonList(fragment.build()));
+    return new SystemServiceEndpointAuthPolicyFragment(
+        program.getId().getApplication(), program.getId().getProgram()).toPolicy();
   }
 
   private BasicHttpServiceContextFactory createContextFactory(Program program,

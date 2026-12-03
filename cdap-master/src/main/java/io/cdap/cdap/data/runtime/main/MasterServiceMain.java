@@ -80,7 +80,9 @@ import io.cdap.cdap.metrics.guice.MetricsStoreModule;
 import io.cdap.cdap.operations.OperationalStatsService;
 import io.cdap.cdap.operations.guice.OperationalStatsModule;
 import io.cdap.cdap.security.TokenSecureStoreRenewer;
+import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
+import io.cdap.cdap.security.auth.verifier.SecurityStartupValidator;
 import io.cdap.cdap.security.authorization.AccessControllerInstantiator;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
@@ -610,6 +612,8 @@ public class MasterServiceMain extends DaemonMain {
       // We need to create a new injector each time becoming leader so that new instances of singleton Services
       // will be created
       injector = createLeaderInjector(cConf, hConf, zkClient, electionInfoService);
+      injector.getInstance(SecurityStartupValidator.class)
+          .validateMasterServiceStartup(true, false);
 
       logAppenderInitializer = injector.getInstance(LogAppenderInitializer.class);
       logAppenderInitializer.initialize();
@@ -629,8 +633,7 @@ public class MasterServiceMain extends DaemonMain {
 
       accessControllerInstantiator = injector.getInstance(AccessControllerInstantiator.class);
       if (SecurityUtil.isInternalAuthEnabled(cConf)) {
-        io.cdap.cdap.security.auth.TokenManager tokenManager =
-            injector.getInstance(io.cdap.cdap.security.auth.TokenManager.class);
+        TokenManager tokenManager = injector.getInstance(TokenManager.class);
         Services.startAndWait(tokenManager);
         services.add(tokenManager);
       }

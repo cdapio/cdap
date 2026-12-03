@@ -64,7 +64,7 @@ public class SidecarWorkerRoleTokenSupplierTest {
     CConfiguration cConf = CConfiguration.create();
     httpService = new CommonNettyHttpServiceBuilder(
         cConf, "sidecar-supplier-test", new NoOpMetricsCollectionService(), false,
-        auditLogContexts -> { }, new NoOpAeadCipher())
+        auditLogContexts -> { })
         .setHost(InetAddress.getLoopbackAddress().getHostAddress())
         .setHttpHandlers(new FakeSidecarHandler())
         .build();
@@ -113,6 +113,16 @@ public class SidecarWorkerRoleTokenSupplierTest {
     Principal refreshed = supplier.getRolePrincipal();
     Assert.assertEquals("token-2", refreshed.getFullCredential().getValue());
     Assert.assertEquals(2, FETCH_COUNT.get());
+  }
+
+  @Test
+  public void testLoopbackUrlFormattingBracketsIpv6() {
+    Assert.assertEquals("http://127.0.0.1:11000/v3Internal/sidecar/role-token",
+        SidecarWorkerRoleTokenSupplier.formatLoopbackUrl("127.0.0.1", 11000));
+    Assert.assertEquals("http://[::1]:11000/v3Internal/sidecar/role-token",
+        SidecarWorkerRoleTokenSupplier.formatLoopbackUrl("::1", 11000));
+    Assert.assertEquals("http://[::1]:11000/v3Internal/sidecar/role-token",
+        SidecarWorkerRoleTokenSupplier.formatLoopbackUrl("[::1]", 11000));
   }
 
   @Test

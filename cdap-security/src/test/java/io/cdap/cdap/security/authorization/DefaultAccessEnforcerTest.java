@@ -216,7 +216,7 @@ public class DefaultAccessEnforcerTest extends AuthorizationTestBase {
     AuthenticationTestContext authenticationContext = new AuthenticationTestContext();
     DefaultAccessEnforcer defaultAccessEnforcer = new DefaultAccessEnforcer(
         cConf, accessControllerInstantiator, internalAccessEnforcer, resolver,
-        authenticationContext, securityMetricsService);
+        securityMetricsService);
     return new ControllerWrapper(accessControllerInstantiator.get(), defaultAccessEnforcer,
         mockMetricsContext, authenticationContext, cipherService);
   }
@@ -238,6 +238,8 @@ public class DefaultAccessEnforcerTest extends AuthorizationTestBase {
   @Test
   public void testPropagationDisabled() throws AccessException {
     CConfiguration cConfCopy = CConfiguration.copy(CCONF);
+    cConfCopy.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, false);
+    cConfCopy.setBoolean(Constants.Security.Authentication.PROPAGATE_USER_CREDENTIAL, false);
     ControllerWrapper controllerWrapper = createControllerWrapper(cConfCopy, SCONF, null);
     controllerWrapper.accessController.grant(null, Authorizable.fromEntityId(NS), ALICE,
         ImmutableSet.of(StandardPermission.UPDATE));
@@ -259,10 +261,17 @@ public class DefaultAccessEnforcerTest extends AuthorizationTestBase {
 
   @Test
   public void testAuthEnforce() throws IOException, AccessException {
+    Principal aliceAuth = new Principal("alice", Principal.PrincipalType.USER, null,
+        new Credential(signToken("alice", IdentifierType.EXTERNAL, Collections.emptyList()),
+            Credential.CredentialType.EXTERNAL));
+    Principal bobAuth = new Principal("bob", Principal.PrincipalType.USER, null,
+        new Credential(signToken("bob", IdentifierType.EXTERNAL, Collections.emptyList()),
+            Credential.CredentialType.EXTERNAL));
+
     ControllerWrapper controllerWrapper = createControllerWrapper(CCONF, SCONF, null);
     AccessControllerSpi accessController = controllerWrapper.accessController;
     DefaultAccessEnforcer authEnforcementService = controllerWrapper.defaultAccessEnforcer;
-    assertAuthorizationFailure(authEnforcementService, NS, ALICE, StandardPermission.UPDATE);
+    assertAuthorizationFailure(authEnforcementService, NS, aliceAuth, StandardPermission.UPDATE);
 
     DatasetId ds = NS.dataset("ds");
     accessController.grant(controllerWrapper.authenticationContext.getPrincipal(),
@@ -275,28 +284,29 @@ public class DefaultAccessEnforcerTest extends AuthorizationTestBase {
         ImmutableSet.of(StandardPermission.LIST));
 
     authEnforcementService
-        .enforce(NS, ALICE, ImmutableSet.of(StandardPermission.GET, StandardPermission.UPDATE));
-    authEnforcementService.enforceOnParent(EntityType.DATASET, NS, ALICE, StandardPermission.LIST);
-    assertAuthorizationFailure(authEnforcementService, NS, ALICE,
+        .enforce(NS, aliceAuth, ImmutableSet.of(StandardPermission.GET, StandardPermission.UPDATE));
+    authEnforcementService.enforceOnParent(EntityType.DATASET, NS, aliceAuth,
+        StandardPermission.LIST);
+    assertAuthorizationFailure(authEnforcementService, NS, aliceAuth,
         EnumSet.allOf(StandardPermission.class));
-    assertAuthorizationFailure(authEnforcementService, ds, ALICE, StandardPermission.GET);
-    assertAuthorizationFailure(authEnforcementService, ds, ALICE, StandardPermission.UPDATE);
-    assertAuthorizationFailure(authEnforcementService, EntityType.DATASET, NS, ALICE,
+    assertAuthorizationFailure(authEnforcementService, ds, aliceAuth, StandardPermission.GET);
+    assertAuthorizationFailure(authEnforcementService, ds, aliceAuth, StandardPermission.UPDATE);
+    assertAuthorizationFailure(authEnforcementService, EntityType.DATASET, NS, aliceAuth,
         StandardPermission.CREATE);
 
-    assertAuthorizationFailure(authEnforcementService, NS, ALICE, StandardPermission.DELETE);
-    authEnforcementService.enforce(ds, BOB, StandardPermission.UPDATE);
+    assertAuthorizationFailure(authEnforcementService, NS, aliceAuth, StandardPermission.DELETE);
+    authEnforcementService.enforce(ds, bobAuth, StandardPermission.UPDATE);
 
     accessController.revoke(controllerWrapper.authenticationContext.getPrincipal(),
         Authorizable.fromEntityId(NS), ALICE, ImmutableSet.of(StandardPermission.GET));
-    assertAuthorizationFailure(authEnforcementService, NS, ALICE, StandardPermission.GET);
+    assertAuthorizationFailure(authEnforcementService, NS, aliceAuth, StandardPermission.GET);
 
     accessController.revoke(controllerWrapper.authenticationContext.getPrincipal(),
         Authorizable.fromEntityId(NS));
 
-    assertAuthorizationFailure(authEnforcementService, NS, ALICE, StandardPermission.GET);
-    assertAuthorizationFailure(authEnforcementService, NS, ALICE, StandardPermission.UPDATE);
-    authEnforcementService.enforce(ds, BOB, StandardPermission.UPDATE);
+    assertAuthorizationFailure(authEnforcementService, NS, aliceAuth, StandardPermission.GET);
+    assertAuthorizationFailure(authEnforcementService, NS, aliceAuth, StandardPermission.UPDATE);
+    authEnforcementService.enforce(ds, bobAuth, StandardPermission.UPDATE);
 
     verify(controllerWrapper.mockMetricsContext, times(4))
         .increment(Constants.Metrics.Authorization.EXTENSION_CHECK_SUCCESS_COUNT, 1);
@@ -307,7 +317,14 @@ public class DefaultAccessEnforcerTest extends AuthorizationTestBase {
   }
 
   @Test
-  public void testIsVisible() throws AccessException {
+  public void testIsVisible() throws IOException, AccessException {
+    Principal aliceAuth = new Principal("alice", Principal.PrincipalType.USER, null,
+        new Credential(signToken("alice", IdentifierType.EXTERNAL, Collections.emptyList()),
+            Credential.CredentialType.EXTERNAL));
+    Principal bobAuth = new Principal("bob", Principal.PrincipalType.USER, null,
+        new Credential(signToken("bob", IdentifierType.EXTERNAL, Collections.emptyList()),
+            Credential.CredentialType.EXTERNAL));
+
     ControllerWrapper controllerWrapper = createControllerWrapper(CCONF, SCONF, null);
     AccessControllerSpi accessController = controllerWrapper.accessController;
     final DefaultAccessEnforcer authEnforcementService = controllerWrapper.defaultAccessEnforcer;
@@ -341,19 +358,21 @@ public class DefaultAccessEnforcerTest extends AuthorizationTestBase {
         Authorizable.fromEntityId(ds22), BOB, Collections.singleton(StandardPermission.UPDATE));
 
     Set<NamespaceId> namespaces = ImmutableSet.of(ns1, ns2);
-    Assert.assertEquals(namespaces.size(), authEnforcementService.isVisible(namespaces, ALICE).size());
-    Assert.assertEquals(namespaces.size(), authEnforcementService.isVisible(namespaces, BOB).size());
+    Assert.assertEquals(namespaces.size(),
+        authEnforcementService.isVisible(namespaces, aliceAuth).size());
+    Assert.assertEquals(namespaces.size(),
+        authEnforcementService.isVisible(namespaces, bobAuth).size());
     Set<DatasetId> expectedDatasetIds = ImmutableSet.of(ds11, ds21, ds23);
     Assert.assertEquals(expectedDatasetIds.size(),
-        authEnforcementService.isVisible(expectedDatasetIds, ALICE).size());
+        authEnforcementService.isVisible(expectedDatasetIds, aliceAuth).size());
     expectedDatasetIds = ImmutableSet.of(ds12, ds22);
     Assert.assertEquals(Collections.EMPTY_SET,
-        authEnforcementService.isVisible(expectedDatasetIds, ALICE));
+        authEnforcementService.isVisible(expectedDatasetIds, aliceAuth));
     expectedDatasetIds = ImmutableSet.of(ds11, ds12, ds22);
     Assert.assertEquals(expectedDatasetIds.size(),
-        authEnforcementService.isVisible(expectedDatasetIds, BOB).size());
+        authEnforcementService.isVisible(expectedDatasetIds, bobAuth).size());
     expectedDatasetIds = ImmutableSet.of(ds21, ds23);
-    Assert.assertTrue(authEnforcementService.isVisible(expectedDatasetIds, BOB).isEmpty());
+    Assert.assertTrue(authEnforcementService.isVisible(expectedDatasetIds, bobAuth).isEmpty());
     verify(controllerWrapper.mockMetricsContext, times(6))
         .increment(Constants.Metrics.Authorization.NON_INTERNAL_VISIBILITY_CHECK_COUNT, 1);
     verify(controllerWrapper.mockMetricsContext, times(6))
@@ -574,6 +593,9 @@ public class DefaultAccessEnforcerTest extends AuthorizationTestBase {
 
   @Test
   public void testMetricsContextNotCalledIfDisabled() throws IOException, AccessException {
+    Principal aliceAuth = new Principal("alice", Principal.PrincipalType.USER, null,
+        new Credential(signToken("alice", IdentifierType.EXTERNAL, Collections.emptyList()),
+            Credential.CredentialType.EXTERNAL));
     CConfiguration cConfCopy = CConfiguration.copy(CCONF);
     cConfCopy.setBoolean(Constants.Metrics.AUTHORIZATION_METRICS_ENABLED, false);
     ControllerWrapper controllerWrapper = createControllerWrapper(cConfCopy, SCONF, null);
@@ -582,7 +604,7 @@ public class DefaultAccessEnforcerTest extends AuthorizationTestBase {
     accessController.grant(controllerWrapper.authenticationContext.getPrincipal(),
         Authorizable.fromEntityId(NS), ALICE,
         ImmutableSet.of(StandardPermission.GET, StandardPermission.UPDATE));
-    accessEnforcer.enforce(NS, ALICE,
+    accessEnforcer.enforce(NS, aliceAuth,
         ImmutableSet.of(StandardPermission.GET, StandardPermission.UPDATE));
     verify(controllerWrapper.mockMetricsContext, times(0))
         .increment(any(String.class), any(Long.class));

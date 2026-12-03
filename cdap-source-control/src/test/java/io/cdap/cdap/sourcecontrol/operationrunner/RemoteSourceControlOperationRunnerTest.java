@@ -151,7 +151,7 @@ public class RemoteSourceControlOperationRunnerTest extends SourceControlTestBas
                                                                                  .newInstance());
 
     httpService = new CommonNettyHttpServiceBuilder(cConf, "test", new NoOpMetricsCollectionService(), true,
-                                                    auditLogContexts -> {}, new NoOpAeadCipher())
+                                                    auditLogContexts -> {})
       .setHttpHandlers(
         new TaskWorkerHttpHandlerInternal(cConf, discoveryService, discoveryService, className -> {
         }, new NoOpMetricsCollectionService()),

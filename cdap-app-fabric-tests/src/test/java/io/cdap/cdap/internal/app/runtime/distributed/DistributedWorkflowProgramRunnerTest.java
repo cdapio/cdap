@@ -37,8 +37,7 @@ import io.cdap.cdap.app.runtime.ProgramRunner;
 import io.cdap.cdap.app.runtime.ProgramRunnerFactory;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
-import io.cdap.cdap.common.encryption.AeadCipher;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.KafkaClientModule;
@@ -70,6 +69,7 @@ import io.cdap.cdap.proto.id.ProgramId;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.guice.SecureStoreServerModule;
 import java.io.IOException;
 import java.util.Collections;
@@ -289,6 +289,8 @@ public class DistributedWorkflowProgramRunnerTest {
         new DefaultMessagingClientModule(),
         new AuditModule(),
         CoreSecurityRuntimeModule.getDistributedModule(cConf),
+        new UserCredentialAeadEncryptionModule(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new AuthenticationContextModules().getNoOpModule(),
         new AuthorizationModule(),
         new AuthorizationEnforcementModule().getMasterModule(),
@@ -304,8 +306,6 @@ public class DistributedWorkflowProgramRunnerTest {
           protected void configure() {
             // TODO (CDAP-14677): find a better way to inject metadata publisher
             bind(MetadataServiceClient.class).to(DefaultMetadataServiceClient.class);
-            bind(AeadCipher.class).annotatedWith(Names.named("UserCredentialEncryption")).to(
-                  NoOpAeadCipher.class);
           }
         });
 

@@ -43,6 +43,9 @@ import io.cdap.cdap.common.internal.remote.RemoteTaskExecutor;
 import io.cdap.cdap.common.internal.remote.TaskDelegationSpec;
 import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.LoopbackLocalVerifier;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
 import io.cdap.cdap.common.security.auth.TokenClaimsCodec;
 import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.common.service.Services;
@@ -135,8 +138,12 @@ public class RemoteTaskExecutorSecurityTest {
     cipherService = secInjector.getInstance(CredentialCipherService.class);
 
     workerServer = new CommonNettyHttpServiceBuilder(
-        cConf, "task-worker-security-test", new NoOpMetricsCollectionService(), false,
-        auditLogContexts -> { }, new NoOpAeadCipher())
+        cConf, "task-worker-security-test", new NoOpMetricsCollectionService(),
+        ChannelAuthenticationMode.LOOPBACK_LOCAL,
+        new ServiceEndpointAuthPolicy(),
+        new LoopbackLocalVerifier(),
+        auditLogContexts -> { })
+        .setHost("127.0.0.1")
         .setHttpHandlers(new CapturingTaskWorkerHandler())
         .build();
     workerServer.start();
@@ -207,7 +214,7 @@ public class RemoteTaskExecutorSecurityTest {
   @Test
   public void testSystemCallerMintsReadOnlyTaskDelegationWithPatKeyAndNeverLeaksSystemToken()
       throws Exception {
-    // Simulate a Zone 3 SYSTEM caller on the thread (must NEVER be forwarded to TaskWorker!).
+    // Simulate a master-service SYSTEM caller on the thread (must NEVER be forwarded to TaskWorker!).
     long now = System.currentTimeMillis();
     AccessToken sysToken = tokenManager.signIdentifier(new UserIdentity(
         "cdap-master", UserIdentity.IdentifierType.INTERNAL,
@@ -254,6 +261,31 @@ public class RemoteTaskExecutorSecurityTest {
     Assert.assertEquals(Optional.of("github-pat-key"), claims.getAllowedSecureKey());
     Assert.assertEquals(Optional.of("alice"), claims.getOnBehalfOfUser());
     Assert.assertTrue(claims.isReadOnlyScope());
+  }
+
+  /**
+   * Verifies {@link RemoteTaskExecutor} fails closed with {@link IllegalArgumentException} when
+   * dispatching a {@code TASK_WORKER} request without a target namespace on either the
+   * {@link TaskDelegationSpec} or {@link RunnableTaskRequest} (never silently binding to
+   * {@code "default"}).
+   */
+  @Test
+  public void testTaskWorkerDispatchFailsClosedWithoutNamespace() throws Exception {
+    Credential layer1 = cipherService.wrapExternalCredential("alice", "oauth-bearer");
+    SecurityRequestContext.setUserId("alice");
+    SecurityRequestContext.setUserCredential(layer1);
+
+    RemoteTaskExecutor executor = createTaskWorkerExecutor();
+    RunnableTaskRequest noNamespaceReq = RunnableTaskRequest.getBuilder("com.example.NoNsTask")
+        .build();
+    try {
+      executor.runTask(noNamespaceReq);
+      Assert.fail("Expected IllegalArgumentException when no target namespace is specified");
+    } catch (IllegalArgumentException expected) {
+      Assert.assertTrue(expected.getMessage().contains("Target namespace"));
+    }
+    Assert.assertNull("Worker must not have been invoked without a bound namespace",
+        CAPTURED_TOKEN.get());
   }
 
   private RemoteTaskExecutor createTaskWorkerExecutor() {

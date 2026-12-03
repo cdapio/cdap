@@ -23,9 +23,6 @@ import io.cdap.cdap.common.HttpExceptionHandler;
 import io.cdap.cdap.common.auditlogging.AuditLogSetterHook;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
-import io.cdap.cdap.common.encryption.AeadCipher;
-import io.cdap.cdap.common.encryption.CredentialCipherService;
-import io.cdap.cdap.common.encryption.EncryptionExemptionHook;
 import io.cdap.cdap.common.feature.DefaultFeatureFlagsProvider;
 import io.cdap.cdap.common.metrics.MetricsReporterHook;
 import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
@@ -39,8 +36,12 @@ import io.cdap.http.ChannelPipelineModifier;
 import io.cdap.http.HandlerHook;
 import io.cdap.http.HttpHandler;
 import io.cdap.http.NettyHttpService;
+import io.netty.channel.ChannelHandler;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandler;
 import io.netty.channel.ChannelPipeline;
 import io.netty.util.concurrent.EventExecutor;
+import io.netty.util.concurrent.EventExecutorGroup;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -49,12 +50,12 @@ import java.util.Objects;
 import javax.annotation.Nullable;
 
 /**
- * Provides a {@link NettyHttpService.Builder} preconfigured with CDAP's mandatory security
- * pipeline, anti-pipelining request guard, metrics, and audit hooks.
+ * Provides a {@link NettyHttpService.Builder} preconfigured with CDAP's mandatory 3-stage security
+ * pipeline ({@link RequestGuardChannelHandler}, {@link AuthenticationHandlerHook},
+ * {@link SecurityContextChannelHandler}, and {@link AuditLogChannelHandler}), metrics, and audit
+ * hooks.
  */
 public class CommonNettyHttpServiceBuilder extends NettyHttpService.Builder {
-
-  public static final String AUTHENTICATOR_NAME = "authenticator";
 
   private final CConfiguration cConf;
   private final ChannelAuthenticationMode authenticationMode;
@@ -65,19 +66,12 @@ public class CommonNettyHttpServiceBuilder extends NettyHttpService.Builder {
   private final boolean auditLoggingEnabled;
   @Nullable
   private final AuditLogWriter auditLogWriter;
-  @Nullable
-  private final AeadCipher userEncryptionAeadCipher;
-  @Nullable
-  private final CredentialCipherService credentialCipherService;
 
-  private boolean resolvedHandlerAuthEnabled;
   @Nullable
   private String configuredHost;
   @Nullable
   private Iterable<? extends HandlerHook> configuredHooks;
   private final List<HttpHandler> configuredHandlers = new ArrayList<>();
-  @Nullable
-  private ChannelPipelineModifier pipelineModifier;
   @Nullable
   private ChannelPipelineModifier additionalModifier;
 
@@ -85,29 +79,22 @@ public class CommonNettyHttpServiceBuilder extends NettyHttpService.Builder {
    * Creates a {@link CommonNettyHttpServiceBuilder} with an explicit
    * {@link ChannelAuthenticationMode}, {@link ServiceEndpointAuthPolicy}, and
    * {@link CredentialVerifier}.
+   *
+   * @param cConf cluster configuration
+   * @param serviceName name of the HTTP service
+   * @param metricsCollectionService metrics collection service
+   * @param authenticationMode mandatory channel authentication mode
+   * @param endpointAuthPolicy resolved-handler endpoint authorization policy
+   * @param credentialVerifier mode-specific credential verifier (mandatory when security or
+   *     internal auth is enabled)
+   * @param auditLogWriter optional audit log writer
    */
   public CommonNettyHttpServiceBuilder(CConfiguration cConf, String serviceName,
       MetricsCollectionService metricsCollectionService,
       ChannelAuthenticationMode authenticationMode,
       ServiceEndpointAuthPolicy endpointAuthPolicy,
       @Nullable CredentialVerifier credentialVerifier,
-      @Nullable AuditLogWriter auditLogWriter,
-      @Nullable AeadCipher userEncryptionAeadCipher) {
-    this(cConf, serviceName, metricsCollectionService, authenticationMode, endpointAuthPolicy,
-        credentialVerifier, auditLogWriter, userEncryptionAeadCipher, null);
-  }
-
-  /**
-   * Package-private constructor accepting {@link CredentialCipherService} for Phase 2 dual-accept.
-   */
-  CommonNettyHttpServiceBuilder(CConfiguration cConf, String serviceName,
-      MetricsCollectionService metricsCollectionService,
-      ChannelAuthenticationMode authenticationMode,
-      ServiceEndpointAuthPolicy endpointAuthPolicy,
-      @Nullable CredentialVerifier credentialVerifier,
-      @Nullable AuditLogWriter auditLogWriter,
-      @Nullable AeadCipher userEncryptionAeadCipher,
-      @Nullable CredentialCipherService credentialCipherService) {
+      @Nullable AuditLogWriter auditLogWriter) {
     super(serviceName);
     this.cConf = Objects.requireNonNull(cConf, "cConf");
     this.metricsCollectionService = Objects.requireNonNull(metricsCollectionService,
@@ -116,12 +103,9 @@ public class CommonNettyHttpServiceBuilder extends NettyHttpService.Builder {
     this.endpointAuthPolicy = Objects.requireNonNull(endpointAuthPolicy, "endpointAuthPolicy");
     this.credentialVerifier = credentialVerifier;
     this.auditLogWriter = auditLogWriter;
-    this.userEncryptionAeadCipher = userEncryptionAeadCipher;
-    this.credentialCipherService = credentialCipherService;
 
     FeatureFlagsProvider featureFlagsProvider = new DefaultFeatureFlagsProvider(cConf);
     this.auditLoggingEnabled = Feature.DATAPLANE_AUDIT_LOGGING.isEnabled(featureFlagsProvider);
-    this.resolvedHandlerAuthEnabled = false;
 
     this.setExceptionHandler(new HttpExceptionHandler());
     this.configuredHooks = Collections.unmodifiableList(Arrays.asList(
@@ -130,36 +114,23 @@ public class CommonNettyHttpServiceBuilder extends NettyHttpService.Builder {
   }
 
   /**
-   * Legacy constructor retained strictly during Phase 1-2 test migration before removal in Phase 4.
+   * Convenience test constructor for unauthenticated ({@code security.enabled=false}) unit test
+   * servers. Fails fast if {@code security.enabled=true} or
+   * {@code security.internal.auth.enabled=true} because no {@link CredentialVerifier} is supplied.
    *
    * @param cConf cluster configuration
    * @param serviceName service name
    * @param metricsCollectionService metrics service
-   * @param workerDecryptionEnabled whether worker decryption was enabled
-   * @param auditLogWriter audit log writer
-   * @param userEncryptionAeadCipher AEAD cipher
+   * @param strictMode whether to classify the builder as {@link ChannelAuthenticationMode#STRICT}
+   * @param auditLogWriter optional audit log writer
    */
   public CommonNettyHttpServiceBuilder(CConfiguration cConf, String serviceName,
-      MetricsCollectionService metricsCollectionService, boolean workerDecryptionEnabled,
-      @Nullable AuditLogWriter auditLogWriter, @Nullable AeadCipher userEncryptionAeadCipher) {
+      MetricsCollectionService metricsCollectionService, boolean strictMode,
+      @Nullable AuditLogWriter auditLogWriter) {
     this(cConf, serviceName, metricsCollectionService,
-        workerDecryptionEnabled ? ChannelAuthenticationMode.STRICT
-            : ChannelAuthenticationMode.LOOPBACK_LOCAL,
+        strictMode ? ChannelAuthenticationMode.STRICT : ChannelAuthenticationMode.LOOPBACK_LOCAL,
         new ServiceEndpointAuthPolicy(),
-        null, auditLogWriter, userEncryptionAeadCipher);
-  }
-
-  /**
-   * Enables the 3-stage resolved-handler authentication pipeline
-   * ({@link RequestGuardChannelHandler} + {@link AuthenticationHandlerHook} +
-   * {@link SecurityContextChannelHandler} + {@link AuditLogChannelHandler}).
-   *
-   * @param enabled {@code true} to activate resolved-handler authentication
-   * @return this builder
-   */
-  public CommonNettyHttpServiceBuilder setResolvedHandlerAuthEnabled(boolean enabled) {
-    this.resolvedHandlerAuthEnabled = enabled;
-    return this;
+        null, auditLogWriter);
   }
 
   /**
@@ -206,18 +177,6 @@ public class CommonNettyHttpServiceBuilder extends NettyHttpService.Builder {
   }
 
   /**
-   * Replaces the default pipeline modifier. Retained only until Phase 4 cleanup.
-   *
-   * @param channelPipelineModifier custom pipeline modifier
-   * @return this builder
-   */
-  public NettyHttpService.Builder replaceDefaultChannelPipelineModifier(
-      ChannelPipelineModifier channelPipelineModifier) {
-    pipelineModifier = channelPipelineModifier;
-    return this;
-  }
-
-  /**
    * Appends an additional pipeline modifier after the mandatory security pipeline.
    *
    * @param additionalPipelineModifier modifier to append
@@ -233,31 +192,26 @@ public class CommonNettyHttpServiceBuilder extends NettyHttpService.Builder {
   public NettyHttpService build() {
     boolean securityEnabled = cConf.getBoolean(Constants.Security.ENABLED);
     boolean internalAuthEnabled = cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED);
-    if ((securityEnabled || internalAuthEnabled) && credentialVerifier != null) {
+    boolean enforceAuth = securityEnabled || internalAuthEnabled;
+    if (enforceAuth) {
+      if (credentialVerifier == null) {
+        throw new IllegalStateException(
+            "CredentialVerifier is mandatory for service in mode " + authenticationMode
+                + " when security or internal auth is enabled");
+      }
       credentialVerifier.validateBindAddress(configuredHost);
     }
 
-    boolean useResolvedAuth = ((resolvedHandlerAuthEnabled && securityEnabled)
-        || internalAuthEnabled) && credentialVerifier != null;
-
-    // Install mandatory pre-router RequestGuardChannelHandler and executor security handler.
-    ChannelPipelineModifier securityModifier = pipelineModifier != null
-        ? pipelineModifier
-        : buildSecurityPipelineModifier(securityEnabled, useResolvedAuth);
-
+    ChannelPipelineModifier securityModifier = buildSecurityPipelineModifier(enforceAuth);
     ChannelPipelineModifier combined = combine(securityModifier, additionalModifier);
-    if (combined != null) {
-      super.setChannelPipelineModifier(combined);
-    }
+    super.setChannelPipelineModifier(combined);
 
     List<HandlerHook> finalHooks = new ArrayList<>();
-    if (useResolvedAuth) {
+    if (enforceAuth) {
       ServiceEndpointAuthPolicy effectivePolicy = resolveEffectivePolicy();
       RequestAuthenticator authenticator = new RequestAuthenticator(
           credentialVerifier, effectivePolicy, metricsCollectionService);
       finalHooks.add(new AuthenticationHandlerHook(authenticator));
-    } else {
-      finalHooks.add(new EncryptionExemptionHook());
     }
     if (configuredHooks != null) {
       for (HandlerHook hook : configuredHooks) {
@@ -285,14 +239,12 @@ public class CommonNettyHttpServiceBuilder extends NettyHttpService.Builder {
 
   /**
    * Constructs the mandatory Netty pipeline modifier installing Stage 1
-   * ({@link RequestGuardChannelHandler} before {@code "router"}) and Stage 3
-   * ({@link SecurityContextChannelHandler} + {@link AuditLogChannelHandler}, or legacy
-   * {@link AuthenticationChannelHandler} prior to Phase 3 switchover).
+   * ({@link RequestGuardChannelHandler} on the I/O event loop) and, when authentication is active,
+   * moving {@code "router"} onto {@code dispatcher}'s worker executor group wrapped in
+   * {@link WorkerRoutingChannelHandler} alongside Stage 3 ({@link SecurityContextChannelHandler}
+   * and {@link AuditLogChannelHandler} before {@code "dispatcher"}).
    */
-  private ChannelPipelineModifier buildSecurityPipelineModifier(boolean securityEnabled,
-      boolean useResolvedAuth) {
-    boolean workerDecryptionEnabled = authenticationMode == ChannelAuthenticationMode.STRICT
-        || authenticationMode == ChannelAuthenticationMode.PROXY_PASSTHROUGH;
+  private ChannelPipelineModifier buildSecurityPipelineModifier(boolean enforceAuth) {
     return new ChannelPipelineModifier() {
       @Override
       public void modify(ChannelPipeline pipeline) {
@@ -303,22 +255,32 @@ public class CommonNettyHttpServiceBuilder extends NettyHttpService.Builder {
           pipeline.addBefore("router", RequestGuardChannelHandler.HANDLER_NAME,
               new RequestGuardChannelHandler(metricsCollectionService));
         }
-        if (!securityEnabled && !useResolvedAuth) {
+        if (!enforceAuth) {
           return;
         }
-        EventExecutor executor = pipeline.context("dispatcher").executor();
-        if (useResolvedAuth) {
-          pipeline.addBefore(executor, "dispatcher", SecurityContextChannelHandler.HANDLER_NAME,
-              new SecurityContextChannelHandler(metricsCollectionService));
-          pipeline.addBefore(executor, "dispatcher", AuditLogChannelHandler.HANDLER_NAME,
-              new AuditLogChannelHandler(auditLoggingEnabled, auditLogWriter));
-        } else {
-          pipeline.addBefore(executor, "dispatcher", AUTHENTICATOR_NAME,
-              new AuthenticationChannelHandler(
-                  cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED),
-                  auditLoggingEnabled, workerDecryptionEnabled,
-                  auditLogWriter, userEncryptionAeadCipher, credentialCipherService));
+        ChannelHandlerContext dispatcherCtx = pipeline.context("dispatcher");
+        EventExecutor dispatcherExecutor =
+            dispatcherCtx != null ? dispatcherCtx.executor() : null;
+        EventExecutorGroup executorGroup =
+            dispatcherExecutor == null || dispatcherExecutor == pipeline.channel().eventLoop()
+                ? null
+                : (dispatcherExecutor.parent() != null
+                    ? dispatcherExecutor.parent()
+                    : dispatcherExecutor);
+        if (pipeline.context("router") != null) {
+          ChannelHandler routerHandler = pipeline.remove("router");
+          if (!(routerHandler instanceof ChannelInboundHandler)) {
+            throw new IllegalStateException(
+                "Expected ChannelInboundHandler for 'router', got "
+                    + routerHandler.getClass().getName());
+          }
+          pipeline.addBefore(executorGroup, "dispatcher", "router",
+              new WorkerRoutingChannelHandler((ChannelInboundHandler) routerHandler));
         }
+        pipeline.addBefore(executorGroup, "dispatcher", SecurityContextChannelHandler.HANDLER_NAME,
+            new SecurityContextChannelHandler(metricsCollectionService));
+        pipeline.addBefore(executorGroup, "dispatcher", AuditLogChannelHandler.HANDLER_NAME,
+            new AuditLogChannelHandler(auditLoggingEnabled, auditLogWriter));
       }
     };
   }

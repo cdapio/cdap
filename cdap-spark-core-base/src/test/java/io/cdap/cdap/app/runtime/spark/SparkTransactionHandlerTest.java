@@ -78,8 +78,7 @@ public class SparkTransactionHandlerTest {
     txClient = new InMemoryTxSystemClient(txManager);
 
     httpServiceFactory = new CommonNettyHttpServiceFactory(CConfiguration.create(),
-        new NoOpMetricsCollectionService(), auditLogContexts -> { }, new NoOpAeadCipher(),
-        Collections.emptyMap());
+        new NoOpMetricsCollectionService(), auditLogContexts -> { }, Collections.emptyMap());
     sparkTxHandler = new SparkTransactionHandler(txClient);
     httpService = new SparkDriverHttpService("test", InetAddress.getLoopbackAddress().getCanonicalHostName(),
                                              httpServiceFactory, null, sparkTxHandler);

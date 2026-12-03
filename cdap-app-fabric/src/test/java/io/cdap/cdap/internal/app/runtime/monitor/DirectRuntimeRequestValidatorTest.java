@@ -36,24 +36,29 @@ import io.cdap.cdap.api.service.ServiceUnavailableException;
 import io.cdap.cdap.app.store.Store;
 import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.GoneException;
-import io.cdap.cdap.common.HttpExceptionHandler;
 import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.app.RunIds;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.discovery.URIScheme;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.guice.NamespaceAdminTestModule;
-import io.cdap.cdap.common.http.AuthenticationChannelHandler;
+import io.cdap.cdap.common.guice.NoOpAuditLogModule;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.internal.remote.DefaultInternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.NoOpRemoteAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.EndpointAuthPolicyFragment;
+import io.cdap.cdap.common.security.auth.EndpointAuthRule;
 import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
 import io.cdap.cdap.common.security.auth.VerifiedCaller;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.utils.TimeProvider;
@@ -87,6 +92,7 @@ import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.InternalAccessEnforcer;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authentication.UnauthenticatedException;
@@ -99,16 +105,13 @@ import io.cdap.cdap.spi.data.transaction.TransactionRunner;
 import io.cdap.cdap.spi.data.transaction.TransactionRunners;
 import io.cdap.cdap.store.StoreDefinition;
 import io.cdap.http.AbstractHttpHandler;
-import io.cdap.http.ChannelPipelineModifier;
 import io.cdap.http.HttpResponder;
 import io.cdap.http.NettyHttpService;
-import io.netty.channel.ChannelPipeline;
 import io.netty.handler.codec.http.DefaultHttpRequest;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
-import io.netty.util.concurrent.EventExecutor;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.util.Base64;
@@ -1482,8 +1485,17 @@ public class DirectRuntimeRequestValidatorTest {
         new ConfigModule(secConf),
         new IOModule(),
         new InMemoryDiscoveryModule(),
+        new NoOpAuditLogModule(),
+        new UserCredentialAeadEncryptionModule(),
         new CoreSecurityRuntimeModule().getInMemoryModules(),
-        new AuthenticationContextModules().getMasterModule());
+        new AuthenticationContextModules().getMasterModule(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
+        new AbstractModule() {
+          @Override
+          protected void configure() {
+            bind(MetricsCollectionService.class).to(NoOpMetricsCollectionService.class);
+          }
+        });
 
     TokenManager secTokenManager = secInjector.getInstance(TokenManager.class);
     Services.startAndWait(secTokenManager);
@@ -1509,19 +1521,20 @@ public class DirectRuntimeRequestValidatorTest {
           secCodec.encode(runtimeAccessToken));
 
       AtomicReference<String> receivedTokenHeader = new AtomicReference<>();
-      NettyHttpService appFabricService = NettyHttpService.builder(Constants.Service.APP_FABRIC_HTTP)
+      ServiceEndpointAuthPolicy endpointAuthPolicy = new ServiceEndpointAuthPolicy(
+          Collections.singletonList(
+              new EndpointAuthPolicyFragment.Builder("test-enforced-run-record")
+                  .addRule(EnforcedRunRecordHandler.class, "getRun", "GET",
+                      new EndpointAuthRule.Builder()
+                          .allowDirectTiers(CallerTrustTier.SYSTEM, CallerTrustTier.RUNTIME)
+                          .build())
+                  .build()));
+      CommonNettyHttpServiceFactory serviceFactory =
+          secInjector.getInstance(CommonNettyHttpServiceFactory.class);
+      NettyHttpService appFabricService = serviceFactory.builder(
+              Constants.Service.APP_FABRIC_HTTP, ChannelAuthenticationMode.STRICT,
+              endpointAuthPolicy)
           .setHost(InetAddress.getLocalHost().getCanonicalHostName())
-          .setExceptionHandler(new HttpExceptionHandler())
-          .setChannelPipelineModifier(new ChannelPipelineModifier() {
-            @Override
-            public void modify(ChannelPipeline pipeline) {
-              // Use dispatcher's EventExecutor so AuthenticationChannelHandler and the HTTP
-              // handler share the same thread for SecurityRequestContext (ThreadLocal).
-              EventExecutor executor = pipeline.context("dispatcher").executor();
-              pipeline.addBefore(executor, "dispatcher", "authenticator",
-                  new AuthenticationChannelHandler(true, false, false, null, null));
-            }
-          })
           .setHttpHandlers(new EnforcedRunRecordHandler(
               receivedTokenHeader, internalAccessEnforcer, systemAuthContext, runRecord))
           .build();
@@ -1555,7 +1568,7 @@ public class DirectRuntimeRequestValidatorTest {
         try {
           realFetcher.getRunRecordMeta(runId);
           Assert.fail("Expected RemoteProgramRunRecordFetcher with caller RUNTIME token to fail");
-        } catch (RetryableException expected) {
+        } catch (UnauthorizedException expected) {
           Assert.assertTrue(expected.getMessage()
               .contains("Invalid internal access token type; got 'RUNTIME', want 'INTERNAL'"));
           Assert.assertEquals(

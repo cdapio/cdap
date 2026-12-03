@@ -1720,13 +1720,6 @@ public final class Constants {
     public static final String INTERNAL_AUTH_ENABLED = "security.internal.auth.enabled";
 
     /**
-     * This is a backwards compatibility measure which disables the usage of the
-     * RuntimeIdentityHandler.
-     */
-    public static final String RUNTIME_IDENTITY_COMPATIBILITY_ENABLED =
-        "security.runtime.identity.compatibility.enabled";
-
-    /**
      * App Fabric.
      */
     @SuppressWarnings("checkstyle:AbbreviationAsWordInName")
@@ -1832,8 +1825,8 @@ public final class Constants {
        */
       public static final String SPARK_RUNTIME_TOKEN = "security.authentication.spark.runtime.token";
       /**
-       * Guice {@code @Named} binding key for the Zone 3 control-plane {@code SYSTEM}
-       * {@code InternalAuthenticator}. Bound strictly in master/control-plane injectors.
+       * Guice {@code @Named} binding key for the master-service {@code SYSTEM}
+       * {@code InternalAuthenticator}. Bound strictly in system/master service injectors.
        */
       public static final String SYSTEM_INTERNAL_AUTHENTICATOR = "system";
       /**
@@ -2097,12 +2090,6 @@ public final class Constants {
        */
       public static final String DATA_STORAGE_ENCRYPTION_PROPERTIES_PREFIX =
           "security.encryption.data.storage.encryption.properties.";
-
-      /**
-       * Associated Data for user credential encryption.
-       */
-      public static final String USER_CREDENTIAL_ENCRYPTION_ASSOCIATED_DATA
-          = "UserCredentialEncryptionAD";
 
       /**
        * Associated data for task worker credential encryption.

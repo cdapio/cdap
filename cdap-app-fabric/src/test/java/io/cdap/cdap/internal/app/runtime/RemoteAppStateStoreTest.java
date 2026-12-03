@@ -95,7 +95,7 @@ public class RemoteAppStateStoreTest {
     remoteClientFactory = new RemoteClientFactory(discoveryService,
                                                   new DefaultInternalAuthenticator(new AuthenticationTestContext()));
     httpService = new CommonNettyHttpServiceBuilder(cConf, "appfabric", new NoOpMetricsCollectionService(), true,
-                                                    auditLogContexts -> {}, new NoOpAeadCipher())
+                                                    auditLogContexts -> {})
       .setHttpHandlers(new AppStateHandler(applicationLifecycleService, namespaceAdmin,
           new NoOpAccessController(),
           new AuthenticationTestContext(),

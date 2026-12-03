@@ -68,6 +68,7 @@ public class MetadataAdminAuthorizationTest {
   public static final TemporaryFolder TEMPORARY_FOLDER = new TemporaryFolder();
   private static final Principal ALICE = new Principal("alice", Principal.PrincipalType.USER);
 
+  private static Injector injector;
   private static CConfiguration cConf;
   private static MetadataAdmin metadataAdmin;
   private static RoleController roleController;
@@ -78,7 +79,7 @@ public class MetadataAdminAuthorizationTest {
   @BeforeClass
   public static void setup() throws Exception {
     cConf = createCconf();
-    final Injector injector = AppFabricTestHelper.getInjector(cConf);
+    injector = AppFabricTestHelper.getInjector(cConf);
     metadataAdmin = injector.getInstance(MetadataAdmin.class);
     roleController = injector.getInstance(RoleController.class);
     permissionManager = injector.getInstance(PermissionManager.class);
@@ -103,7 +104,7 @@ public class MetadataAdminAuthorizationTest {
 
   @Test
   public void testSearch() throws Exception {
-    SecurityRequestContext.setUserId(ALICE.getName());
+    AppFabricTestHelper.actAsExternalUser(injector, ALICE.getName());
     ApplicationId applicationId = NamespaceId.DEFAULT.app(AllProgramsApp.NAME);
     // grant all the privileges needed to deploy the app
     permissionManager.grant(Authorizable.fromEntityId(NamespaceId.DEFAULT), ALICE,
@@ -168,12 +169,13 @@ public class MetadataAdminAuthorizationTest {
       .setLimit(Integer.MAX_VALUE)
       .build();
     Tasks.waitFor(false, () -> metadataAdmin.search(searchRequest).getResults().isEmpty(), 5, TimeUnit.SECONDS);
-    SecurityRequestContext.setUserId("bob");
+    AppFabricTestHelper.actAsExternalUser(injector, "bob");
     Assert.assertTrue(metadataAdmin.search(searchRequest).getResults().isEmpty());
   }
 
   @AfterClass
   public static void tearDown() {
+    SecurityRequestContext.reset();
     Services.stopAndWait(appFabricServer);
     Services.stopAndWait(appFabricProcessor);
     AppFabricTestHelper.shutdown();

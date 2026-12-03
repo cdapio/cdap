@@ -295,6 +295,7 @@ public class RuntimeTokenEndToEndTest {
         new StorageModule(),
         new MessagingServerRuntimeModule().getInMemoryModules(),
         new CoreSecurityRuntimeModule().getInMemoryModules(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new AuthenticationContextModules().getNoOpModule(),
         new AuthorizationEnforcementModule().getNoOpModules(),
         new AbstractModule() {
@@ -603,7 +604,7 @@ public class RuntimeTokenEndToEndTest {
     Assert.assertEquals(1L, counter("runtime.token.validation.failure.api_not_allowed"));
 
     // Legacy INTERNAL token on scoped run is counted in report-only and re-signed into a 60s
-    // run-bound RUNTIME token so Zone 3 never receives legacy (INTERNAL, "runtime") tokens
+    // run-bound RUNTIME token so internal services never receive legacy (INTERNAL, "runtime") tokens
     assertCallbackStatus(legacyCallbackClient, wfRun, Constants.Service.SECURE_STORE_SERVICE,
         "v3/namespaces/ns1/securekeys/sec-ok", HttpURLConnection.HTTP_OK);
     assertExchangedRuntimeToken(appFabricHandler.capture.pollLast(), legacyToken, wfRun);
@@ -857,6 +858,7 @@ public class RuntimeTokenEndToEndTest {
         new UserCredentialAeadEncryptionModule(),
         new AuthenticationContextModules().getNoOpModule(),
         new AuthorizationEnforcementModule().getNoOpModules(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.PREVIEW_RUNNER),
         new MessagingServerRuntimeModule().getInMemoryModules(),
         new AbstractModule() {
           @Override

@@ -46,6 +46,7 @@ import io.cdap.cdap.metrics.guice.MetricsClientRuntimeModule;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
+import io.cdap.cdap.security.auth.verifier.SecurityStartupValidator;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
 import io.cdap.cdap.security.authorization.InternalAccessEnforcer;
@@ -71,6 +72,8 @@ public class MessagingServiceTwillRunnable extends AbstractMasterTwillRunnable {
 
   @Override
   protected void addServices(List<? super Service> services) {
+    injector.getInstance(SecurityStartupValidator.class)
+        .validateMasterServiceStartup(true, false);
     if (SecurityUtil.isInternalAuthEnabled(getCConfiguration())) {
       services.add(injector.getInstance(TokenManager.class));
     }

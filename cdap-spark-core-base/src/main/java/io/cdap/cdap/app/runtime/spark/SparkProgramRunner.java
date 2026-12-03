@@ -234,7 +234,8 @@ public final class SparkProgramRunner extends AbstractProgramRunnerWithPlugin
       SparkSubmitter submitter;
       // If MasterEnvironment is not available, use non-master env spark submitters
       MasterEnvironment masterEnv = MasterEnvironments.getMasterEnvironment();
-      if (masterEnv != null && sparkCConf.getBoolean(Constants.Environment.PROGRAM_SUBMISSION_MASTER_ENV_ENABLED, true)) {
+      if (masterEnv != null
+          && sparkCConf.getBoolean(Constants.Environment.PROGRAM_SUBMISSION_MASTER_ENV_ENABLED, true)) {
         submitter = new MasterEnvironmentSparkSubmitter(sparkCConf, locationFactory, host, runtimeContext,
                                                         masterEnv, options, commonNettyHttpServiceFactory);
       } else {
