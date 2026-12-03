@@ -160,7 +160,7 @@ public class PredefinedAutoScaling {
   AutoscalingPolicyServiceClient getAutoscalingPolicyServiceClient()
       throws IOException {
     CredentialsProvider credentialsProvider = FixedCredentialsProvider.create(
-        dataprocConf.getDataprocCredentials());
+        dataprocConf.getComputeCredential());
 
     String rootUrl = Optional.ofNullable(dataprocConf.getRootUrl())
         .orElse(ClusterControllerSettings.getDefaultEndpoint());
