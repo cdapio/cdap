@@ -21,7 +21,11 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import io.cdap.cdap.api.security.store.SecureStore;
 import io.cdap.cdap.common.NotFoundException;
+import io.cdap.cdap.common.conf.CConfiguration;
+import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.proto.ApplicationDetail;
 import io.cdap.cdap.proto.id.ApplicationReference;
 import io.cdap.cdap.proto.id.NamespaceId;
@@ -251,6 +255,7 @@ public class InMemorySourceControlOperationRunnerTest extends SourceControlTestB
     RepositoryApp app2 = new RepositoryApp("file2.some", "testHash2");
 
     Mockito.doReturn(FAKE_COMMIT_HASH).when(mockRepositoryManager).cloneRemote();
+    Mockito.doReturn(tmpRepoDirPath).when(mockRepositoryManager).getRepositoryRoot();
     Mockito.doReturn(tmpRepoDirPath).when(mockRepositoryManager).getBasePath();
     Mockito.doReturn(file1.getFileName()).when(mockRepositoryManager)
         .getFileRelativePath(file1.getFileName().toString());
@@ -284,6 +289,7 @@ public class InMemorySourceControlOperationRunnerTest extends SourceControlTestB
     Mockito.doNothing().when(mockRepositoryManager).close();
 
     Path tmpRepoDirPath = baseTempFolder.newFolder().toPath();
+    Mockito.doReturn(tmpRepoDirPath).when(mockRepositoryManager).getRepositoryRoot();
     Mockito.doReturn(tmpRepoDirPath.resolve("missing")).when(mockRepositoryManager).getBasePath();
 
     operationRunner.list(nameSpaceRepository);
@@ -295,6 +301,7 @@ public class InMemorySourceControlOperationRunnerTest extends SourceControlTestB
     Mockito.doNothing().when(mockRepositoryManager).close();
 
     Path tmpRepoDirPath = baseTempFolder.newFolder().toPath();
+    Mockito.doReturn(tmpRepoDirPath).when(mockRepositoryManager).getRepositoryRoot();
     Mockito.doReturn(tmpRepoDirPath).when(mockRepositoryManager).getBasePath();
     Path file1 = tmpRepoDirPath.resolve("file1.some.json");
     Files.write(file1, new byte[]{});
@@ -377,6 +384,159 @@ public class InMemorySourceControlOperationRunnerTest extends SourceControlTestB
     } finally {
       Mockito.verify(mockRepositoryManager, Mockito.times(1)).cloneRemote();
       Mockito.verify(mockRepositoryManager, Mockito.times(1)).close();
+    }
+  }
+
+  @Test
+  public void testPathPrefixTraversalBlockedOnPushPullList() throws Exception {
+    Path outsideDir = baseTempFolder.newFolder("escape-target").toPath();
+    // Pre-create an existing JSON file in an outside directory for list/pull checks.
+    Path existingOutsideDir = outsideDir.resolve("existing");
+    Files.createDirectories(existingOutsideDir);
+    Files.write(existingOutsideDir.resolve(TEST_APP_NAME + ".json"),
+        TEST_APP_SPEC.getBytes(StandardCharsets.UTF_8));
+
+    Path cloneBaseDir = baseTempFolder.newFolder("clone-base").toPath();
+    CConfiguration cConf = CConfiguration.create();
+    cConf.setInt(Constants.SourceControlManagement.GIT_COMMAND_TIMEOUT_SECONDS,
+        GIT_COMMAND_TIMEOUT);
+    cConf.set(Constants.SourceControlManagement.GIT_REPOSITORIES_CLONE_DIRECTORY_PATH,
+        cloneBaseDir.toAbsolutePath().toString());
+    SecureStore mockSecureStore = Mockito.mock(SecureStore.class);
+
+    Path absoluteEscapeDir = outsideDir.resolve("abs-escape");
+    Path relativeEscapeDir = outsideDir.resolve("rel-escape");
+    String[] maliciousPrefixes = new String[]{
+        absoluteEscapeDir.toAbsolutePath().toString(),
+        "../../../../../.." + relativeEscapeDir.toAbsolutePath(),
+        existingOutsideDir.toAbsolutePath().toString(),
+        ".git/hooks"
+    };
+
+    for (String prefix : maliciousPrefixes) {
+      String json = String.format(
+          "{\"provider\":\"GITHUB\",\"link\":\"ignored\",\"defaultBranch\":\"develop\","
+              + "\"pathPrefix\":%s,\"auth\":{\"type\":\"PAT\","
+              + "\"patConfig\":{\"passwordName\":\"GITHUB_TOKEN_NAME\"}}}",
+          GSON.toJson(prefix));
+      RepositoryConfig maliciousConfig = GSON.fromJson(json, RepositoryConfig.class);
+
+      RepositoryManager realManager = Mockito.spy(new RepositoryManager(
+          mockSecureStore, cConf, NAMESPACE, maliciousConfig, new NoOpMetricsCollectionService()));
+      Mockito.doAnswer(inv -> {
+        Files.createDirectories(realManager.getRepositoryRoot());
+        return FAKE_COMMIT_HASH;
+      }).when(realManager).cloneRemote();
+
+      RepositoryManagerFactory factory = Mockito.mock(RepositoryManagerFactory.class);
+      Mockito.doReturn(realManager).when(factory).create(Mockito.any(), Mockito.any());
+      InMemorySourceControlOperationRunner runner =
+          new InMemorySourceControlOperationRunner(factory);
+
+      PushAppOperationRequest pushReq = new PushAppOperationRequest(
+          NAMESPACE, maliciousConfig, testAppDetails, testCommit);
+      try {
+        runner.push(pushReq);
+        Assert.fail("push should block pathPrefix: " + prefix);
+      } catch (SourceControlException e) {
+        // expected
+      }
+
+      NamespaceRepository nsRepo = new NamespaceRepository(NAMESPACE, maliciousConfig);
+      try {
+        runner.list(nsRepo);
+        Assert.fail("list should block pathPrefix: " + prefix);
+      } catch (SourceControlException e) {
+        // expected
+      }
+
+      PullAppOperationRequest pullReq = new PullAppOperationRequest(
+          new ApplicationReference(NAMESPACE, TEST_APP_NAME), maliciousConfig);
+      try {
+        runner.pull(pullReq);
+        Assert.fail("pull should block pathPrefix: " + prefix);
+      } catch (SourceControlException e) {
+        // expected
+      }
+    }
+
+    Assert.assertFalse("Absolute escape directory must not be created",
+        Files.exists(absoluteEscapeDir));
+    Assert.assertFalse("Relative escape directory must not be created",
+        Files.exists(relativeEscapeDir));
+  }
+
+  @Test
+  public void testSymlinkDirectoryInPathPrefixBlockedOnPushPullList() throws Exception {
+    Path tmpRepoDirPath = baseTempFolder.newFolder("symlink-repo").toPath();
+    Path outsideDir = baseTempFolder.newFolder("symlink-outside").toPath();
+    Files.write(outsideDir.resolve(TEST_APP_NAME + ".json"),
+        TEST_APP_SPEC.getBytes(StandardCharsets.UTF_8));
+    // Simulate a symlink committed in the cloned git repository pointing outside the clone root.
+    Path symlinkDir = tmpRepoDirPath.resolve("escape");
+    Files.createSymbolicLink(symlinkDir, outsideDir);
+    Path nestedUnderSymlink = symlinkDir.resolve("nested");
+
+    Mockito.doReturn(tmpRepoDirPath).when(mockRepositoryManager).getRepositoryRoot();
+    Mockito.doReturn(nestedUnderSymlink).when(mockRepositoryManager).getBasePath();
+    Mockito.doReturn(Paths.get("escape", "nested", TEST_APP_NAME + ".json"))
+        .when(mockRepositoryManager).getFileRelativePath(TEST_APP_NAME + ".json");
+
+    // Push must not create directories or write files through symlinked ancestor.
+    try {
+      operationRunner.push(pushContext);
+      Assert.fail("Expected SourceControlException for symlinked ancestor on push");
+    } catch (SourceControlException e) {
+      // expected
+    }
+    Assert.assertFalse("Nested directory must not be created outside repo root",
+        Files.exists(outsideDir.resolve("nested")));
+
+    // Direct symlink as basePath must also be rejected on push, list, and pull.
+    Mockito.doReturn(symlinkDir).when(mockRepositoryManager).getBasePath();
+    Mockito.doReturn(Paths.get("escape", TEST_APP_NAME + ".json"))
+        .when(mockRepositoryManager).getFileRelativePath(TEST_APP_NAME + ".json");
+
+    try {
+      operationRunner.push(pushContext);
+      Assert.fail("Expected SourceControlException for symlinked basePath on push");
+    } catch (SourceControlException e) {
+      // expected
+    }
+    try {
+      operationRunner.list(nameSpaceRepository);
+      Assert.fail("Expected SourceControlException for symlinked basePath on list");
+    } catch (SourceControlException e) {
+      // expected
+    }
+    try {
+      operationRunner.pull(
+          new PullAppOperationRequest(new ApplicationReference(NAMESPACE, TEST_APP_NAME),
+              testRepoConfig));
+      Assert.fail("Expected SourceControlException for symlinked basePath on pull");
+    } catch (SourceControlException e) {
+      // expected
+    }
+  }
+
+  @Test
+  public void testMultiPullTraversalAppNameBlocked() throws Exception {
+    Path tmpRepoDirPath = baseTempFolder.newFolder("multipull-repo").toPath();
+    Path outsideFile = tmpRepoDirPath.getParent().resolve("outside-app.json");
+    Files.write(outsideFile, TEST_APP_SPEC.getBytes(StandardCharsets.UTF_8));
+
+    Mockito.doReturn(tmpRepoDirPath).when(mockRepositoryManager).getRepositoryRoot();
+    Mockito.doReturn(tmpRepoDirPath).when(mockRepositoryManager).getBasePath();
+    Mockito.doReturn(Paths.get("../outside-app.json")).when(mockRepositoryManager)
+        .getFileRelativePath("../outside-app.json");
+
+    MultiPullAppOperationRequest pullReq = new MultiPullAppOperationRequest(
+        testRepoConfig, NAMESPACE, ImmutableSet.of("../outside-app"));
+    try {
+      operationRunner.multiPull(pullReq, resp -> {});
+      Assert.fail("Expected SourceControlException for traversal app name in multiPull");
+    } catch (SourceControlException e) {
+      // expected
     }
   }
 

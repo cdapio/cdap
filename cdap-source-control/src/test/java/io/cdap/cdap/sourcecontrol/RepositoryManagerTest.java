@@ -17,6 +17,7 @@
 package io.cdap.cdap.sourcecontrol;
 
 import com.google.common.collect.ImmutableSet;
+import com.google.gson.Gson;
 import io.cdap.cdap.api.metrics.MetricsCollectionService;
 import io.cdap.cdap.api.metrics.MetricsContext;
 import io.cdap.cdap.api.security.store.SecureStore;
@@ -521,6 +522,110 @@ public class RepositoryManagerTest extends SourceControlTestBase {
     Files.createSymbolicLink(file3, file1);
     Assert.assertEquals(content.length * 2,
         RepositoryManager.calculateDirectorySize(root));
+  }
+
+  @Test
+  public void testValidPathPrefixResolution() {
+    String[] prefixes = new String[]{null, "", ".", "pipelines", "a/b/", "./a/b"};
+    Path[] expectedRelatives = new Path[]{
+        Paths.get("app1.json"),
+        Paths.get("app1.json"),
+        Paths.get("app1.json"),
+        Paths.get("pipelines", "app1.json"),
+        Paths.get("a", "b", "app1.json"),
+        Paths.get("a", "b", "app1.json")
+    };
+    for (int i = 0; i < prefixes.length; i++) {
+      RepositoryConfig config = getRepositoryConfigBuilder()
+          .setPathPrefix(prefixes[i])
+          .build();
+      try (RepositoryManager manager = new RepositoryManager(secureStore, cConf,
+          new NamespaceId(NAMESPACE), config, metricsCollectionService)) {
+        Path root = manager.getRepositoryRoot().normalize();
+        Path basePath = manager.getBasePath();
+        Assert.assertTrue(basePath.startsWith(root));
+        Assert.assertEquals(expectedRelatives[i], manager.getFileRelativePath("app1.json"));
+      }
+    }
+  }
+
+  @Test
+  public void testInvalidDeserializedPathPrefixRejected() {
+    Gson gson = new Gson();
+    String[] maliciousPrefixes = new String[]{
+        "/tmp/escape",
+        "/",
+        "..",
+        "../escape",
+        "../../../../tmp/escape",
+        "a/../b",
+        "a/../../escape",
+        "..\\escape",
+        ".git",
+        ".git/hooks",
+        "sub/.git"
+    };
+    for (String prefix : maliciousPrefixes) {
+      String json = String.format(
+          "{\"provider\":\"GITHUB\",\"link\":\"%signored\",\"defaultBranch\":\"develop\","
+              + "\"pathPrefix\":%s,\"auth\":{\"type\":\"PAT\","
+              + "\"patConfig\":{\"passwordName\":\"%s\",\"username\":\"%s\"}}}",
+          gitServer.getServerUrl(), gson.toJson(prefix), PASSWORD_NAME, GIT_SERVER_USERNAME);
+      RepositoryConfig deserialized = gson.fromJson(json, RepositoryConfig.class);
+      SourceControlConfig sourceControlConfig = new SourceControlConfig(
+          new NamespaceId(NAMESPACE), deserialized, cConf);
+
+      try {
+        RepositoryManager.validateConfig(secureStore, sourceControlConfig);
+        Assert.fail("validateConfig should reject: " + prefix);
+      } catch (RepositoryConfigValidationException e) {
+        // expected
+      } catch (Exception e) {
+        Assert.fail("Unexpected exception for " + prefix + ": " + e);
+      }
+
+      try (RepositoryManager manager = new RepositoryManager(secureStore, cConf,
+          new NamespaceId(NAMESPACE), deserialized, metricsCollectionService)) {
+        try {
+          manager.getBasePath();
+          Assert.fail("getBasePath should reject: " + prefix);
+        } catch (IllegalArgumentException e) {
+          // expected
+        }
+        try {
+          manager.getFileRelativePath("app1.json");
+          Assert.fail("getFileRelativePath should reject: " + prefix);
+        } catch (IllegalArgumentException e) {
+          // expected
+        }
+      }
+    }
+  }
+
+  @Test
+  public void testInvalidFileNameRejected() {
+    String[] invalidFileNames = new String[]{
+        null,
+        "",
+        ".",
+        "..",
+        ".git",
+        "../escape.json",
+        "/tmp/escape.json",
+        "sub/app.json",
+        "sub\\app.json",
+        "app\0.json"
+    };
+    try (RepositoryManager manager = getRepositoryManager()) {
+      for (String fileName : invalidFileNames) {
+        try {
+          manager.getFileRelativePath(fileName);
+          Assert.fail("getFileRelativePath should reject: " + fileName);
+        } catch (IllegalArgumentException e) {
+          // expected
+        }
+      }
+    }
   }
 
   private void verifyCommitCount(int count) throws GitAPIException, IOException {

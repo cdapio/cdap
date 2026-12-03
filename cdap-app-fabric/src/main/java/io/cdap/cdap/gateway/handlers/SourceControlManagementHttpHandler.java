@@ -224,7 +224,14 @@ public class SourceControlManagementHttpHandler extends AbstractAppFabricHttpHan
       throw new BadRequestException("Please specify commit message in the request body.");
     }
 
+    if (appsRequest.getApps() == null) {
+      throw new BadRequestException("Please specify apps in the request body.");
+    }
+
     NamespaceId namespace = validateNamespaceId(namespaceId);
+    for (String appId : appsRequest.getApps()) {
+      validateAppReference(namespaceId, appId);
+    }
 
     OperationRun operationMeta = sourceControlService.pushApps(namespace, appsRequest);
     responder.sendJson(HttpResponseStatus.OK, GSON.toJson(operationMeta));
@@ -257,7 +264,6 @@ public class SourceControlManagementHttpHandler extends AbstractAppFabricHttpHan
   public void pullApps(FullHttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId) throws Exception {
     checkSourceControlMultiFeatureFlag();
-    NamespaceId namespace = validateNamespaceId(namespaceId);
 
     PullMultipleAppsRequest appsRequest;
     try {
@@ -268,6 +274,15 @@ public class SourceControlManagementHttpHandler extends AbstractAppFabricHttpHan
 
     if (appsRequest == null) {
       throw new BadRequestException("Invalid request body.");
+    }
+
+    if (appsRequest.getApps() == null) {
+      throw new BadRequestException("Please specify apps in the request body.");
+    }
+
+    NamespaceId namespace = validateNamespaceId(namespaceId);
+    for (String appId : appsRequest.getApps()) {
+      validateAppReference(namespaceId, appId);
     }
 
     OperationRun operationRun = sourceControlService.pullApps(namespace, appsRequest);
@@ -311,6 +326,9 @@ public class SourceControlManagementHttpHandler extends AbstractAppFabricHttpHan
   }
 
   private ApplicationReference validateAppReference(String namespaceId, String appName) throws BadRequestException {
+    if (appName == null) {
+      throw new BadRequestException("Application ID cannot be null.");
+    }
     try {
       return new NamespaceId(namespaceId).appReference(appName);
     } catch (IllegalArgumentException e) {
