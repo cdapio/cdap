@@ -191,9 +191,13 @@ public class MacroParser {
     while (startIndex >= 0) {
       Span opaqueSpan = findOpaqueSpanContaining(spans, startIndex);
       if (opaqueSpan == null) {
+        opaqueSpan = findOpaqueSpanContaining(spans, startIndex + 1);
+      }
+      if (opaqueSpan == null) {
         break;
       }
-      startIndex = opaqueSpan.start == 0 ? -1 : getStartIndex(str, opaqueSpan.start - 1);
+      int nextPos = Math.min(startIndex, opaqueSpan.start) - 1;
+      startIndex = nextPos < 0 ? -1 : getStartIndex(str, nextPos);
     }
     if (startIndex < 0) {
       return null;
@@ -202,12 +206,10 @@ public class MacroParser {
     // found "${", now look for enclosing "}" and allow escaping "\}" and doubly-escaping "\\}"
     int endIndex = getFirstUnescapedTokenIndex('}', str, startIndex);
     if (endIndex < 0) {
-      if (shouldSanitize(depth, spans, startIndex, str.length() - 1)) {
-        throw new InvalidMacroException("Could not find enclosing '}' for macro.");
-      }
-      throw new InvalidMacroException(String.format("Could not find enclosing '}' for macro '%s'.",
-          str.substring(startIndex)));
+      checkSubstitutedSpans(str, spans, startIndex, str.length() - 1);
+      throw new InvalidMacroException("Could not find enclosing '}' for macro.");
     } else if (endIndex == startIndex + 2) {
+      checkSubstitutedSpans(str, spans, startIndex, endIndex);
       throw new InvalidMacroException("Macro expression cannot be empty");
     }
 
@@ -252,7 +254,7 @@ public class MacroParser {
   }
 
   /**
-   * Use macro function to evaluate the macro string
+   * Use macro function to evaluate the macro string.
    *
    * @param startIndex the start index of the macro string "$"
    * @param endIndex the end index of the macro string
@@ -287,6 +289,8 @@ public class MacroParser {
         macroStr = originalString.substring(startIndex + 2, endIndex);
         closingParenIndex = getFirstUnescapedTokenIndex(')', macroStr, 0);
         containsUnevaluatedMacro = getStartIndex(macroStr, macroStr.length()) >= 0;
+      } else if (originalParenIndex < 0) {
+        checkSubstitutedSpans(originalString, spans, startIndex, originalString.length() - 1);
       }
     }
 
@@ -302,21 +306,10 @@ public class MacroParser {
       return MacroMetadata.literal(String.format("${%s}", macroStr), startIndex, endIndex);
     }
 
-    boolean sanitize = shouldSanitize(depth, spans, startIndex, endIndex);
     if (closingParenIndex < 0 || !macroStr.endsWith(")")) {
-      if (sanitize) {
-        throw new InvalidMacroException("Could not find enclosing ')' for macro arguments.");
-      }
-      throw new InvalidMacroException(
-          String.format("Could not find enclosing ')' for macro arguments in '%s'.",
-              macroStr));
+      throw new InvalidMacroException("Could not find enclosing ')' for macro arguments.");
     } else if (closingParenIndex != macroStr.length() - 1) {
-      if (sanitize) {
-        throw new InvalidMacroException("Macro arguments have extra invalid trailing ')'.");
-      }
-      throw new InvalidMacroException(
-          String.format("Macro arguments in '%s' have extra invalid trailing ')'.",
-              macroStr));
+      throw new InvalidMacroException("Macro arguments have extra invalid trailing ')'.");
     }
 
     // arguments and macroFunction are expected to have escapes replaced when being evaluated
@@ -358,7 +351,7 @@ public class MacroParser {
         throw e;
       } catch (InvalidMacroException e) {
         if (!skipInvalid || doNotSkipInvalidMacroForFunctions.contains(macroFunction)) {
-          if (sanitize) {
+          if (shouldSanitize(depth, spans, startIndex, endIndex)) {
             // Avoid reflecting resolved inner macro values in outer function errors.
             throw new InvalidMacroException("Failed to resolve nested macro.");
           }
@@ -366,6 +359,12 @@ public class MacroParser {
         }
       }
       if (mapProperties != null) {
+        if (sensitiveFunction && !"conn".equals(macroFunction)) {
+          // Do not recursively parse values returned by external sensitive MAP functions (such as
+          // oauth) so external providers cannot inject macros or break on literal "${".
+          return MacroMetadata.substituted(GSON.toJson(mapProperties), startIndex, endIndex,
+              false, true);
+        }
         // Parse each map value outside the evaluator catch block (matching STRING recursion) so
         // fatal parse errors such as MAX_SUBSTITUTION_DEPTH are not swallowed by skipInvalid.
         Map<String, String> evaluated = new HashMap<>();
@@ -457,6 +456,7 @@ public class MacroParser {
       return;
     }
     boolean absorbedSensitive = false;
+    boolean absorbedOpaque = false;
     boolean absorbed = false;
     Iterator<Span> iterator = spans.iterator();
     List<Span> shifted = new ArrayList<>();
@@ -471,13 +471,16 @@ public class MacroParser {
       } else {
         absorbed = true;
         absorbedSensitive |= span.sensitive;
+        absorbedOpaque |= span.opaque;
       }
     }
     spans.addAll(shifted);
     if (macro.substitutedValue || absorbed) {
-      boolean opaque = macro.substitutedValue && !macro.evaluateRecursively;
+      boolean spanSensitive = sensitive || absorbedSensitive;
+      boolean opaque = spanSensitive || absorbedOpaque
+          || (macro.substitutedValue && !macro.evaluateRecursively);
       spans.add(new Span(macro.startIndex, macro.startIndex + newLength,
-          sensitive || absorbedSensitive, opaque));
+          spanSensitive, opaque));
     }
   }
 
@@ -491,10 +494,18 @@ public class MacroParser {
   private boolean hasEnclosingMacro(String str, int pos) {
     Deque<BraceFrame> frames = new ArrayDeque<>();
     int openMacros = 0;
+    boolean escaped = false;
     for (int i = 0; i < pos; i++) {
       char c = str.charAt(i);
-      if (isEscaped(i, str)) {
-        continue;
+      if (escapingEnabled) {
+        if (escaped) {
+          escaped = false;
+          continue;
+        }
+        if (c == '\\') {
+          escaped = true;
+          continue;
+        }
       }
       BraceFrame top = frames.peek();
       boolean inMacro = top != null && top.macro;

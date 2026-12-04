@@ -155,6 +155,16 @@ public class ConnectionMacroEvaluatorTest {
     } catch (UnsupportedOperationException expected) {
       Assert.assertTrue(expected.getMessage().contains("evaluateMacroMap"));
     }
+
+    for (String invalidName : new String[]{"", "   ", ".", ".."}) {
+      try {
+        evaluator.evaluateMap(ConnectionMacroEvaluator.FUNCTION_NAME, invalidName);
+        Assert.fail("Expected InvalidMacroException for connection name: '" + invalidName + "'");
+      } catch (InvalidMacroException expected) {
+        Assert.assertTrue(expected.getMessage().contains("non-empty connection name"));
+      }
+    }
+    Assert.assertEquals("Invalid connection names must not issue HTTP requests", 0, handler.requestCount.get());
   }
 
   /**
