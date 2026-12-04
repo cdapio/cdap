@@ -117,9 +117,9 @@ public class RepositoryConfig {
       return failures;
     }
 
-    if (pathPrefix.contains("\\")) {
+    if (pathPrefix.contains("\\") || pathPrefix.contains(":")) {
       failures.add(new RepositoryValidationFailure(
-          "'pathPrefix' must use '/' as path separator and must not contain '\\'."));
+          "'pathPrefix' must use '/' as path separator and must not contain '\\' or ':'."));
       return failures;
     }
 

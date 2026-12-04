@@ -156,6 +156,8 @@ public class RepositoryConfigTest {
         "..\\escape",
         "\\tmp\\escape",
         "a\\b",
+        "C:foo",
+        "C:/tmp/escape",
         "a\0b",
         ".git",
         ".git/hooks",

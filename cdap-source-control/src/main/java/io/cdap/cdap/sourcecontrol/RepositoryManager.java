@@ -166,7 +166,8 @@ public class RepositoryManager implements AutoCloseable {
     if (Strings.isNullOrEmpty(fileName)
         || fileName.indexOf('\0') >= 0
         || fileName.contains("/")
-        || fileName.contains("\\")) {
+        || fileName.contains("\\")
+        || fileName.contains(":")) {
       throw new IllegalArgumentException(
           String.format("Invalid file name '%s': must be a simple file name.", fileName));
     }

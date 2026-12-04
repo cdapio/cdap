@@ -391,9 +391,19 @@ public class InMemorySourceControlOperationRunner extends
             && !Files.exists(existing, LinkOption.NOFOLLOW_LINKS)) {
           existing = existing.getParent();
         }
-        if (!existing.toRealPath().startsWith(realRoot)) {
+        Path realExisting = existing.toRealPath();
+        if (!realExisting.startsWith(realRoot)) {
           throw new IllegalArgumentException(
               String.format("Path %s resolves outside the repository root.", targetPath));
+        }
+        if (!realExisting.equals(realRoot)) {
+          Path relativeReal = realRoot.relativize(realExisting);
+          for (Path part : relativeReal) {
+            if (".git".equalsIgnoreCase(part.toString())) {
+              throw new IllegalArgumentException(
+                  String.format("Path %s resolves to a path containing '.git'.", targetPath));
+            }
+          }
         }
       } catch (IOException e) {
         throw new IllegalArgumentException(
