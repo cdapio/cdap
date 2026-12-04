@@ -52,7 +52,15 @@ public class SparkFieldLineageRecorder {
 
   public void record() throws Exception {
     if (operations.isEmpty()) {
-      generateOperations();
+      Map<String, List<FieldOperation>> preparedOperations = preparer.getFieldOperations();
+      if (preparedOperations != null) {
+        operations = preparedOperations;
+      } else {
+        generateOperations();
+      }
+    }
+    if (operations.isEmpty()) {
+      return;
     }
 
     FieldLineageProcessor processor = new FieldLineageProcessor(pipelineSpec);
@@ -66,6 +74,7 @@ public class SparkFieldLineageRecorder {
   private void generateOperations() throws Exception {
     preparer.prepare(new PhaseSpec(DataStreamsSparkLauncher.NAME, pipelinePhase, Collections.emptyMap(),
                                    pipelineSpec.isStageLoggingEnabled(), pipelineSpec.isProcessTimingEnabled()));
-    operations = preparer.getFieldOperations();
+    Map<String, List<FieldOperation>> generatedOperations = preparer.getFieldOperations();
+    operations = generatedOperations != null ? generatedOperations : Collections.emptyMap();
   }
 }

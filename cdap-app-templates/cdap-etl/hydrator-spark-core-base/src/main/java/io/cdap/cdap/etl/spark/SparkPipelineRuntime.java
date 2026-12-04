@@ -20,6 +20,7 @@ import io.cdap.cdap.api.spark.JavaSparkExecutionContext;
 import io.cdap.cdap.api.spark.SparkClientContext;
 import io.cdap.cdap.etl.common.BasicArguments;
 import io.cdap.cdap.etl.common.PipelineRuntime;
+import io.cdap.cdap.etl.spark.streaming.StreamingPreparedArguments;
 
 /**
  * PipelineRuntime that can be created using Spark contexts.
@@ -37,7 +38,8 @@ public class SparkPipelineRuntime extends PipelineRuntime {
 
   public SparkPipelineRuntime(JavaSparkExecutionContext sec, long batchTime) {
     super(sec.getNamespace(), sec.getApplicationSpecification().getName(), batchTime,
-          new BasicArguments(sec), sec.getMetrics(), sec.getPluginContext(), sec.getServiceDiscoverer(),
+          new BasicArguments(StreamingPreparedArguments.mergeWithRuntimeArgs(sec)),
+          sec.getMetrics(), sec.getPluginContext(), sec.getServiceDiscoverer(),
           sec.getSecureStore(), null, null, sec.getPluginContext());
   }
 }
