@@ -343,6 +343,30 @@ public class TaskWorkerConcurrencyModeTest {
   }
 
   @Test
+  public void testRejectedClientTakesNoSlotOrLease() {
+    AtomicReference<HttpResponseStatus> clientStatus =
+        new AtomicReference<>(HttpResponseStatus.FORBIDDEN);
+    AtomicInteger launches = new AtomicInteger();
+    TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(
+        newCConf(true, true, true), new CallbackLauncher(launches::incrementAndGet),
+        className -> { }, new NoOpMetricsCollectionService(), request -> clientStatus.get());
+
+    StatusCapturingResponder forbidden = new StatusCapturingResponder();
+    handler.run(runRequest(), forbidden);
+    Assert.assertEquals(HttpResponseStatus.FORBIDDEN, forbidden.status);
+
+    clientStatus.set(HttpResponseStatus.SERVICE_UNAVAILABLE);
+    StatusCapturingResponder unavailable = new StatusCapturingResponder();
+    handler.run(runRequest(), unavailable);
+    Assert.assertEquals(HttpResponseStatus.SERVICE_UNAVAILABLE, unavailable.status);
+    Assert.assertEquals(0, launches.get());
+
+    // The rejected requests hold no slot and no lease, so another namespace gets every slot.
+    clientStatus.set(HttpResponseStatus.OK);
+    assertRemainingSlotsAvailable(handler, "ns_after", CONFIGURED_LIMIT);
+  }
+
+  @Test
   public void testFailuresDoNotAccumulateAcrossRequests() {
     ToggleableLauncher launcher = new ToggleableLauncher(
         new NoClassDefFoundError("simulated linkage failure in a user artifact"));
