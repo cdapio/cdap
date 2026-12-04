@@ -57,6 +57,7 @@ import io.cdap.http.ChannelPipelineModifier;
 import io.cdap.http.NettyHttpService;
 import io.netty.channel.ChannelPipeline;
 import io.netty.handler.codec.http.HttpContentDecompressor;
+import io.netty.handler.codec.http.HttpResponseStatus;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -140,7 +141,7 @@ public class RemoteSourceControlOperationRunnerTest extends SourceControlTestBas
                                                     auditLogContexts -> {})
       .setHttpHandlers(
         new TaskWorkerHttpHandlerInternal(cConf, discoveryService, discoveryService, className -> {
-        }, new NoOpMetricsCollectionService()),
+        }, new NoOpMetricsCollectionService(), request -> HttpResponseStatus.OK),
         new SecureStoreHandler(fileSecureStoreService, fileSecureStoreService)
       )
       .setChannelPipelineModifier(new ChannelPipelineModifier() {
