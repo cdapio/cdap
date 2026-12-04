@@ -158,8 +158,9 @@ public class ConnectionHandler extends AbstractDataPipelineHandler {
 
       contextAccessEnforcer.enforceOnParent(EntityType.SYSTEM_APP_ENTITY, new NamespaceId(namespace),
                                             StandardPermission.LIST);
+      Set<StandardPermission> readPropsPermissions = EnumSet.of(StandardPermission.GET, StandardPermission.USE);
       List<Connection> connections = store.listConnections(namespaceSummary).stream()
-        .map(conn -> redactPropertiesIfUnauthorizedToUse(namespace, conn))
+        .map(conn -> redactPropertiesIfUnauthorized(namespace, conn, readPropsPermissions))
         .collect(Collectors.toList());
       responder.sendJson(connections);
     });
@@ -189,7 +190,9 @@ public class ConnectionHandler extends AbstractDataPipelineHandler {
         contextAccessEnforcer.enforce(entityId, StandardPermission.GET);
       }
       Connection conn = store.getConnection(new ConnectionId(namespaceSummary, connection));
-      Connection responseConn = requireUse ? conn : redactPropertiesIfUnauthorizedToUse(namespace, conn);
+      Connection responseConn = requireUse
+        ? conn
+        : redactPropertiesIfUnauthorized(namespace, conn, Collections.singleton(StandardPermission.USE));
       Metrics child = metrics.child(ImmutableMap.of(Constants.Metrics.Tag.APP_ENTITY_TYPE,
                                                     Constants.CONNECTION_SERVICE_NAME,
                                                     Constants.Metrics.Tag.APP_ENTITY_TYPE_NAME,
@@ -551,7 +554,8 @@ public class ConnectionHandler extends AbstractDataPipelineHandler {
     return ConnectionUtils.getConnector(configurer, pluginInfo, pluginSelector, macroEvaluator, options);
   }
 
-  private Connection redactPropertiesIfUnauthorizedToUse(String namespace, Connection conn) {
+  private Connection redactPropertiesIfUnauthorized(String namespace, Connection conn,
+                                                    Set<StandardPermission> requiredPermissions) {
     PluginInfo plugin = conn.getPlugin();
     if (plugin == null || plugin.getProperties() == null || plugin.getProperties().isEmpty()) {
       return conn;
@@ -559,8 +563,13 @@ public class ConnectionHandler extends AbstractDataPipelineHandler {
     String connId = conn.getConnectionId() != null
       ? conn.getConnectionId()
       : ConnectionId.getConnectionId(conn.getName());
+    ConnectionEntityId entityId = new ConnectionEntityId(namespace, connId);
     try {
-      contextAccessEnforcer.enforce(new ConnectionEntityId(namespace, connId), StandardPermission.USE);
+      if (requiredPermissions.size() == 1) {
+        contextAccessEnforcer.enforce(entityId, requiredPermissions.iterator().next());
+      } else {
+        contextAccessEnforcer.enforce(entityId, requiredPermissions);
+      }
       return conn;
     } catch (UnauthorizedException e) {
       PluginInfo redactedPlugin = new PluginInfo(plugin.getName(), plugin.getType(), plugin.getCategory(),
@@ -581,7 +590,8 @@ public class ConnectionHandler extends AbstractDataPipelineHandler {
     }
     if (connectionExists) {
       contextAccessEnforcer.enforce(new ConnectionEntityId(connectionId.getNamespace().getName(),
-                                                           connectionId.getConnectionId()), StandardPermission.UPDATE);
+                                                           connectionId.getConnectionId()),
+                                    EnumSet.of(StandardPermission.UPDATE, StandardPermission.USE));
     } else {
       contextAccessEnforcer.enforce(new ConnectionEntityId(connectionId.getNamespace().getName(),
                                                            connectionId.getConnectionId()), StandardPermission.CREATE);

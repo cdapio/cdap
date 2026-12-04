@@ -28,12 +28,15 @@ import io.cdap.cdap.datapipeline.connection.ConnectionStore;
 import io.cdap.cdap.etl.proto.ArtifactSelectorConfig;
 import io.cdap.cdap.etl.proto.connection.Connection;
 import io.cdap.cdap.etl.proto.connection.ConnectionId;
+import io.cdap.cdap.etl.proto.connection.ConnectionNotFoundException;
 import io.cdap.cdap.etl.proto.connection.PluginInfo;
 import io.cdap.cdap.proto.id.ConnectionEntityId;
 import io.cdap.cdap.proto.security.StandardPermission;
 import io.cdap.cdap.security.spi.authorization.ContextAccessEnforcer;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import java.net.HttpURLConnection;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.EnumSet;
@@ -122,8 +125,9 @@ public class ConnectionHandlerTest {
   @Test
   public void testListConnectionsRedactsOnlyUnauthorizedConnections() throws Exception {
     ContextAccessEnforcer enforcer = Mockito.mock(ContextAccessEnforcer.class);
-    Mockito.doThrow(new UnauthorizedException("no use"))
-      .when(enforcer).enforce(new ConnectionEntityId(NAMESPACE, "Conn_Denied"), StandardPermission.USE);
+    EnumSet<StandardPermission> getAndUse = EnumSet.of(StandardPermission.GET, StandardPermission.USE);
+    Mockito.doThrow(new UnauthorizedException("no get+use"))
+      .when(enforcer).enforce(new ConnectionEntityId(NAMESPACE, "Conn_Denied"), getAndUse);
 
     Connection allowedConn = createConnection("Conn Allowed", "Conn_Allowed",
                                               Collections.singletonMap("password", "allowed-secret"));
@@ -142,6 +146,8 @@ public class ConnectionHandlerTest {
     Assert.assertEquals(
       Arrays.asList(allowedConn, createConnection("Conn Denied", "Conn_Denied", Collections.emptyMap())),
       captor.getValue());
+    Mockito.verify(enforcer).enforce(new ConnectionEntityId(NAMESPACE, "Conn_Allowed"), getAndUse);
+    Mockito.verify(enforcer).enforce(new ConnectionEntityId(NAMESPACE, "Conn_Denied"), getAndUse);
   }
 
   @Test
@@ -150,6 +156,8 @@ public class ConnectionHandlerTest {
     ConnectionEntityId entityId = new ConnectionEntityId(NAMESPACE, "My_DB_1");
     Mockito.doThrow(new AccessException("auth backend unavailable"))
       .when(enforcer).enforce(entityId, StandardPermission.USE);
+    Mockito.doThrow(new AccessException("auth backend unavailable"))
+      .when(enforcer).enforce(entityId, EnumSet.of(StandardPermission.GET, StandardPermission.USE));
 
     Connection stored = createConnection("My DB-1", "My_DB_1", Collections.singletonMap("password", "secret"));
     ConnectionStore store = Mockito.mock(ConnectionStore.class);
@@ -175,8 +183,9 @@ public class ConnectionHandlerTest {
   @Test
   public void testRedactionHandlesNullEmptyPropertiesAndLegacyNullConnectionId() throws Exception {
     ContextAccessEnforcer enforcer = Mockito.mock(ContextAccessEnforcer.class);
-    Mockito.doThrow(new UnauthorizedException("no use"))
-      .when(enforcer).enforce(new ConnectionEntityId(NAMESPACE, "Legacy_Conn"), StandardPermission.USE);
+    EnumSet<StandardPermission> getAndUse = EnumSet.of(StandardPermission.GET, StandardPermission.USE);
+    Mockito.doThrow(new UnauthorizedException("no get+use"))
+      .when(enforcer).enforce(new ConnectionEntityId(NAMESPACE, "Legacy_Conn"), getAndUse);
 
     Connection nullPluginConn = new Connection("null_plugin", "null_plugin", "MySQL", "desc",
                                                true, false, 100L, 200L, null);
@@ -200,9 +209,61 @@ public class ConnectionHandlerTest {
       Arrays.asList(nullPluginConn, nullPropsConn, emptyPropsConn,
                     createConnection("Legacy Conn", null, Collections.emptyMap())),
       captor.getValue());
-    // Property-less connections must not invoke USE enforcement
+    // Property-less connections must not invoke GET+USE enforcement
     Mockito.verify(enforcer, Mockito.times(1)).enforce(Mockito.any(ConnectionEntityId.class),
-                                                       Mockito.eq(StandardPermission.USE));
+                                                       Mockito.eq(getAndUse));
+  }
+
+  @Test
+  public void testOverwriteExistingConnectionRequiresUpdateAndUse() throws Exception {
+    ConnectionId connId = new ConnectionId(NS_SUMMARY, "My DB-1");
+    ConnectionEntityId entityId = new ConnectionEntityId(NAMESPACE, "My_DB_1");
+    Connection stored = createConnection("My DB-1", "My_DB_1", Collections.singletonMap("password", "secret"));
+    EnumSet<StandardPermission> updateAndUse = EnumSet.of(StandardPermission.UPDATE, StandardPermission.USE);
+    String createBody = "{\"description\":\"updated\",\"plugin\":{\"name\":\"MySQL\",\"type\":\"connector\","
+      + "\"properties\":{},\"artifact\":{\"name\":\"mysql\",\"version\":\"1.0.0\",\"scope\":\"SYSTEM\"}}}";
+
+    // UPDATE without USE must be rejected before saving
+    ContextAccessEnforcer deniedEnforcer = Mockito.mock(ContextAccessEnforcer.class);
+    Mockito.doThrow(new UnauthorizedException("no use")).when(deniedEnforcer).enforce(entityId, updateAndUse);
+    ConnectionStore deniedStore = Mockito.mock(ConnectionStore.class);
+    Mockito.when(deniedStore.getConnection(connId)).thenReturn(stored);
+
+    HttpServiceRequest deniedRequest = Mockito.mock(HttpServiceRequest.class);
+    Mockito.when(deniedRequest.getContent())
+      .thenReturn(ByteBuffer.wrap(createBody.getBytes(StandardCharsets.UTF_8)));
+    HttpServiceResponder deniedResponder = Mockito.mock(HttpServiceResponder.class);
+    createHandler(deniedEnforcer, deniedStore).createConnection(deniedRequest, deniedResponder, NAMESPACE, "My DB-1");
+    Mockito.verify(deniedEnforcer).enforce(entityId, updateAndUse);
+    Mockito.verify(deniedResponder).sendError(HttpURLConnection.HTTP_FORBIDDEN, "no use");
+    Mockito.verify(deniedStore, Mockito.never()).saveConnection(Mockito.any(), Mockito.any(), Mockito.anyBoolean());
+
+    // UPDATE + USE succeeds for existing connection
+    ContextAccessEnforcer allowedEnforcer = Mockito.mock(ContextAccessEnforcer.class);
+    ConnectionStore allowedStore = Mockito.mock(ConnectionStore.class);
+    Mockito.when(allowedStore.getConnection(connId)).thenReturn(stored);
+    HttpServiceRequest allowedRequest = Mockito.mock(HttpServiceRequest.class);
+    Mockito.when(allowedRequest.getContent())
+      .thenReturn(ByteBuffer.wrap(createBody.getBytes(StandardCharsets.UTF_8)));
+    HttpServiceResponder allowedResponder = Mockito.mock(HttpServiceResponder.class);
+    createHandler(allowedEnforcer, allowedStore)
+      .createConnection(allowedRequest, allowedResponder, NAMESPACE, "My DB-1");
+    Mockito.verify(allowedEnforcer).enforce(entityId, updateAndUse);
+    Mockito.verify(allowedStore).saveConnection(Mockito.eq(connId), Mockito.any(Connection.class), Mockito.eq(false));
+    Mockito.verify(allowedResponder).sendStatus(HttpURLConnection.HTTP_OK);
+
+    // Brand-new connection still enforces CREATE only
+    ContextAccessEnforcer createEnforcer = Mockito.mock(ContextAccessEnforcer.class);
+    ConnectionStore createStore = Mockito.mock(ConnectionStore.class);
+    Mockito.when(createStore.getConnection(connId)).thenThrow(new ConnectionNotFoundException(connId));
+    HttpServiceRequest createRequest = Mockito.mock(HttpServiceRequest.class);
+    Mockito.when(createRequest.getContent())
+      .thenReturn(ByteBuffer.wrap(createBody.getBytes(StandardCharsets.UTF_8)));
+    HttpServiceResponder createResponder = Mockito.mock(HttpServiceResponder.class);
+    createHandler(createEnforcer, createStore)
+      .createConnection(createRequest, createResponder, NAMESPACE, "My DB-1");
+    Mockito.verify(createEnforcer).enforce(entityId, StandardPermission.CREATE);
+    Mockito.verify(createResponder).sendStatus(HttpURLConnection.HTTP_OK);
   }
 
   private static Connection invokeGetConnection(ContextAccessEnforcer enforcer, Connection stored,
