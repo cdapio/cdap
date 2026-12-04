@@ -31,6 +31,7 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.Constants.Security.Encryption;
 import io.cdap.cdap.common.encryption.AeadCipher;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
+import io.cdap.cdap.common.http.HttpCodes;
 import io.cdap.cdap.common.service.Retries;
 import io.cdap.cdap.common.service.RetryStrategies;
 import io.cdap.cdap.common.service.RetryStrategy;
@@ -69,7 +70,9 @@ public class RemoteTaskExecutor {
   private static final String TASK_WORKER_URL = "/worker/run";
   private static final String SYSTEM_WORKER_URL = "/system/run";
   private static final Predicate<Throwable> RETRYABLE_PREDICATE_SYSTEM_WORKER = throwable ->
-      (throwable instanceof RetryableException) || (throwable instanceof ServiceException)
+      (throwable instanceof RetryableException)
+          || (throwable instanceof ServiceException
+              && HttpCodes.isRetryable(((ServiceException) throwable).getStatusCode()))
           || (throwable instanceof SocketTimeoutException);
   private static final Predicate<Throwable> RETRYABLE_PREDICATE_TASK_WORKER = throwable ->
       (throwable instanceof RetryableException);
@@ -81,6 +84,7 @@ public class RemoteTaskExecutor {
   private final AeadCipher userEncryptionAeadCipher;
   private final String workerUrl;
   private final boolean isWorkerEncryptionRequired;
+  private final boolean taskWorkerManagerEnabled;
   private final boolean sendClientToken;
 
   public RemoteTaskExecutor(CConfiguration cConf, MetricsCollectionService metricsCollectionService,
@@ -89,18 +93,21 @@ public class RemoteTaskExecutor {
         new DefaultHttpRequestConfig(false), aeadCipher);
   }
 
+  /**
+   * Creates a {@link RemoteTaskExecutor} using {@code httpRequestConfig} for worker HTTP calls.
+   */
   public RemoteTaskExecutor(CConfiguration cConf, MetricsCollectionService metricsCollectionService,
       RemoteClientFactory remoteClientFactory, Type workerType,
       HttpRequestConfig httpRequestConfig, AeadCipher aeadCipher) {
     this.compression = cConf.getBoolean(Constants.TaskWorker.COMPRESSION_ENABLED);
-    String serviceName = workerType == Type.TASK_WORKER
-        ? Constants.Service.TASK_WORKER : Constants.Service.SYSTEM_WORKER;
-    this.remoteClient = remoteClientFactory.createRemoteClient(serviceName,
-        httpRequestConfig,
-        Constants.Gateway.INTERNAL_API_VERSION_3);
     this.metricsCollectionService = metricsCollectionService;
     this.userEncryptionAeadCipher = aeadCipher;
+    this.taskWorkerManagerEnabled =
+        workerType == Type.TASK_WORKER && TaskWorkerManagerUtil.isEnabled(cConf);
+    String serviceName;
     if (workerType == Type.TASK_WORKER) {
+      serviceName = taskWorkerManagerEnabled
+          ? Constants.Service.TASK_WORKER_MANAGER : Constants.Service.TASK_WORKER;
       this.workerUrl = TASK_WORKER_URL;
       this.retryStrategy = RetryStrategies.fromConfiguration(cConf,
           Constants.Service.TASK_WORKER + ".");
@@ -108,6 +115,7 @@ public class RemoteTaskExecutor {
       this.isWorkerEncryptionRequired = true;
       this.sendClientToken = cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED);
     } else {
+      serviceName = Constants.Service.SYSTEM_WORKER;
       this.workerUrl = SYSTEM_WORKER_URL;
       this.retryStrategy = RetryStrategies.fromConfiguration(cConf,
           Constants.Service.SYSTEM_WORKER + ".");
@@ -115,6 +123,15 @@ public class RemoteTaskExecutor {
       this.isWorkerEncryptionRequired = false;
       this.sendClientToken = false;
     }
+
+    // Threshold 0 streams every request body, so HttpURLConnection can't silently resend a POST
+    // (and run a task twice) if the connection breaks after the request was sent.
+    HttpRequestConfig clientConfig = taskWorkerManagerEnabled
+        ? new HttpRequestConfig(httpRequestConfig.getConnectTimeout(),
+            httpRequestConfig.getReadTimeout(), httpRequestConfig.isVerifySSLCert(), 0)
+        : httpRequestConfig;
+    this.remoteClient = remoteClientFactory.createRemoteClient(serviceName, clientConfig,
+        Constants.Gateway.INTERNAL_API_VERSION_3);
   }
 
   /**
@@ -133,7 +150,7 @@ public class RemoteTaskExecutor {
     try {
       return Retries.callWithRetries((retryContext) -> {
         try {
-          HttpRequest httpRequest = buildHttpRequest(requestBody);
+          HttpRequest httpRequest = buildHttpRequest(requestBody, runnableTaskRequest);
 
           // Encrypting user credentials for task worker calls
           Credential currentCredential = SecurityRequestContext.getUserCredential();
@@ -160,8 +177,21 @@ public class RemoteTaskExecutor {
                     runnableTaskRequest.getClassName()));
           }
           if (httpResponse.getResponseCode() != HttpURLConnection.HTTP_OK) {
-            BasicThrowable basicThrowable = GSON
-                .fromJson(httpResponse.getResponseBodyAsString(), BasicThrowable.class);
+            String responseBody = httpResponse.getResponseBodyAsString();
+            BasicThrowable basicThrowable = null;
+            try {
+              basicThrowable = GSON.fromJson(responseBody, BasicThrowable.class);
+            } catch (JsonSyntaxException ignored) {
+              // Not a task error, such as a plain-text body; reported as ServiceException below.
+            }
+            if (basicThrowable == null || basicThrowable.getClassName() == null
+                || basicThrowable.getStackTraces() == null) {
+              throw new ServiceException(
+                  String.format("Request for %s failed with status %d: %s",
+                      runnableTaskRequest.getClassName(), httpResponse.getResponseCode(),
+                      responseBody),
+                  null, HttpResponseStatus.valueOf(httpResponse.getResponseCode()));
+            }
             throw RemoteExecutionException.fromBasicThrowable(basicThrowable);
           }
           byte[] result = httpResponse.getUncompressedResponseBody();
@@ -186,10 +216,16 @@ public class RemoteTaskExecutor {
     }
   }
 
-  private HttpRequest buildHttpRequest(ByteBuffer requestBody) {
+  private HttpRequest buildHttpRequest(ByteBuffer requestBody,
+      RunnableTaskRequest runnableTaskRequest) {
     HttpRequest.Builder requestBuilder = remoteClient
         .requestBuilder(HttpMethod.POST, workerUrl)
         .withBody(requestBody.duplicate());
+    // Tells the task worker manager which namespace's leased worker the request belongs to.
+    String namespace = getTaskNamespace(runnableTaskRequest);
+    if (taskWorkerManagerEnabled && namespace != null) {
+      requestBuilder.addHeader(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, namespace);
+    }
     if (compression) {
       requestBuilder.addHeader(HttpHeaders.CONTENT_ENCODING, "gzip");
       requestBuilder.addHeader(HttpHeaders.ACCEPT_ENCODING, "gzip, deflate");
@@ -251,6 +287,15 @@ public class RemoteTaskExecutor {
       return runnableTaskRequest.getClassName();
     }
     return runnableTaskRequest.getParam().getEmbeddedTaskRequest().getClassName();
+  }
+
+  private String getTaskNamespace(RunnableTaskRequest runnableTaskRequest) {
+    if (runnableTaskRequest.getParam() == null
+        || runnableTaskRequest.getParam().getEmbeddedTaskRequest() == null) {
+      return runnableTaskRequest.getNamespace();
+    }
+    // System app tasks carry the real namespace on the embedded request.
+    return runnableTaskRequest.getParam().getEmbeddedTaskRequest().getNamespace();
   }
 
   private ByteBuffer encodeTaskRequest(RunnableTaskRequest request) throws IOException {
