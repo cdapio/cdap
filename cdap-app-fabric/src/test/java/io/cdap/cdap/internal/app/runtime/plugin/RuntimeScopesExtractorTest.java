@@ -617,9 +617,10 @@ public class RuntimeScopesExtractorTest {
 
   @Test
   public void testParseErrorKeepsEarlierResults() {
-    // MacroParser evaluates right-to-left: ${secure(ok)} runs before malformed ${bad fails
+    // MacroParser evaluates right-to-left: ${secure(ok)} runs before malformed ${} fails.
+    // Note: an unclosed outer "${bad ${secure(ok)}" is rejected before evaluating ${secure(ok)}.
     RuntimeScopes scopes = RuntimeScopesExtractor.extract(
-        specWithSingleProp("${bad ${secure(ok)}"),
+        specWithSingleProp("${} ${secure(ok)}"),
         WORKFLOW_ID, Collections.emptyMap(), TriggerMappedArguments.Result.empty(), NOOP_READER);
     Assert.assertEquals(Collections.singleton("ok"), scopes.getSecrets());
     Assert.assertFalse(scopes.hasExternalDynamicSecret());
