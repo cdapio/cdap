@@ -130,10 +130,10 @@ public class ConnectionPropertiesFetcherTest {
     Assert.assertEquals("10.0.0.1", SecurityRequestContext.getUserIp());
     Assert.assertEquals(callerCred, SecurityRequestContext.getUserCredential());
 
-    // Raw path segment matches URLEncoder.encode("  my conn+1*  ", UTF-8)
+    // Raw path segment matches URLEncoder.encode("  my conn+1*  ", UTF-8) and requests requireUse=true
     Assert.assertEquals(Collections.singletonList(
         "/v3/namespaces/system/apps/pipeline/services/studio/methods/v1/contexts/ns1/connections/"
-            + "++my+conn%2B1*++"),
+            + "++my+conn%2B1*++?requireUse=true"),
         stubHandler.recordedUris);
 
     // Responses with null plugin or null plugin.properties return empty properties map
