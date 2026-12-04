@@ -16,7 +16,6 @@
 
 package io.cdap.cdap.data2.datafabric.dataset.service.mds;
 
-import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.gson.Gson;
 import io.cdap.cdap.api.dataset.lib.CloseableIterator;
@@ -42,12 +41,15 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import javax.annotation.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Dataset types and modules metadata store
  */
 public class DatasetTypeTable {
 
+  private static final Logger LOG = LoggerFactory.getLogger(DatasetTypeTable.class);
   private static final Gson GSON = new Gson();
 
   private final StructuredTableContext structuredTableContext;
@@ -222,10 +224,14 @@ public class DatasetTypeTable {
       // Try to find module in the specified namespace first, then the system namespace
       DatasetModuleMeta usedModuleMeta = getModuleWithFallback(
           namespaceId.datasetModule(usedModule));
-      // Module could not be found in either user or system namespace, bail out
-      Preconditions.checkState(usedModuleMeta != null,
-          String.format("Unable to find metadata about module %s that module %s uses.",
-              usedModule, moduleMeta.getName()));
+      // Module could not be found in either user or system namespace; skip it so listing and
+      // deleting leftover custom types, modules, and datasets still succeed after system startup
+      // removes non-classpath modules from the system namespace.
+      if (usedModuleMeta == null) {
+        LOG.warn("Unable to find metadata about module {} that module {} uses.",
+            usedModule, moduleMeta.getName());
+        continue;
+      }
       modulesToLoad.add(usedModuleMeta);
     }
     modulesToLoad.add(moduleMeta);

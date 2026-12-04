@@ -86,11 +86,6 @@ public final class Constants {
   if they don't exist. */
   public static final String REQUIREMENTS_DATASET_TYPE_EXCLUDE = "requirements.datasetTypes.exclude.list";
 
-
-  // Configurations for external proxy support for out going connections.
-  // Configuration key for the monitor proxy in the format of "host:port"
-  public static final String NETWORK_PROXY_ADDRESS = "network.proxy.address";
-
   /**
    * Option to pass CDAP version when application was created / upgraded.
    */
@@ -617,6 +612,7 @@ public final class Constants {
     public static final String WORKER_THREADS = "system.worker.worker.threads";
     public static final String REQUEST_LIMIT = "system.worker.request.limit";
     public static final String METRIC_PREFIX = "task.worker.";
+    public static final String MESSAGING_TOPICS = "system.worker.messaging.topics";
   }
 
   /**
@@ -756,8 +752,6 @@ public final class Constants {
     // Currently it is hidden from user as only supported for specially treated Metrics System's HBase
     // tables. Constant could be moved to Table after that is changed. See CDAP-1193 for more info
     public static final String TABLE_TX_DISABLED = "dataset.table.tx.disabled";
-
-    public static final String CUSTOM_MODULE_ENABLED = "dataset.custom.module.enabled";
 
     public static final String DATA_DIR = "dataset.data.dir";
     public static final String DEFAULT_DATA_DIR = "data";
@@ -1350,6 +1344,17 @@ public final class Constants {
     }
 
     /**
+     * Runtime token validation metrics.
+     */
+    public static final class RuntimeToken {
+
+      public static final String VALIDATION_FAILURE_PREFIX = "runtime.token.validation.failure.";
+      public static final String DYNAMIC_SECRET_READ = "runtime.token.dynamic.secret.read";
+      public static final String WILDCARD_CONNECTION_READ = "runtime.token.wildcard.connection.read";
+      public static final String WILDCARD_OAUTH_READ = "runtime.token.wildcard.oauth.read";
+    }
+
+    /**
      * Scheduled job metrics.
      */
     public static final class ScheduledJob {
@@ -1525,31 +1530,21 @@ public final class Constants {
     public static final String COMPRESSION_ENABLED = "app.program.runtime.monitor.compression.enabled";
 
     // Configuration key for specifying the base URL for sending monitoring messages.
-    // If it is missing from the configuration, SSH tunnel will be used.
     public static final String MONITOR_URL = "app.program.runtime.monitor.url";
     public static final String MONITOR_TYPE_PREFIX = "app.program.runtime.monitor.type.";
     public static final String MONITOR_URL_AUTHENTICATOR_NAME_PREFIX =
         "app.program.runtime.monitor.url.authenticator.name.";
     public static final String MONITOR_AUDIT_LOG_ENABLED = "app.program.runtime.monitor.audit.log.enabled";
     public static final String MONITOR_AUDIT_LOGGER_NAME = "http-access";
+    public static final String RUNTIME_TOKEN_ENABLED = "app.program.runtime.token.enabled";
+    public static final String RUNTIME_TOKEN_VALIDATION_ENABLED =
+        "app.program.runtime.token.validation.enabled";
+    public static final String RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES =
+        "app.program.runtime.token.allowlist.extra.rules";
 
     // Prefix for that configuration key for storing discovery endpoint in the format of "host:port"
     public static final String DISCOVERY_SERVICE_PREFIX = "app.program.runtime.discovery.service.";
 
-    // Constants for secure connections
-    public static final String SSH_USER = "ssh.user";
-    public static final String PUBLIC_KEY = "id_rsa.pub";
-    public static final String PRIVATE_KEY = "id_rsa";
-
-    // Configurations related to the Service Proxy that runs in the remote runtime for proxying traffic from
-    // remote cluster back into calling CDAP services.
-    // File name that stores the service proxy information
-    public static final String SERVICE_PROXY_FILE = "cdap.service.proxy.json";
-    // Configuration key for the service proxy in the format of "host:port"
-    public static final String SERVICE_PROXY_ADDRESS = "app.program.runtime.service.proxy.address";
-    // Configuration key for the service proxy password. It is only used within a runtime cluster.
-    public static final String SERVICE_PROXY_PASSWORD = "app.program.runtime.service.proxy.password";
-    public static final String SERVICE_PROXY_PASSWORD_FILE = "cdap.service.proxy.secret";
     public static final String METRICS_AGGREGATION_ENABLED = "app.program.runtime.monitor.metrics.aggregation.enabled";
     public static final String METRICS_AGGREGATION_WINDOW_SECONDS =
         "app.program.runtime.monitor.metrics.aggregation.window.secs";
@@ -1905,6 +1900,14 @@ public final class Constants {
        * token to authorize runtime service calls.
        */
       public static final String RUNTIME_TOKEN = "X-CDAP-Runtime-Token";
+      /**
+       * Response header indicating a terminal runtime token validation failure reason.
+       */
+      public static final String RUNTIME_TOKEN_FAILURE = "X-CDAP-Runtime-Token-Failure";
+      /**
+       * Internal token of the CDAP system service that sends a task to a task worker.
+       */
+      public static final String WORKER_CLIENT_TOKEN = "X-CDAP-Worker-Client-Token";
     }
 
     /**

@@ -39,6 +39,7 @@ import io.cdap.cdap.app.guice.TwillModule;
 import io.cdap.cdap.app.store.Store;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.DFSLocationModule;
 import io.cdap.cdap.common.guice.IOModule;
@@ -356,6 +357,7 @@ public class JobQueueDebugger extends AbstractIdleService {
         new MetricsClientRuntimeModule().getDistributedModules(),
         new MetricsStoreModule(),
         new KafkaClientModule(),
+        new UserCredentialAeadEncryptionModule(),
         CoreSecurityRuntimeModule.getDistributedModule(cConf),
         new AuthenticationContextModules().getMasterModule(),
         new AuthorizationModule(),

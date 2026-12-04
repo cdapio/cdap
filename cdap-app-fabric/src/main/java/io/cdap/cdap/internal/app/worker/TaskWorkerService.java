@@ -66,6 +66,7 @@ public class TaskWorkerService extends AbstractIdleService {
       MetricsCollectionService metricsCollectionService,
       CommonNettyHttpServiceFactory commonNettyHttpServiceFactory) {
     this.discoveryService = discoveryService;
+    TaskWorkerClientValidator clientValidator = new TaskWorkerClientValidator(cConf);
 
     // set workdir location in cConf
     // workdir location is unique per task worker and accessible via env var
@@ -78,7 +79,7 @@ public class TaskWorkerService extends AbstractIdleService {
         new PingHandler(),
         new TaskWorkerHttpHandlerInternal(cConf, discoveryService,
             discoveryServiceClient, this::stopService,
-            metricsCollectionService));
+            metricsCollectionService, clientValidator));
 
     NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(
             Constants.Service.TASK_WORKER, false)
