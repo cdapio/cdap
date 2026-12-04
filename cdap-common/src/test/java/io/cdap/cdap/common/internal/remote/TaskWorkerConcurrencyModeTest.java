@@ -119,7 +119,8 @@ public class TaskWorkerConcurrencyModeTest {
 
   private static TaskWorkerHttpHandlerInternal newHandler(CConfiguration cConf) {
     return new TaskWorkerHttpHandlerInternal(cConf,
-        new CallbackLauncher(() -> { }), className -> { }, new NoOpMetricsCollectionService());
+        new CallbackLauncher(() -> { }), className -> { }, new NoOpMetricsCollectionService(),
+        request -> HttpResponseStatus.OK);
   }
 
   private static FullHttpRequest runRequest() {
@@ -266,7 +267,8 @@ public class TaskWorkerConcurrencyModeTest {
     ToggleableLauncher launcher = new ToggleableLauncher(
         new NoClassDefFoundError("simulated linkage failure in a user artifact"));
     TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(
-        newCConf(true, true, true), launcher, className -> { }, new NoOpMetricsCollectionService());
+        newCConf(true, true, true), launcher, className -> { }, new NoOpMetricsCollectionService(),
+        request -> HttpResponseStatus.OK);
 
     try {
       handler.run(runRequest(), Mockito.mock(HttpResponder.class));
@@ -284,7 +286,8 @@ public class TaskWorkerConcurrencyModeTest {
     ToggleableLauncher launcher = new ToggleableLauncher(
         new IllegalStateException("simulated task failure"));
     TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(
-        newCConf(true, true, true), launcher, className -> { }, new NoOpMetricsCollectionService());
+        newCConf(true, true, true), launcher, className -> { }, new NoOpMetricsCollectionService(),
+        request -> HttpResponseStatus.OK);
 
     handler.run(runRequest(), Mockito.mock(HttpResponder.class));
 
@@ -300,7 +303,8 @@ public class TaskWorkerConcurrencyModeTest {
     cConf.setInt(TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 1);
     List<String> stopped = Collections.synchronizedList(new ArrayList<>());
     TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(
-        cConf, launcher, stopped::add, new NoOpMetricsCollectionService());
+        cConf, launcher, stopped::add, new NoOpMetricsCollectionService(),
+        request -> HttpResponseStatus.OK);
 
     StatusCapturingResponder responder = new StatusCapturingResponder();
     handler.run(runRequest(), responder);
@@ -329,7 +333,8 @@ public class TaskWorkerConcurrencyModeTest {
     ToggleableLauncher launcher = new ToggleableLauncher(
         new IllegalStateException("never reached"));
     TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(
-        newCConf(true, true, true), launcher, className -> { }, new NoOpMetricsCollectionService());
+        newCConf(true, true, true), launcher, className -> { }, new NoOpMetricsCollectionService(),
+        request -> HttpResponseStatus.OK);
 
     handler.run(requestWithBody("this is not json"), Mockito.mock(HttpResponder.class));
 
@@ -342,7 +347,8 @@ public class TaskWorkerConcurrencyModeTest {
     ToggleableLauncher launcher = new ToggleableLauncher(
         new NoClassDefFoundError("simulated linkage failure in a user artifact"));
     TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(
-        newCConf(true, true, true), launcher, className -> { }, new NoOpMetricsCollectionService());
+        newCConf(true, true, true), launcher, className -> { }, new NoOpMetricsCollectionService(),
+        request -> HttpResponseStatus.OK);
 
     for (int i = 0; i < CONFIGURED_LIMIT; i++) {
       try {
@@ -362,7 +368,7 @@ public class TaskWorkerConcurrencyModeTest {
     // The responder is a mock, so the first response never finishes and its lease stays held.
     TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(
         newCConf(true, true, true), new CallbackLauncher(() -> { }), className -> { },
-        new NoOpMetricsCollectionService());
+        new NoOpMetricsCollectionService(), request -> HttpResponseStatus.OK);
     handler.run(runRequest(NAMESPACE), Mockito.mock(HttpResponder.class));
 
     HttpResponder rejected = Mockito.mock(HttpResponder.class);
@@ -385,7 +391,7 @@ public class TaskWorkerConcurrencyModeTest {
   public void testFullLeasedWorkerIncludesLeasedNamespaceHeaderOn429() {
     TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(
         newCConf(true, true, true), new CallbackLauncher(() -> { }), className -> { },
-        new NoOpMetricsCollectionService());
+        new NoOpMetricsCollectionService(), request -> HttpResponseStatus.OK);
     for (int i = 0; i < CONFIGURED_LIMIT; i++) {
       handler.run(runRequest("ns_a"), Mockito.mock(HttpResponder.class));
     }
@@ -407,7 +413,7 @@ public class TaskWorkerConcurrencyModeTest {
     // Direct (non-leased) full worker still answers plain 429 without NPE or lease header.
     TaskWorkerHttpHandlerInternal directHandler = new TaskWorkerHttpHandlerInternal(
         newCConf(false, false, false), new CallbackLauncher(() -> { }), className -> { },
-        new NoOpMetricsCollectionService());
+        new NoOpMetricsCollectionService(), request -> HttpResponseStatus.OK);
     for (int i = 0; i < CONFIGURED_LIMIT; i++) {
       directHandler.run(runRequest("ns_a"), Mockito.mock(HttpResponder.class));
     }
@@ -424,7 +430,7 @@ public class TaskWorkerConcurrencyModeTest {
     zeroLimitConf.setInt(TaskWorker.REQUEST_LIMIT, 0);
     TaskWorkerHttpHandlerInternal neverLeasedHandler = new TaskWorkerHttpHandlerInternal(
         zeroLimitConf, new CallbackLauncher(() -> { }), className -> { },
-        new NoOpMetricsCollectionService());
+        new NoOpMetricsCollectionService(), request -> HttpResponseStatus.OK);
     StatusCapturingResponder neverLeasedRejected = new StatusCapturingResponder();
     neverLeasedHandler.run(runRequest("ns_a"), neverLeasedRejected);
     Assert.assertEquals(HttpResponseStatus.TOO_MANY_REQUESTS, neverLeasedRejected.status);
@@ -437,7 +443,7 @@ public class TaskWorkerConcurrencyModeTest {
     oneSlotConf.setInt(TaskWorker.REQUEST_LIMIT, 1);
     TaskWorkerHttpHandlerInternal idleLeasedHandler = new TaskWorkerHttpHandlerInternal(
         oneSlotConf, new CallbackLauncher(() -> { }), className -> { },
-        new NoOpMetricsCollectionService());
+        new NoOpMetricsCollectionService(), request -> HttpResponseStatus.OK);
     idleLeasedHandler.run(runRequest("ns_old"), completingResponder());
 
     StatusCapturingResponder burstOverflowRejected = new StatusCapturingResponder();
@@ -487,7 +493,7 @@ public class TaskWorkerConcurrencyModeTest {
             Thread.currentThread().interrupt();
             throw new IllegalStateException(e);
           }
-        }), stopped::add, new NoOpMetricsCollectionService());
+        }), stopped::add, new NoOpMetricsCollectionService(), request -> HttpResponseStatus.OK);
 
     ExecutorService executor = Executors.newSingleThreadExecutor();
     try {
@@ -560,7 +566,7 @@ public class TaskWorkerConcurrencyModeTest {
                 throw new IllegalStateException(e);
               }
             }
-          }), stopped::add, new NoOpMetricsCollectionService());
+          }), stopped::add, new NoOpMetricsCollectionService(), request -> HttpResponseStatus.OK);
 
       HttpResponder firstResponder = Mockito.mock(HttpResponder.class);
       handler.run(runRequest("ns_a"), firstResponder);
@@ -648,7 +654,7 @@ public class TaskWorkerConcurrencyModeTest {
             throw new IllegalStateException(e);
           }
         }), killStopped::add,
-        new NoOpMetricsCollectionService());
+        new NoOpMetricsCollectionService(), request -> HttpResponseStatus.OK);
 
     String racingBody = GSON.toJson(
         RunnableTaskRequest.getBuilder("com.example.SomeTask").withNamespace("ns_b").build());
@@ -710,7 +716,7 @@ public class TaskWorkerConcurrencyModeTest {
       final AtomicInteger clearLaunches = new AtomicInteger();
       TaskWorkerHttpHandlerInternal clearHandler = new TaskWorkerHttpHandlerInternal(
           clearConf, new CallbackLauncher(clearLaunches::incrementAndGet), clearStopped::add,
-          new NoOpMetricsCollectionService());
+          new NoOpMetricsCollectionService(), request -> HttpResponseStatus.OK);
 
       HttpResponder activeResponder = Mockito.mock(HttpResponder.class);
       clearHandler.run(runRequest("ns_a"), activeResponder);
@@ -775,7 +781,7 @@ public class TaskWorkerConcurrencyModeTest {
           new CallbackLauncher(() -> {
             stopQuietly(sidecar);
             throw new IllegalStateException("simulated task failure");
-          }), stopped::add, new NoOpMetricsCollectionService());
+          }), stopped::add, new NoOpMetricsCollectionService(), request -> HttpResponseStatus.OK);
       handler.run(runRequest(NAMESPACE), Mockito.mock(HttpResponder.class));
 
       Assert.assertEquals("A credential that can't be cleared must not outlive its namespace",
@@ -792,7 +798,8 @@ public class TaskWorkerConcurrencyModeTest {
     cConf.setInt(TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 1);
     List<String> stopped = Collections.synchronizedList(new ArrayList<>());
     TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(cConf,
-        new CallbackLauncher(() -> { }), stopped::add, new NoOpMetricsCollectionService());
+        new CallbackLauncher(() -> { }), stopped::add, new NoOpMetricsCollectionService(),
+        request -> HttpResponseStatus.OK);
 
     handler.run(runRequest(), completingResponder());
     awaitUntil(() -> stopped.equals(Collections.singletonList("com.example.SomeTask")), "Expected stop at kill count");
@@ -812,7 +819,8 @@ public class TaskWorkerConcurrencyModeTest {
     cConf.setInt(TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 1);
     List<String> stopped = Collections.synchronizedList(new ArrayList<>());
     TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(cConf,
-        new CallbackLauncher(() -> { }), stopped::add, new NoOpMetricsCollectionService());
+        new CallbackLauncher(() -> { }), stopped::add, new NoOpMetricsCollectionService(),
+        request -> HttpResponseStatus.OK);
 
     handler.run(runRequest(), completingResponder());
     awaitUntil(() -> stopped.equals(Collections.singletonList("com.example.SomeTask")), "Expected stop at kill count");
@@ -832,7 +840,8 @@ public class TaskWorkerConcurrencyModeTest {
     cConf.setInt(TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 2);
     List<String> stopped = Collections.synchronizedList(new ArrayList<>());
     TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(cConf,
-        new CallbackLauncher(() -> { }), stopped::add, new NoOpMetricsCollectionService());
+        new CallbackLauncher(() -> { }), stopped::add, new NoOpMetricsCollectionService(),
+        request -> HttpResponseStatus.OK);
 
     HttpResponder first = completingResponder();
     handler.run(runRequest(), first);
@@ -858,7 +867,7 @@ public class TaskWorkerConcurrencyModeTest {
     TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(cConf,
         new CallbackLauncher(() -> {
           throw new IllegalStateException("task failed");
-        }), stopped::add, new NoOpMetricsCollectionService());
+        }), stopped::add, new NoOpMetricsCollectionService(), request -> HttpResponseStatus.OK);
 
     // User code may have run and the kill count is reached, so the 500 reports TERMINATING.
     StatusCapturingResponder failed = new StatusCapturingResponder();
@@ -875,7 +884,8 @@ public class TaskWorkerConcurrencyModeTest {
     cConf.setInt(TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 2);
     List<String> stopped = Collections.synchronizedList(new ArrayList<>());
     TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(cConf,
-        new CallbackLauncher(() -> { }), stopped::add, new NoOpMetricsCollectionService());
+        new CallbackLauncher(() -> { }), stopped::add, new NoOpMetricsCollectionService(),
+        request -> HttpResponseStatus.OK);
 
     // First task launches and holds its response open (body not yet flushed).
     HttpResponder first = Mockito.mock(HttpResponder.class);
@@ -909,7 +919,7 @@ public class TaskWorkerConcurrencyModeTest {
   public void testDirectTaskResponsesCarryNoWorkerStatus() {
     TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(
         newCConf(false, false, false), new CallbackLauncher(() -> { }), className -> { },
-        new NoOpMetricsCollectionService());
+        new NoOpMetricsCollectionService(), request -> HttpResponseStatus.OK);
 
     HttpResponder responder = completingResponder();
     handler.run(runRequest(), responder);

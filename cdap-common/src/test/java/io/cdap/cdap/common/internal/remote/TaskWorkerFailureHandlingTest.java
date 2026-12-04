@@ -83,7 +83,7 @@ public class TaskWorkerFailureHandlingTest {
   private static TaskWorkerHttpHandlerInternal newHandler(CConfiguration cConf,
       Runnable launch, Consumer<String> stopper) {
     return new TaskWorkerHttpHandlerInternal(cConf, new CallbackLauncher(launch), stopper,
-        new NoOpMetricsCollectionService());
+        new NoOpMetricsCollectionService(), request -> HttpResponseStatus.OK);
   }
 
   private static TaskWorkerHttpHandlerInternal newHandler(Runnable launch) {
@@ -471,7 +471,8 @@ public class TaskWorkerFailureHandlingTest {
           throw new ClassNotFoundException(TASK_CLASS);
         });
     TaskWorkerHttpHandlerInternal handler = new TaskWorkerHttpHandlerInternal(
-        cConf, missingClassLauncher, stopped::add, new NoOpMetricsCollectionService());
+        cConf, missingClassLauncher, stopped::add, new NoOpMetricsCollectionService(),
+        request -> HttpResponseStatus.OK);
 
     HttpResponder responder = Mockito.mock(HttpResponder.class);
     handler.run(runRequest(), responder);

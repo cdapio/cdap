@@ -25,6 +25,7 @@ import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.ConflictException;
 import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.ProfileConflictException;
+import io.cdap.cdap.config.PreferencesService;
 import io.cdap.cdap.internal.app.runtime.schedule.ProgramSchedule;
 import io.cdap.cdap.internal.app.runtime.schedule.ProgramScheduleRecord;
 import io.cdap.cdap.internal.app.runtime.schedule.ProgramScheduleStatus;
@@ -41,16 +42,19 @@ import io.cdap.cdap.proto.id.ProgramId;
 import io.cdap.cdap.proto.id.ScheduleId;
 import io.cdap.cdap.proto.security.ApplicationPermission;
 import io.cdap.cdap.proto.security.StandardPermission;
+import io.cdap.cdap.security.impersonation.RuntimeImpersonationAuthorizer;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 
 /**
  * Used to interact with the Scheduler. Performs authorization checks and other wrapper like
@@ -64,15 +68,20 @@ public class ProgramScheduleService {
   private final AuthenticationContext authenticationContext;
   private final Scheduler scheduler;
   private final TimeSchedulerService timeSchedulerService;
+  private final PreferencesService preferencesService;
+  private final RuntimeImpersonationAuthorizer runtimeImpersonationAuthorizer;
 
   @Inject
   ProgramScheduleService(AccessEnforcer accessEnforcer,
       AuthenticationContext authenticationContext, Scheduler scheduler,
-      TimeSchedulerService timeSchedulerService) {
+      TimeSchedulerService timeSchedulerService, PreferencesService preferencesService,
+      RuntimeImpersonationAuthorizer runtimeImpersonationAuthorizer) {
     this.accessEnforcer = accessEnforcer;
     this.authenticationContext = authenticationContext;
     this.scheduler = scheduler;
     this.timeSchedulerService = timeSchedulerService;
+    this.preferencesService = preferencesService;
+    this.runtimeImpersonationAuthorizer = runtimeImpersonationAuthorizer;
   }
 
   /**
@@ -129,6 +138,7 @@ public class ProgramScheduleService {
   public void add(ProgramSchedule schedule) throws Exception {
     accessEnforcer.enforce(schedule.getProgramId().getParent(),
         authenticationContext.getPrincipal(), ApplicationPermission.EXECUTE);
+    authorizeScheduleImpersonation(schedule.getProgramId(), schedule.getProperties());
     scheduler.addSchedule(schedule);
   }
 
@@ -177,6 +187,7 @@ public class ProgramScheduleService {
     ProgramSchedule updatedSchedule = new ProgramSchedule(existing.getName(), description,
         programId, properties,
         trigger, constraints, timeoutMillis);
+    authorizeScheduleImpersonation(updatedSchedule.getProgramId(), updatedSchedule.getProperties());
     scheduler.updateSchedule(updatedSchedule);
   }
 
@@ -319,6 +330,7 @@ public class ProgramScheduleService {
     ProgramSchedule schedule = scheduler.getSchedule(scheduleId);
     accessEnforcer.enforce(schedule.getProgramId(), authenticationContext.getPrincipal(),
         ApplicationPermission.EXECUTE);
+    authorizeScheduleImpersonation(schedule.getProgramId(), schedule.getProperties());
     scheduler.enableSchedule(scheduleId);
   }
 
@@ -352,6 +364,24 @@ public class ProgramScheduleService {
       throws Exception {
     accessEnforcer.enforce(namespaceId, authenticationContext.getPrincipal(),
         ApplicationPermission.EXECUTE);
+    List<ProgramSchedule> suspendedSchedules = scheduler.listSchedulesSuspended(
+        namespaceId, startTimeMillis, endTimeMillis);
+    for (ProgramSchedule schedule : suspendedSchedules) {
+      authorizeScheduleImpersonation(schedule.getProgramId(), schedule.getProperties());
+    }
     scheduler.reEnableSchedules(namespaceId, startTimeMillis, endTimeMillis);
+  }
+
+  private void authorizeScheduleImpersonation(ProgramId programId,
+      @Nullable Map<String, String> scheduleProperties) {
+    Map<String, String> effectiveProperties = new HashMap<>();
+    Map<String, String> resolvedPreferences = preferencesService.getResolvedProperties(programId);
+    if (resolvedPreferences != null) {
+      effectiveProperties.putAll(resolvedPreferences);
+    }
+    if (scheduleProperties != null) {
+      effectiveProperties.putAll(scheduleProperties);
+    }
+    runtimeImpersonationAuthorizer.authorize(effectiveProperties);
   }
 }

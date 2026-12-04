@@ -16,7 +16,6 @@
 
 package io.cdap.cdap.internal.app.worker.sidecar;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.inject.Singleton;
@@ -48,7 +47,9 @@ public class ArtifactLocalizerHttpHandlerInternal extends AbstractHttpHandler {
       new BasicThrowableCodec()).create();
   private final ArtifactLocalizer artifactLocalizer;
 
-  @VisibleForTesting
+  /**
+   * Constructs an {@link ArtifactLocalizerHttpHandlerInternal}.
+   */
   public ArtifactLocalizerHttpHandlerInternal(ArtifactLocalizer artifactLocalizer) {
     this.artifactLocalizer = artifactLocalizer;
   }

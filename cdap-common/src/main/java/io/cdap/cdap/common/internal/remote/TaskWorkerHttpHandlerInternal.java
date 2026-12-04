@@ -22,6 +22,9 @@ import com.google.inject.Singleton;
 import io.cdap.cdap.api.metrics.MetricsCollectionService;
 import io.cdap.cdap.api.service.worker.RunnableTaskContext;
 import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
+import io.cdap.cdap.common.BadRequestException;
+import io.cdap.cdap.common.NotFoundException;
+import io.cdap.cdap.common.NotImplementedException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.Constants.TaskWorker;
@@ -98,6 +101,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   private final String metadataServiceEndpoint;
   private final MetricsCollectionService metricsCollectionService;
   private final CConfiguration cConf;
+  private final ClientValidator clientValidator;
 
   /**
    * If true, worker will restart once an operation finish its execution.
@@ -125,15 +129,20 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
 
   /**
    * Constructs the {@link TaskWorkerHttpHandlerInternal}.
+   *
+   * @param clientValidator returns {@link HttpResponseStatus#OK} if a task request may run,
+   *     {@link HttpResponseStatus#SERVICE_UNAVAILABLE} to respond with 503, or any other status
+   *     to respond with 403
    */
   public TaskWorkerHttpHandlerInternal(CConfiguration cConf,
       DiscoveryService discoveryService,
       DiscoveryServiceClient discoveryServiceClient, Consumer<String> stopper,
-      MetricsCollectionService metricsCollectionService) {
+      MetricsCollectionService metricsCollectionService,
+      ClientValidator clientValidator) {
     this(cConf,
         new RunnableTaskLauncher(cConf, discoveryService, discoveryServiceClient,
             metricsCollectionService),
-        stopper, metricsCollectionService);
+        stopper, metricsCollectionService, clientValidator);
   }
 
   /**
@@ -142,8 +151,10 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
    */
   public TaskWorkerHttpHandlerInternal(CConfiguration cConf,
       RunnableTaskLauncher runnableTaskLauncher, Consumer<String> stopper,
-      MetricsCollectionService metricsCollectionService) {
+      MetricsCollectionService metricsCollectionService,
+      ClientValidator clientValidator) {
     this.cConf = cConf;
+    this.clientValidator = clientValidator;
     this.killAfterRequestCount = cConf.getInt(
         Constants.TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 0);
     this.runnableTaskLauncher = runnableTaskLauncher;
@@ -252,6 +263,17 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   @POST
   @Path("/run")
   public void run(FullHttpRequest request, HttpResponder responder) {
+    HttpResponseStatus clientStatus = clientValidator.checkClient(request);
+    if (!HttpResponseStatus.OK.equals(clientStatus)) {
+      if (HttpResponseStatus.SERVICE_UNAVAILABLE.equals(clientStatus)) {
+        responder.sendString(HttpResponseStatus.SERVICE_UNAVAILABLE,
+            "Task worker client validation is unavailable");
+      } else {
+        responder.sendString(HttpResponseStatus.FORBIDDEN,
+            "Only CDAP system services can run tasks on task workers");
+      }
+      return;
+    }
     if (leaseManager == null) {
       runUnleased(request, responder);
       return;
@@ -382,6 +404,13 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       // the runner.
       failTask(responder, HttpResponseStatus.BAD_REQUEST, ex, startTime, runnableTaskRequest,
           false);
+    } catch (BadRequestException | NotFoundException ex) {
+      // Potentially ran user code, hence terminate the runner.
+      failTask(responder, HttpResponseStatus.BAD_REQUEST, ex, startTime, runnableTaskRequest, true);
+    } catch (UnsupportedOperationException ex) {
+      // Potentially ran user code, hence terminate the runner.
+      failTask(responder, HttpResponseStatus.NOT_IMPLEMENTED,
+          new NotImplementedException(ex.getMessage()), startTime, runnableTaskRequest, true);
     } catch (Exception ex) {
       LOG.error("Failed to run task {}",
           request.content().toString(StandardCharsets.UTF_8), ex);
@@ -564,6 +593,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
           exceptionToJson(ex));
     }
   }
+
 
   /**
    * Return json representation of an exception. Used to propagate exception

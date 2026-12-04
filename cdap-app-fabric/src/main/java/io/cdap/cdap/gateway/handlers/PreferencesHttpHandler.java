@@ -34,6 +34,7 @@ import io.cdap.cdap.proto.id.InstanceId;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.ProgramId;
 import io.cdap.cdap.proto.security.StandardPermission;
+import io.cdap.cdap.security.impersonation.RuntimeImpersonationAuthorizer;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 import io.cdap.cdap.store.NamespaceStore;
@@ -60,6 +61,7 @@ public class PreferencesHttpHandler extends AbstractAppFabricHttpHandler {
   private final AccessEnforcer accessEnforcer;
   private final AuthenticationContext authenticationContext;
   private final PreferencesService preferencesService;
+  private final RuntimeImpersonationAuthorizer runtimeImpersonationAuthorizer;
   private final Store store;
   private final NamespaceStore nsStore;
 
@@ -67,10 +69,12 @@ public class PreferencesHttpHandler extends AbstractAppFabricHttpHandler {
   PreferencesHttpHandler(AccessEnforcer accessEnforcer,
       AuthenticationContext authenticationContext,
       PreferencesService preferencesService,
+      RuntimeImpersonationAuthorizer runtimeImpersonationAuthorizer,
       Store store, NamespaceStore nsStore) {
     this.accessEnforcer = accessEnforcer;
     this.authenticationContext = authenticationContext;
     this.preferencesService = preferencesService;
+    this.runtimeImpersonationAuthorizer = runtimeImpersonationAuthorizer;
     this.store = store;
     this.nsStore = nsStore;
   }
@@ -104,6 +108,7 @@ public class PreferencesHttpHandler extends AbstractAppFabricHttpHandler {
         StandardPermission.UPDATE);
     try {
       Map<String, String> propMap = decodeArguments(request);
+      runtimeImpersonationAuthorizer.authorize(propMap);
       preferencesService.setProperties(propMap);
       responder.sendStatus(HttpResponseStatus.OK);
     } catch (JsonSyntaxException jsonEx) {
@@ -151,6 +156,7 @@ public class PreferencesHttpHandler extends AbstractAppFabricHttpHandler {
 
     try {
       Map<String, String> propMap = decodeArguments(request);
+      runtimeImpersonationAuthorizer.authorize(propMap);
       preferencesService.setProperties(namespaceId, propMap);
       responder.sendStatus(HttpResponseStatus.OK);
     } catch (JsonSyntaxException jsonEx) {
@@ -219,6 +225,7 @@ public class PreferencesHttpHandler extends AbstractAppFabricHttpHandler {
 
     try {
       Map<String, String> propMap = decodeArguments(request);
+      runtimeImpersonationAuthorizer.authorize(propMap);
       preferencesService.setProperties(applicationId, propMap);
       responder.sendStatus(HttpResponseStatus.OK);
     } catch (JsonSyntaxException jsonEx) {
@@ -283,6 +290,7 @@ public class PreferencesHttpHandler extends AbstractAppFabricHttpHandler {
     Store.ensureProgramExists(program, store.getApplication(program.getParent()));
     try {
       Map<String, String> propMap = decodeArguments(request);
+      runtimeImpersonationAuthorizer.authorize(propMap);
       preferencesService.setProperties(program, propMap);
       responder.sendStatus(HttpResponseStatus.OK);
     } catch (JsonSyntaxException jsonEx) {
