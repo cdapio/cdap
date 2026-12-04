@@ -23,7 +23,6 @@ import io.cdap.cdap.etl.api.Alert;
 import io.cdap.cdap.etl.api.AlertPublisher;
 import io.cdap.cdap.etl.api.AlertPublisherContext;
 import io.cdap.cdap.etl.api.StageMetrics;
-import io.cdap.cdap.etl.common.BasicArguments;
 import io.cdap.cdap.etl.common.Constants;
 import io.cdap.cdap.etl.common.DefaultAlertPublisherContext;
 import io.cdap.cdap.etl.common.DefaultMacroEvaluator;
@@ -54,8 +53,11 @@ public class StreamingAlertPublishFunction implements VoidFunction2<JavaRDD<Aler
 
   @Override
   public void call(JavaRDD<Alert> data, Time batchTime) throws Exception {
-    MacroEvaluator evaluator = new DefaultMacroEvaluator(new BasicArguments(sec),
-                                                         batchTime.milliseconds(),
+    long logicalStartTime = batchTime.milliseconds();
+    String stageName = stageSpec.getName();
+    PipelineRuntime pipelineRuntime = new SparkPipelineRuntime(sec, logicalStartTime, stageName);
+    MacroEvaluator evaluator = new DefaultMacroEvaluator(pipelineRuntime.getArguments(),
+                                                         logicalStartTime,
                                                          sec.getSecureStore(),
                                                          sec.getServiceDiscoverer(),
                                                          sec.getNamespace());
@@ -64,9 +66,7 @@ public class StreamingAlertPublishFunction implements VoidFunction2<JavaRDD<Aler
                                                                  stageSpec.isStageLoggingEnabled(),
                                                                  stageSpec.isProcessTimingEnabled());
 
-    String stageName = stageSpec.getName();
     AlertPublisher alertPublisher = pluginContext.newPluginInstance(stageName, evaluator);
-    PipelineRuntime pipelineRuntime = new SparkPipelineRuntime(sec, batchTime.milliseconds());
 
     AlertPublisherContext alertPublisherContext =
       new DefaultAlertPublisherContext(pipelineRuntime, stageSpec, sec.getMessagingContext(), sec.getAdmin());

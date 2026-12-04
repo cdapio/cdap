@@ -50,6 +50,8 @@ import javax.annotation.Nullable;
  */
 public abstract class AbstractStageContext implements StageContext {
 
+  public static final String METADATA_OPERATION_NOT_SUPPORTED = "Metadata operation is not supported.";
+
   private static final Caller CALLER = NoStageLoggingCaller.wrap(Caller.DEFAULT);
   private final PipelineRuntime pipelineRuntime;
   private final StageSpec stageSpec;
@@ -317,6 +319,6 @@ public abstract class AbstractStageContext implements StageContext {
   }
 
   private UnsupportedOperationException createMetadataUnsupportedException() {
-    return new UnsupportedOperationException("Metadata operation is not supported.");
+    return new UnsupportedOperationException(METADATA_OPERATION_NOT_SUPPORTED);
   }
 }

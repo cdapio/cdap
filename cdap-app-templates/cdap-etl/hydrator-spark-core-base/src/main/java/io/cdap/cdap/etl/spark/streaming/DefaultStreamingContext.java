@@ -57,10 +57,11 @@ public class DefaultStreamingContext extends AbstractStageContext implements Str
 
   public DefaultStreamingContext(StageSpec stageSpec, JavaSparkExecutionContext sec, JavaStreamingContext jsc,
                                  boolean stateStoreEnabled, long batchInterval) {
-    super(new PipelineRuntime(sec.getNamespace(), sec.getApplicationSpecification().getName(),
-                              sec.getLogicalStartTime(), new BasicArguments(sec), sec.getMetrics(),
-                              sec.getPluginContext(), sec.getServiceDiscoverer(), sec, sec, sec,
-                              sec.getPluginContext(), PipelineRuntime.isPreviewEnabled(sec)), stageSpec);
+    super(new PipelineRuntime(
+            sec.getNamespace(), sec.getApplicationSpecification().getName(), sec.getLogicalStartTime(),
+            new BasicArguments(StreamingPreparedArguments.mergeWithRuntimeArgs(sec, stageSpec.getName())),
+            sec.getMetrics(), sec.getPluginContext(), sec.getServiceDiscoverer(),
+            sec, sec, sec, sec.getPluginContext(), PipelineRuntime.isPreviewEnabled(sec)), stageSpec);
     this.sec = sec;
     this.jsc = jsc;
     this.admin = sec.getAdmin();

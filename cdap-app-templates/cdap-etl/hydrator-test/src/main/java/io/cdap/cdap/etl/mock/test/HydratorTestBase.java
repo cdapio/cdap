@@ -208,6 +208,7 @@ public class HydratorTestBase extends TestBase {
     addAppArtifact(artifactId, appClass,
         StreamingSource.class.getPackage().getName(),
         Transform.class.getPackage().getName(),
+        Action.class.getPackage().getName(),
         AutoJoiner.class.getPackage().getName(), JoinError.class.getPackage().getName(),
         SparkCompute.class.getPackage().getName(),
         InvalidStageException.class.getPackage().getName(),

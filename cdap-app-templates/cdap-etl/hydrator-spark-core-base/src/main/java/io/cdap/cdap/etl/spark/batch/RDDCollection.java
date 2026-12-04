@@ -34,6 +34,7 @@ import io.cdap.cdap.etl.api.batch.SparkExecutionPluginContext;
 import io.cdap.cdap.etl.api.batch.SparkSink;
 import io.cdap.cdap.etl.api.lineage.AccessType;
 import io.cdap.cdap.etl.api.streaming.Windower;
+import io.cdap.cdap.etl.common.BasicArguments;
 import io.cdap.cdap.etl.common.Constants;
 import io.cdap.cdap.etl.common.DefaultAlertPublisherContext;
 import io.cdap.cdap.etl.common.DefaultStageMetrics;
@@ -62,6 +63,7 @@ import io.cdap.cdap.etl.spark.function.PluginFunctionContext;
 import io.cdap.cdap.etl.spark.function.TransformFunction;
 import io.cdap.cdap.etl.spark.join.JoinExpressionRequest;
 import io.cdap.cdap.etl.spark.join.JoinRequest;
+import io.cdap.cdap.etl.spark.streaming.StreamingPreparedArguments;
 import org.apache.spark.SparkConf;
 import org.apache.spark.api.java.JavaPairRDD;
 import org.apache.spark.api.java.JavaRDD;
@@ -79,6 +81,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import scala.Tuple2;
 
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
@@ -284,9 +287,13 @@ public class RDDCollection<T> implements BatchCollection<T> {
     return new Runnable() {
       @Override
       public void run() {
+        Map<String, BasicArguments> stageArgs = new HashMap<>(group.size());
+        for (String stage : group) {
+          stageArgs.put(stage, new BasicArguments(StreamingPreparedArguments.mergeWithRuntimeArgs(sec, stage)));
+        }
         PairFlatMapFunction<T, String, KeyValue<Object, Object>> multiSinkFunction =
           (PairFlatMapFunction<T, String, KeyValue<Object, Object>>)
-            new MultiSinkFunction(sec, phaseSpec, group, collectors);
+            new MultiSinkFunction(sec, phaseSpec, group, collectors, stageArgs);
         JavaPairRDD<String, KeyValue<Object, Object>> taggedOutput = rdd.flatMapToPair(multiSinkFunction);
         for (String outputName : sinkFactory.writeCombinedRDD(taggedOutput, sec, sinks)) {
           recordLineage(outputName);
