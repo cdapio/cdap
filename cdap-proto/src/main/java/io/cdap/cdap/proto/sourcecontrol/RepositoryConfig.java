@@ -16,6 +16,9 @@
 
 package io.cdap.cdap.proto.sourcecontrol;
 
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Objects;
@@ -87,9 +90,81 @@ public class RepositoryConfig {
       failures.addAll(auth.validate(provider));
     }
 
+    failures.addAll(validatePathPrefix(pathPrefix));
+
     if (!failures.isEmpty()) {
       throw new RepositoryConfigValidationException(failures);
     }
+  }
+
+  /**
+   * Validates that {@code pathPrefix}, if specified, is a relative path within the repository that
+   * does not traverse outside the repository root or reference the {@code .git} directory.
+   *
+   * @param pathPrefix optional path prefix within the repository
+   * @return a collection of validation failures, empty if {@code pathPrefix} is valid
+   */
+  public static Collection<RepositoryValidationFailure> validatePathPrefix(
+      @Nullable String pathPrefix) {
+    Collection<RepositoryValidationFailure> failures = new ArrayList<>();
+    if (pathPrefix == null || pathPrefix.isEmpty()) {
+      return failures;
+    }
+
+    if (pathPrefix.indexOf('\0') >= 0) {
+      failures.add(new RepositoryValidationFailure(
+          "'pathPrefix' must not contain null characters."));
+      return failures;
+    }
+
+    if (pathPrefix.contains("\\") || pathPrefix.contains(":")) {
+      failures.add(new RepositoryValidationFailure(
+          "'pathPrefix' must use '/' as path separator and must not contain '\\' or ':'."));
+      return failures;
+    }
+
+    if (pathPrefix.startsWith("/")) {
+      failures.add(new RepositoryValidationFailure(
+          "'pathPrefix' must be a relative path within the repository."));
+      return failures;
+    }
+
+    Path path;
+    try {
+      path = Paths.get(pathPrefix);
+    } catch (InvalidPathException e) {
+      failures.add(new RepositoryValidationFailure(
+          String.format("'pathPrefix' is not a valid path: %s", e.getMessage())));
+      return failures;
+    }
+
+    if (path.isAbsolute() || path.getRoot() != null) {
+      failures.add(new RepositoryValidationFailure(
+          "'pathPrefix' must be a relative path within the repository."));
+      return failures;
+    }
+
+    for (Path element : path) {
+      String segment = element.toString();
+      if ("..".equals(segment)) {
+        failures.add(new RepositoryValidationFailure(
+            "'pathPrefix' must not contain '..' path traversal segments."));
+        return failures;
+      }
+      if (".git".equalsIgnoreCase(segment)) {
+        failures.add(new RepositoryValidationFailure(
+            "'pathPrefix' must not reference '.git' directory."));
+        return failures;
+      }
+    }
+
+    Path normalized = path.normalize();
+    if (normalized.isAbsolute() || normalized.getRoot() != null || normalized.startsWith("..")) {
+      failures.add(new RepositoryValidationFailure(
+          "'pathPrefix' must stay within the repository root."));
+    }
+
+    return failures;
   }
 
   /**

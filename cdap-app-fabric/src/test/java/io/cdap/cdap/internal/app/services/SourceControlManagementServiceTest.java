@@ -18,6 +18,7 @@ package io.cdap.cdap.internal.app.services;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.AbstractIdleService;
+import com.google.gson.Gson;
 import com.google.inject.AbstractModule;
 import com.google.inject.Provides;
 import com.google.inject.Scopes;
@@ -50,6 +51,7 @@ import io.cdap.cdap.proto.sourcecontrol.AuthType;
 import io.cdap.cdap.proto.sourcecontrol.PatConfig;
 import io.cdap.cdap.proto.sourcecontrol.Provider;
 import io.cdap.cdap.proto.sourcecontrol.RepositoryConfig;
+import io.cdap.cdap.proto.sourcecontrol.RepositoryConfigValidationException;
 import io.cdap.cdap.proto.sourcecontrol.RepositoryMeta;
 import io.cdap.cdap.proto.sourcecontrol.SourceControlMeta;
 import io.cdap.cdap.security.impersonation.CurrentUGIProvider;
@@ -317,6 +319,35 @@ public class SourceControlManagementServiceTest extends AppFabricTestBase {
     SourceControlManagementService service = createService(denySecureKeyAccess());
     Assert.assertThrows(UnauthorizedException.class,
         () -> service.validateRepository(NamespaceId.DEFAULT, REPOSITORY_CONFIG));
+  }
+
+  @Test
+  public void testSetAndValidateRepositoryRejectInvalidPathPrefix() throws Exception {
+    String namespace = "invalidPathPrefixNamespace";
+    NamespaceId namespaceId = new NamespaceId(namespace);
+    namespaceAdmin.create(new NamespaceMeta.Builder().setName(namespace).build());
+
+    Gson gson = new Gson();
+    try {
+      for (String invalidPrefix : Arrays.asList("/tmp/escape", "../../../../tmp/escape",
+          "a/../b", ".git/hooks")) {
+        String json = String.format(
+            "{\"provider\":\"GITHUB\",\"link\":\"example.com\",\"defaultBranch\":\"develop\","
+                + "\"pathPrefix\":%s,\"auth\":{\"type\":\"PAT\","
+                + "\"patConfig\":{\"passwordName\":\"password-name\",\"username\":\"user\"}}}",
+            gson.toJson(invalidPrefix));
+        RepositoryConfig maliciousConfig = gson.fromJson(json, RepositoryConfig.class);
+
+        Assert.assertThrows(RepositoryConfigValidationException.class,
+            () -> sourceControlService.setRepository(namespaceId, maliciousConfig));
+        Assert.assertThrows(RepositoryConfigValidationException.class,
+            () -> sourceControlService.validateRepository(namespaceId, maliciousConfig));
+      }
+      Assert.assertThrows(RepositoryNotFoundException.class,
+          () -> sourceControlService.getRepositoryMeta(namespaceId));
+    } finally {
+      namespaceAdmin.delete(namespaceId);
+    }
   }
 
   @Test

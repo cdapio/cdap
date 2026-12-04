@@ -312,6 +312,15 @@ public class SourceControlManagementHttpHandlerTests extends AppFabricTestBase {
     assertResponseCode(400, setRepository(NAME, configBitbucketServerWrongUsername));
     assertResponseCode(404, getRepository(NAME));
 
+    // Reject pathPrefix values that escape repository root or reference .git
+    for (String invalidPathPrefix : Arrays.asList("/tmp/escape", "../../../../tmp/escape",
+        "a/../b", "..\\escape", ".git/hooks")) {
+      String configInvalidPrefix = buildRepoRequestString(
+          Provider.GITHUB, LINK, DEFAULT_BRANCH, AUTH_CONFIG, invalidPathPrefix);
+      assertResponseCode(400, setRepository(NAME, configInvalidPrefix));
+      assertResponseCode(404, getRepository(NAME));
+    }
+
     // cleanup
     response = deleteNamespace(NAME);
     assertResponseCode(200, response);
@@ -697,6 +706,17 @@ public class SourceControlManagementHttpHandlerTests extends AppFabricTestBase {
 
     assertResponseCode(500, response);
     Assert.assertTrue(response.getResponseBodyAsString().contains("Repository config not valid."));
+  }
+
+  @Test
+  public void testPushAndPullAppsRejectInvalidAppIds() throws Exception {
+    HttpResponse pullResp = pullApplications(NamespaceId.DEFAULT.getNamespace(),
+        Arrays.asList("../../escape"));
+    assertResponseCode(400, pullResp);
+
+    HttpResponse pushResp = pushApplications(NamespaceId.DEFAULT.getNamespace(),
+        Arrays.asList("../../escape"), "commit message");
+    assertResponseCode(400, pushResp);
   }
 
   private String buildRepoRequestString(Provider provider, String link, String defaultBranch,
