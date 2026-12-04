@@ -85,6 +85,7 @@ public class RemoteTaskExecutor {
   private final String workerUrl;
   private final boolean isWorkerEncryptionRequired;
   private final boolean taskWorkerManagerEnabled;
+  private final boolean sendClientToken;
 
   public RemoteTaskExecutor(CConfiguration cConf, MetricsCollectionService metricsCollectionService,
       RemoteClientFactory remoteClientFactory, Type workerType, AeadCipher aeadCipher) {
@@ -112,6 +113,7 @@ public class RemoteTaskExecutor {
           Constants.Service.TASK_WORKER + ".");
       this.retryablePredicate = RETRYABLE_PREDICATE_TASK_WORKER;
       this.isWorkerEncryptionRequired = true;
+      this.sendClientToken = cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED);
     } else {
       serviceName = Constants.Service.SYSTEM_WORKER;
       this.workerUrl = SYSTEM_WORKER_URL;
@@ -119,6 +121,7 @@ public class RemoteTaskExecutor {
           Constants.Service.SYSTEM_WORKER + ".");
       this.retryablePredicate = RETRYABLE_PREDICATE_SYSTEM_WORKER;
       this.isWorkerEncryptionRequired = false;
+      this.sendClientToken = false;
     }
 
     // Threshold 0 streams every request body, so HttpURLConnection can't silently resend a POST
@@ -147,36 +150,22 @@ public class RemoteTaskExecutor {
     try {
       return Retries.callWithRetries((retryContext) -> {
         try {
-          HttpRequest.Builder requestBuilder = remoteClient
-              .requestBuilder(HttpMethod.POST, workerUrl)
-              .withBody(requestBody.duplicate());
-          // Tells the task worker manager which namespace's leased worker the request belongs to.
-          String namespace = getTaskNamespace(runnableTaskRequest);
-          if (taskWorkerManagerEnabled && namespace != null) {
-            requestBuilder.addHeader(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, namespace);
-          }
-          if (compression) {
-            requestBuilder.addHeader(HttpHeaders.CONTENT_ENCODING, "gzip");
-            requestBuilder.addHeader(HttpHeaders.ACCEPT_ENCODING, "gzip, deflate");
-          }
-          HttpRequest httpRequest = requestBuilder.build();
+          HttpRequest httpRequest = buildHttpRequest(requestBody, runnableTaskRequest);
 
+          // Encrypting user credentials for task worker calls
           Credential currentCredential = SecurityRequestContext.getUserCredential();
+          if (isWorkerEncryptionRequired && currentCredential != null) {
+            String encryptedValue = userEncryptionAeadCipher.encryptToBase64(currentCredential.getValue(),
+                Encryption.TASK_WORKER_ENCRYPTION_ASSOCIATED_DATA.getBytes());
+            Credential encryptedCredential = new Credential(encryptedValue, currentCredential.getType());
+            SecurityRequestContext.setUserCredential(encryptedCredential);
+          }
+
           HttpResponse httpResponse;
           try {
-            // Encrypting user credentials for task worker calls
-            if (isWorkerEncryptionRequired && currentCredential != null) {
-              String encryptedValue = userEncryptionAeadCipher.encryptToBase64(
-                  currentCredential.getValue(),
-                  Encryption.TASK_WORKER_ENCRYPTION_ASSOCIATED_DATA.getBytes());
-              Credential encryptedCredential =
-                  new Credential(encryptedValue, currentCredential.getType());
-              SecurityRequestContext.setUserCredential(encryptedCredential);
-            }
             httpResponse = remoteClient.execute(httpRequest);
           } finally {
-            // Restore even on failure, or the next retry would encrypt the ciphertext again and
-            // the worker would reject it.
+            // Resetting user credentials for further execution of current request
             if (isWorkerEncryptionRequired) {
               SecurityRequestContext.setUserCredential(currentCredential);
             }
@@ -225,6 +214,27 @@ public class RemoteTaskExecutor {
       emitMetrics(startTime, false, runnableTaskRequest, getAttempts(e));
       throw e;
     }
+  }
+
+  private HttpRequest buildHttpRequest(ByteBuffer requestBody,
+      RunnableTaskRequest runnableTaskRequest) {
+    HttpRequest.Builder requestBuilder = remoteClient
+        .requestBuilder(HttpMethod.POST, workerUrl)
+        .withBody(requestBody.duplicate());
+    // Tells the task worker manager which namespace's leased worker the request belongs to.
+    String namespace = getTaskNamespace(runnableTaskRequest);
+    if (taskWorkerManagerEnabled && namespace != null) {
+      requestBuilder.addHeader(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, namespace);
+    }
+    if (compression) {
+      requestBuilder.addHeader(HttpHeaders.CONTENT_ENCODING, "gzip");
+      requestBuilder.addHeader(HttpHeaders.ACCEPT_ENCODING, "gzip, deflate");
+    }
+    if (sendClientToken) {
+      remoteClient.setSystemCredentialHeader(requestBuilder::addHeader,
+          Constants.Security.Headers.WORKER_CLIENT_TOKEN);
+    }
+    return requestBuilder.build();
   }
 
   private Exception getTaskException(ServiceException e) {
@@ -336,5 +346,4 @@ public class RemoteTaskExecutor {
     SYSTEM_WORKER,
     TASK_WORKER
   }
-
 }

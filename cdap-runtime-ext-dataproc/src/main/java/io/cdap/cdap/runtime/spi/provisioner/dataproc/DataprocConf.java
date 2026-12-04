@@ -16,9 +16,12 @@
 
 package io.cdap.cdap.runtime.spi.provisioner.dataproc;
 
+import com.google.auth.Credentials;
 import com.google.auth.oauth2.GoogleCredentials;
+import com.google.auth.oauth2.ServiceAccountCredentials;
 import com.google.common.base.Splitter;
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableSet;
 import io.cdap.cdap.api.exception.ErrorType;
 import io.cdap.cdap.runtime.spi.common.DataprocUtils;
 import java.io.ByteArrayInputStream;
@@ -26,6 +29,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.math.BigInteger;
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -48,7 +52,11 @@ import javax.annotation.Nullable;
 final class DataprocConf {
 
   static final String CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform";
+  private static final ImmutableSet<URI> ALLOWED_TOKEN_URIS = ImmutableSet.of(
+      URI.create("https://oauth2.googleapis.com/token"),
+      URI.create("https://accounts.google.com/o/oauth2/token"));
 
+  static final String ACCOUNT_KEY = "accountKey";
   static final String TOKEN_ENDPOINT_KEY = "token.endpoint";
   static final String PROJECT_ID_KEY = "projectId";
   static final String AUTO_DETECT = "auto-detect";
@@ -62,7 +70,6 @@ final class DataprocConf {
   static final String IMAGE_VERSION = "imageVersion";
   static final String CUSTOM_IMAGE_URI = "customImageUri";
   static final String ENCRYPTION_KEY_NAME = "encryptionKeyName";
-  static final String RUNTIME_JOB_MANAGER = "runtime.job.manager";
   // The property name for the GCE cluster meta data
   // It can be overridden by profile runtime arguments (system.profile.properties.clusterMetaData)
   static final String CLUSTER_META_DATA = "clusterMetaData";
@@ -185,8 +192,6 @@ final class DataprocConf {
   private final boolean vTpmEnabled;
   private final boolean integrityMonitoringEnabled;
 
-  private final boolean runtimeJobManagerEnabled;
-
   private final String tokenEndpoint;
   private final int computeCredentialsMaxRetries;
 
@@ -221,7 +226,7 @@ final class DataprocConf {
       @Nullable String customImageUri,
       @Nullable Map<String, String> clusterMetaData,
       @Nullable Map<String, String> clusterLabels, List<String> networkTags,
-      List<String> scopes, @Nullable String initActions, boolean runtimeJobManagerEnabled,
+      List<String> scopes, @Nullable String initActions,
       Map<String, String> clusterProperties, @Nullable String autoScalingPolicy, int idleTtlMinutes,
       @Nullable String tokenEndpoint, int computeCredentialsMaxRetries, boolean secureBootEnabled,
       boolean vTpmEnabled, boolean integrityMonitoringEnabled, boolean clusterReuseEnabled,
@@ -278,7 +283,6 @@ final class DataprocConf {
     this.clusterLabels = clusterLabels;
     this.networkTags = networkTags;
     this.initActions = initActions;
-    this.runtimeJobManagerEnabled = runtimeJobManagerEnabled;
     this.clusterProperties = clusterProperties;
     this.autoScalingPolicy = autoScalingPolicy;
     this.idleTtlMinutes = idleTtlMinutes;
@@ -478,10 +482,6 @@ final class DataprocConf {
         .map(String::trim).collect(Collectors.toList());
   }
 
-  boolean isRuntimeJobManagerEnabled() {
-    return runtimeJobManagerEnabled;
-  }
-
   Map<String, String> getClusterProperties() {
     return clusterProperties;
   }
@@ -567,33 +567,38 @@ final class DataprocConf {
    * Returns GoogleCredentials for use with Compute.
    *
    * @return GoogleCredentials for use with Compute
-   * @throws IOException if there was an error reading the account key
+   * @throws IOException if there was an error fetching default compute credentials or reading or
+   *     validating the account key
    */
   GoogleCredentials getComputeCredential() throws IOException {
     if (accountKey == null) {
       return ComputeEngineCredentials.getOrCreate(tokenEndpoint, computeCredentialsMaxRetries);
     }
 
+    ServiceAccountCredentials credentials;
     try (InputStream is = new ByteArrayInputStream(accountKey.getBytes(StandardCharsets.UTF_8))) {
-      return GoogleCredentials.fromStream(is)
-          .createScoped(Collections.singleton(CLOUD_PLATFORM_SCOPE));
-    }
-  }
-
-  /**
-   * Returns GoogleCredentials for use with Dataproc.
-   *
-   * @return GoogleCredentials for use with Dataproc
-   * @throws IOException if there was an error reading the account key
-   */
-  GoogleCredentials getDataprocCredentials() throws IOException {
-    if (accountKey == null) {
-      return ComputeEngineCredentials.getOrCreate(tokenEndpoint, computeCredentialsMaxRetries);
+      credentials = ServiceAccountCredentials.fromStream(is);
     }
 
-    try (InputStream is = new ByteArrayInputStream(accountKey.getBytes(StandardCharsets.UTF_8))) {
-      return GoogleCredentials.fromStream(is).createScoped(CLOUD_PLATFORM_SCOPE);
+    if (!ALLOWED_TOKEN_URIS.contains(credentials.getTokenServerUri())) {
+      throw new IOException(
+          "Invalid account key: untrusted token_uri in service account credentials. "
+              + "Only trusted Google OAuth2 token URIs are supported.");
     }
+
+    if (!Credentials.GOOGLE_DEFAULT_UNIVERSE.equals(credentials.getUniverseDomain())) {
+      throw new IOException(
+          "Invalid account key: unsupported universe_domain in service account credentials. "
+              + "Only " + Credentials.GOOGLE_DEFAULT_UNIVERSE + " is supported.");
+    }
+
+    // Reset tokenServerUri and universeDomain to null so ServiceAccountCredentials.Builder
+    // applies the library's canonical defaults (oauth2.googleapis.com/token and googleapis.com).
+    return credentials.toBuilder()
+        .setTokenServerUri(null)
+        .setUniverseDomain(null)
+        .build()
+        .createScoped(Collections.singleton(CLOUD_PLATFORM_SCOPE));
   }
 
   private static String getMachineType(@Nullable String type, int cpus, int memoryMb) {
@@ -615,8 +620,9 @@ final class DataprocConf {
    * @throws IllegalArgumentException if it is an invalid config
    */
   static DataprocConf create(Map<String, String> properties) {
-    String accountKey = getString(properties, "accountKey");
+    String accountKey = getString(properties, ACCOUNT_KEY);
     if (accountKey == null || AUTO_DETECT.equals(accountKey)) {
+      accountKey = null;
       String endPoint = getString(properties, TOKEN_ENDPOINT_KEY);
       int maxRetries = getInt(properties, COMPUTE_CREDENTIALS_MAX_RETRIES_KEY,
           COMPUTE_CREDENTIALS_MAX_RETRIES_DEFAULT);
@@ -769,8 +775,6 @@ final class DataprocConf {
     }
 
     final String initActions = getString(properties, "initActions");
-    final boolean runtimeJobManagerEnabled = Boolean.parseBoolean(
-        properties.get(RUNTIME_JOB_MANAGER));
     final int idleTtl = getInt(properties,
         CLUSTER_IDLE_TTL_MINUTES, CLUSTER_IDLE_TTL_MINUTES_DEFAULT);
 
@@ -839,7 +843,7 @@ final class DataprocConf {
         stackdriverLoggingEnabled, stackdriverMonitoringEnabled,
         componentGatewayEnabled, skipDelete,
         imageVersion, customImageUri, clusterMetaData, clusterLabels, networkTags,
-        scopes, initActions, runtimeJobManagerEnabled, clusterProps, autoScalingPolicy, idleTtl,
+        scopes, initActions, clusterProps, autoScalingPolicy, idleTtl,
         tokenEndpoint, computeCredentialsMaxRetries, secureBootEnabled, vTpmEnabled, integrityMonitoringEnabled,
         clusterReuseEnabled, clusterReuseThresholdMinutes, clusterReuseRetryDelayMs,
         clusterReuseRetryMaxMs, clusterReuseUpdateMaxMs, clusterReuseKey,

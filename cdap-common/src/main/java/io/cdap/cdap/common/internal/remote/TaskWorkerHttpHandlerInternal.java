@@ -22,6 +22,9 @@ import com.google.inject.Singleton;
 import io.cdap.cdap.api.metrics.MetricsCollectionService;
 import io.cdap.cdap.api.service.worker.RunnableTaskContext;
 import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
+import io.cdap.cdap.common.BadRequestException;
+import io.cdap.cdap.common.NotFoundException;
+import io.cdap.cdap.common.NotImplementedException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.Constants.TaskWorker;
@@ -93,6 +96,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   private final String metadataServiceEndpoint;
   private final MetricsCollectionService metricsCollectionService;
   private final CConfiguration cConf;
+  private final ClientValidator clientValidator;
 
   /**
    * If true, pod will restart once an operation finish its execution.
@@ -106,12 +110,18 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
 
   /**
    * Constructs the {@link TaskWorkerHttpHandlerInternal}.
+   *
+   * @param clientValidator returns {@link HttpResponseStatus#OK} if a task request may run,
+   *     {@link HttpResponseStatus#SERVICE_UNAVAILABLE} to respond with 503, or any other status
+   *     to respond with 403
    */
   public TaskWorkerHttpHandlerInternal(CConfiguration cConf,
       DiscoveryService discoveryService,
       DiscoveryServiceClient discoveryServiceClient, Consumer<String> stopper,
-      MetricsCollectionService metricsCollectionService) {
+      MetricsCollectionService metricsCollectionService,
+      ClientValidator clientValidator) {
     this.cConf = cConf;
+    this.clientValidator = clientValidator;
     this.sendStatusHeader = TaskWorkerManagerUtil.isLeaseEnabled(cConf);
     this.killAfterRequestCount = cConf.getInt(
         Constants.TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 0);
@@ -208,6 +218,17 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   @POST
   @Path("/run")
   public void run(FullHttpRequest request, HttpResponder responder) {
+    HttpResponseStatus clientStatus = clientValidator.checkClient(request);
+    if (!HttpResponseStatus.OK.equals(clientStatus)) {
+      if (HttpResponseStatus.SERVICE_UNAVAILABLE.equals(clientStatus)) {
+        responder.sendString(HttpResponseStatus.SERVICE_UNAVAILABLE,
+            "Task worker client validation is unavailable");
+      } else {
+        responder.sendString(HttpResponseStatus.FORBIDDEN,
+            "Only CDAP system services can run tasks on task workers");
+      }
+      return;
+    }
     if (mustRestart.get()) {
       // A TERMINATING status tells the manager to back off this worker instead of retrying it.
       responder.sendStatus(HttpResponseStatus.TOO_MANY_REQUESTS,
@@ -254,13 +275,16 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
                 MediaType.APPLICATION_OCTET_STREAM), stateAfter(taskDetails)));
       } catch (ClassNotFoundException | ClassCastException ex) {
         // Since the user class is not even loaded, no user code ran, hence it's ok to not terminate the runner
-        TaskDetails taskDetails = new TaskDetails(metricsCollectionService, startTime, false,
-            runnableTaskRequest);
-        responder.sendString(HttpResponseStatus.BAD_REQUEST,
-            exceptionToJson(ex),
-            withStatus(new DefaultHttpHeaders().set(HttpHeaders.CONTENT_TYPE,
-                "application/json"), stateAfter(taskDetails)));
-        taskCompletionConsumer.accept(false, taskDetails);
+        sendTaskErrorResponse(responder, HttpResponseStatus.BAD_REQUEST, ex, startTime,
+            runnableTaskRequest, false);
+      } catch (BadRequestException | NotFoundException ex) {
+        // Potentially ran user code, hence terminate the runner.
+        sendTaskErrorResponse(responder, HttpResponseStatus.BAD_REQUEST, ex, startTime,
+            runnableTaskRequest, true);
+      } catch (UnsupportedOperationException ex) {
+        // Potentially ran user code, hence terminate the runner.
+        sendTaskErrorResponse(responder, HttpResponseStatus.NOT_IMPLEMENTED,
+            new NotImplementedException(ex.getMessage()), startTime, runnableTaskRequest, true);
       } finally {
         // clear the GcpMetadataTaskContext after the task is completed.
         GcpMetadataTaskContextUtil.clearGcpMetadataTaskContext(cConf);
@@ -269,12 +293,8 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       LOG.error("Failed to run task {}",
           request.content().toString(StandardCharsets.UTF_8), ex);
       // Potentially ran user code, hence terminate the runner.
-      TaskDetails taskDetails = new TaskDetails(metricsCollectionService, startTime, true, null);
-      responder.sendString(HttpResponseStatus.INTERNAL_SERVER_ERROR,
-          exceptionToJson(ex),
-          withStatus(new DefaultHttpHeaders().set(HttpHeaders.CONTENT_TYPE,
-              "application/json"), stateAfter(taskDetails)));
-      taskCompletionConsumer.accept(false, taskDetails);
+      sendTaskErrorResponse(responder, HttpResponseStatus.INTERNAL_SERVER_ERROR, ex, startTime,
+          null, true);
     }
   }
 
@@ -346,6 +366,17 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       responder.sendJson(HttpResponseStatus.INTERNAL_SERVER_ERROR,
           exceptionToJson(ex));
     }
+  }
+
+  private void sendTaskErrorResponse(HttpResponder responder, HttpResponseStatus status,
+      Exception ex, long startTime, @Nullable RunnableTaskRequest runnableTaskRequest,
+      boolean terminateOnComplete) {
+    TaskDetails taskDetails = new TaskDetails(metricsCollectionService, startTime,
+        terminateOnComplete, runnableTaskRequest);
+    responder.sendString(status, exceptionToJson(ex),
+        withStatus(new DefaultHttpHeaders().set(HttpHeaders.CONTENT_TYPE,
+            MediaType.APPLICATION_JSON), stateAfter(taskDetails)));
+    taskCompletionConsumer.accept(false, taskDetails);
   }
 
   /**

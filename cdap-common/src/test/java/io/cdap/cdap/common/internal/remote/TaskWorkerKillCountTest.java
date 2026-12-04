@@ -127,7 +127,7 @@ public class TaskWorkerKillCountTest {
       Consumer<String> stopper) {
     InMemoryDiscoveryService discoveryService = new InMemoryDiscoveryService();
     return new TaskWorkerHttpHandlerInternal(cConf, discoveryService, discoveryService, stopper,
-        new NoOpMetricsCollectionService());
+        new NoOpMetricsCollectionService(), request -> HttpResponseStatus.OK);
   }
 
   private static FullHttpRequest runRequest() {
