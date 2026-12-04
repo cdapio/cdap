@@ -1177,7 +1177,10 @@ cdap_config_tool() {
     set -- ${@} "--token-file" "${__auth_file}"
   fi
 
-  "${JAVA}" -cp ${CLASSPATH} -Dscript=${__script} ${__class} ${@}
+  # The UI runs this tool to read the configuration and logs anything it prints to stderr as an
+  # error. The tool has no SLF4J provider on its classpath, so keep SLF4J 2.x from reporting
+  # "No SLF4J providers were found" and similar internal warnings on stderr.
+  "${JAVA}" -cp ${CLASSPATH} -Dslf4j.internal.verbosity=ERROR -Dscript=${__script} ${__class} ${@}
   __ret=${?}
   return ${__ret}
 }
