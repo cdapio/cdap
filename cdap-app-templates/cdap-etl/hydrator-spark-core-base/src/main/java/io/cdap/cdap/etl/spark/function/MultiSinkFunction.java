@@ -78,13 +78,15 @@ public class MultiSinkFunction implements PairFlatMapFunction<RecordInfo<Object>
   private final Set<String> group;
   private final Map<String, DataTracer> dataTracers;
   private final Map<String, StageStatisticsCollector> collectors;
+  private final Map<String, BasicArguments> stageArguments;
   private transient DefaultEmitter<Tuple2<String, KeyValue<Object, Object>>> emitter;
   private transient SparkTransformExecutorFactory executorFactory;
   private transient Map<InputInfo, Set<String>> inputConnections;
   private transient Map<String, PipeTransformExecutor<Object>> branchExecutors;
 
   public MultiSinkFunction(JavaSparkExecutionContext sec, PhaseSpec phaseSpec, Set<String> group,
-                           Map<String, StageStatisticsCollector> collectors) {
+                           Map<String, StageStatisticsCollector> collectors,
+                           Map<String, BasicArguments> stageArguments) {
     this.pipelineRuntime = new PipelineRuntime(
       sec.getNamespace(), sec.getApplicationSpecification().getName(), sec.getLogicalStartTime(),
       new BasicArguments(sec), sec.getMetrics(), sec.getPluginContext(), sec.getServiceDiscoverer(),
@@ -94,6 +96,8 @@ public class MultiSinkFunction implements PairFlatMapFunction<RecordInfo<Object>
                                    phaseSpec.isStageLoggingEnabled(), phaseSpec.isProcessTimingEnabled());
     this.group = group;
     this.collectors = collectors;
+    this.stageArguments = stageArguments == null
+      ? Collections.emptyMap() : Collections.unmodifiableMap(new HashMap<>(stageArguments));
     this.dataTracers = new HashMap<>();
     for (String stage : group) {
       dataTracers.put(stage, sec.getDataTracer(stage));
@@ -152,7 +156,8 @@ public class MultiSinkFunction implements PairFlatMapFunction<RecordInfo<Object>
       pipelineRuntime.getArguments(), pipelineRuntime.getLogicalStartTime(), pipelineRuntime.getSecureStore(),
       pipelineRuntime.getServiceDiscoverer(), pipelineRuntime.getNamespace());
     executorFactory = new SparkTransformExecutorFactory(pluginInstantiator, macroEvaluator, null,
-                                                        collectors, dataTracers, pipelineRuntime, emitter);
+                                                        collectors, dataTracers, pipelineRuntime, emitter,
+                                                        stageArguments);
 
     /*
        If the dag is:
