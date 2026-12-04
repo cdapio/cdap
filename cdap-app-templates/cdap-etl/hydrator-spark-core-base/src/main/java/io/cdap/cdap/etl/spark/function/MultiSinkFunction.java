@@ -84,10 +84,10 @@ public class MultiSinkFunction implements PairFlatMapFunction<RecordInfo<Object>
   private transient Map<String, PipeTransformExecutor<Object>> branchExecutors;
 
   public MultiSinkFunction(JavaSparkExecutionContext sec, PhaseSpec phaseSpec, Set<String> group,
-                           Map<String, StageStatisticsCollector> collectors) {
+                           Map<String, StageStatisticsCollector> collectors, BasicArguments arguments) {
     this.pipelineRuntime = new PipelineRuntime(
       sec.getNamespace(), sec.getApplicationSpecification().getName(), sec.getLogicalStartTime(),
-      new BasicArguments(sec), sec.getMetrics(), sec.getPluginContext(), sec.getServiceDiscoverer(),
+      arguments, sec.getMetrics(), sec.getPluginContext(), sec.getServiceDiscoverer(),
       sec.getSecureStore(), null, null, sec.getPluginContext());
     // create a copy because BatchPhaseSpec contains things that are not serializable while PhaseSpec does not
     this.phaseSpec = new PhaseSpec(phaseSpec.getPhaseName(), phaseSpec.getPhase(), phaseSpec.getConnectorDatasets(),

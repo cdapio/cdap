@@ -21,35 +21,70 @@ import io.cdap.cdap.api.macro.MacroEvaluator;
 import io.cdap.cdap.api.metrics.Metrics;
 import io.cdap.cdap.api.plugin.PluginContext;
 import io.cdap.cdap.api.spark.JavaSparkExecutionContext;
+import io.cdap.cdap.etl.api.ErrorTransform;
+import io.cdap.cdap.etl.api.SplitterTransform;
+import io.cdap.cdap.etl.api.Transform;
 import io.cdap.cdap.etl.api.batch.BatchConfigurable;
 import io.cdap.cdap.etl.api.batch.BatchSourceContext;
 import io.cdap.cdap.etl.api.lineage.field.FieldOperation;
 import io.cdap.cdap.etl.api.streaming.StreamingSource;
 import io.cdap.cdap.etl.batch.PipelinePluginInstantiator;
+import io.cdap.cdap.etl.common.PipelinePhase;
 import io.cdap.cdap.etl.common.PipelineRuntime;
 import io.cdap.cdap.etl.common.submit.ContextProvider;
+import io.cdap.cdap.etl.common.submit.Finisher;
 import io.cdap.cdap.etl.common.submit.SubmitterPlugin;
 import io.cdap.cdap.etl.proto.v2.spec.StageSpec;
 import io.cdap.cdap.etl.spark.AbstractSparkPreparer;
 import io.cdap.cdap.etl.spark.SparkSubmitterContext;
 import io.cdap.cdap.etl.spark.batch.BasicSparkPluginContext;
 import io.cdap.cdap.etl.spark.batch.SparkBatchSinkContext;
-
+import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
+import org.apache.tephra.TransactionFailureException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Preparer for spark streaming pipeline
  */
 public class SparkStreamingPreparer extends AbstractSparkPreparer {
+  private static final Logger LOG = LoggerFactory.getLogger(SparkStreamingPreparer.class);
+
   private final JavaSparkExecutionContext context;
 
   public SparkStreamingPreparer(PluginContext pluginContext, Metrics metrics, MacroEvaluator macroEvaluator,
                                 PipelineRuntime pipelineRuntime, JavaSparkExecutionContext context) {
     super(pluginContext, metrics, macroEvaluator, pipelineRuntime, context.getAdmin(), context);
     this.context = context;
+  }
+
+  @Override
+  protected void prepareStage(PipelinePluginInstantiator pluginInstantiator, PipelinePhase phase,
+                              StageSpec stageSpec, List<Finisher> finishers)
+      throws TransactionFailureException, InstantiationException, IOException {
+    if (isTransformStage(stageSpec.getPluginType())) {
+      super.prepareStage(pluginInstantiator, phase, stageSpec, finishers);
+      return;
+    }
+    try {
+      super.prepareStage(pluginInstantiator, phase, stageSpec, finishers);
+    } catch (Exception e) {
+      // Non-transform streaming stages (such as sources and sinks) handle preparation/retries at
+      // execution time. Log and continue so startup does not break existing retry/checkpoint flows
+      // and downstream transforms still execute prepareRun().
+      LOG.warn("Failed to prepare stage '{}' of type '{}' during streaming pipeline startup; continuing startup.",
+               stageSpec.getName(), stageSpec.getPluginType(), e);
+    }
+  }
+
+  private boolean isTransformStage(String pluginType) {
+    return Transform.PLUGIN_TYPE.equals(pluginType)
+      || ErrorTransform.PLUGIN_TYPE.equals(pluginType)
+      || SplitterTransform.PLUGIN_TYPE.equals(pluginType);
   }
 
   public Set<String> getUncombinableSinks() {

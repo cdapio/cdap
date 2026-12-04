@@ -40,6 +40,7 @@ import io.cdap.cdap.etl.common.plugin.PipelinePluginContext;
 import io.cdap.cdap.etl.proto.v2.spec.StageSpec;
 import io.cdap.cdap.etl.spark.batch.SparkBatchRuntimeContext;
 import io.cdap.cdap.etl.spark.plugin.SparkPipelinePluginContext;
+import io.cdap.cdap.etl.spark.streaming.StreamingPreparedArguments;
 import io.cdap.cdap.etl.validation.LoggingFailureCollector;
 
 import java.io.Serializable;
@@ -65,7 +66,7 @@ public class PluginFunctionContext implements Serializable {
   private transient PipelinePluginContext pipelinePluginContext;
 
   public PluginFunctionContext(StageSpec stageSpec, JavaSparkExecutionContext sec, StageStatisticsCollector collector) {
-    this(stageSpec, sec, new BasicArguments(sec).asMap(), sec.getLogicalStartTime(), collector);
+    this(stageSpec, sec, StreamingPreparedArguments.mergeWithRuntimeArgs(sec), sec.getLogicalStartTime(), collector);
   }
 
   // used in spark streaming, where each batch has a different batch time, and prepareRun is run per batch
@@ -75,7 +76,7 @@ public class PluginFunctionContext implements Serializable {
     this.pipelineName = sec.getApplicationSpecification().getName();
     this.stageSpec = stageSpec;
     this.logicalStartTime = logicalStartTime;
-    this.arguments = new BasicArguments(sec);
+    this.arguments = new BasicArguments(arguments);
     this.pluginContext = sec.getPluginContext();
     this.serviceDiscoverer = sec.getServiceDiscoverer();
     this.metrics = sec.getMetrics();

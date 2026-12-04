@@ -26,7 +26,6 @@ import io.cdap.cdap.etl.api.SubmitterLifecycle;
 import io.cdap.cdap.etl.api.batch.BatchSink;
 import io.cdap.cdap.etl.api.batch.BatchSinkContext;
 import io.cdap.cdap.etl.api.lineage.AccessType;
-import io.cdap.cdap.etl.common.BasicArguments;
 import io.cdap.cdap.etl.common.DefaultMacroEvaluator;
 import io.cdap.cdap.etl.common.ExternalDatasets;
 import io.cdap.cdap.etl.common.PhaseSpec;
@@ -85,7 +84,8 @@ public class StreamingMultiSinkFunction extends AbstractStreamingSinkFunction<Ja
   @Override
   public void retryableCall(JavaRDD<RecordInfo<Object>> data, Time batchTime) throws Exception {
     long logicalStartTime = batchTime.milliseconds();
-    MacroEvaluator evaluator = new DefaultMacroEvaluator(new BasicArguments(sec),
+    PipelineRuntime pipelineRuntime = new SparkPipelineRuntime(sec, logicalStartTime);
+    MacroEvaluator evaluator = new DefaultMacroEvaluator(pipelineRuntime.getArguments(),
                                                          logicalStartTime,
                                                          sec.getSecureStore(),
                                                          sec.getServiceDiscoverer(),
@@ -94,7 +94,6 @@ public class StreamingMultiSinkFunction extends AbstractStreamingSinkFunction<Ja
                                                                  phaseSpec.isStageLoggingEnabled(),
                                                                  phaseSpec.isProcessTimingEnabled());
     SparkBatchSinkFactory sinkFactory = new SparkBatchSinkFactory();
-    PipelineRuntime pipelineRuntime = new SparkPipelineRuntime(sec, logicalStartTime);
 
     Map<String, SubmitterLifecycle<?>> stages = createStages(evaluator);
 
@@ -122,7 +121,8 @@ public class StreamingMultiSinkFunction extends AbstractStreamingSinkFunction<Ja
     // run the actual transforms and sinks in this group
     boolean ranSuccessfully = true;
     try {
-      MultiSinkFunction multiSinkFunction = new MultiSinkFunction(sec, phaseSpec, group, collectors);
+      MultiSinkFunction multiSinkFunction =
+        new MultiSinkFunction(sec, phaseSpec, group, collectors, pipelineRuntime.getArguments());
       Set<String> outputNames = sinkFactory.writeCombinedRDD(data.flatMapToPair(multiSinkFunction),
                                                              sec, sinkNames);
       sec.execute(new TxRunnable() {
