@@ -29,9 +29,11 @@ import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.security.GcpMetadataTaskContext;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.common.http.HttpRequest;
+import io.cdap.common.http.HttpRequestConfig;
 import io.cdap.common.http.HttpRequests;
 import io.cdap.common.http.HttpResponse;
 import java.io.IOException;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.URL;
 import javax.ws.rs.core.HttpHeaders;
@@ -48,6 +50,12 @@ public final class GcpMetadataTaskContextUtil {
   // The sidecar metadata server rejects requests without this header.
   private static final String METADATA_FLAVOR_HEADER_KEY = "Metadata-Flavor";
   private static final String METADATA_FLAVOR_HEADER_VALUE = "Google";
+  // Bounded timeouts prevent a hung sidecar or App Fabric call from stalling task admission or
+  // cleanup indefinitely. set-context may verify a joining user against App Fabric (10s read).
+  private static final HttpRequestConfig SET_CONTEXT_HTTP_CONFIG =
+      new HttpRequestConfig(5000, 10000, false);
+  private static final HttpRequestConfig CLEAR_CONTEXT_HTTP_CONFIG =
+      new HttpRequestConfig(5000, 5000, false);
 
   private static String getSidecarMetadataServiceEndpoint(CConfiguration cConf) {
     if (cConf.getInt(ArtifactLocalizer.PORT) < 0) {
@@ -60,6 +68,8 @@ public final class GcpMetadataTaskContextUtil {
   /**
    * Sets the GcpMetadataTaskContext in the sidecar metadata server if NAMESPACED_SERVICE_ACCOUNTS
    * feature is enabled.
+   *
+   * @throws IOException if the request fails or the sidecar responds with a non-200 status
    */
   public static void setGcpMetadataTaskContext(NamespaceId namespaceId, CConfiguration cConf)
       throws IOException {
@@ -80,14 +90,19 @@ public final class GcpMetadataTaskContextUtil {
             .addHeader(HttpHeaders.CONTENT_TYPE, "application/json")
             .addHeader(METADATA_FLAVOR_HEADER_KEY, METADATA_FLAVOR_HEADER_VALUE)
             .build();
-    HttpResponse tokenResponse = HttpRequests.execute(httpRequest);
-    LOG.debug("Set namespace '{}' response: {}", namespaceId.getNamespace(),
-        tokenResponse.getResponseCode());
+    HttpResponse tokenResponse = HttpRequests.execute(httpRequest, SET_CONTEXT_HTTP_CONFIG);
+    int responseCode = tokenResponse.getResponseCode();
+    LOG.debug("Set namespace '{}' response: {}", namespaceId.getNamespace(), responseCode);
+    if (responseCode != HttpURLConnection.HTTP_OK) {
+      throw new IOException("Setting the metadata sidecar context returned status " + responseCode);
+    }
   }
 
   /**
    * Clears the GcpMetadataTaskContext in the sidecar metadata server if NAMESPACED_SERVICE_ACCOUNTS
    * feature is enabled.
+   *
+   * @throws IOException if the request fails or the sidecar responds with a non-200 status
    */
   public static void clearGcpMetadataTaskContext(CConfiguration cConf) throws IOException {
     FeatureFlagsProvider featureFlagsProvider = new DefaultFeatureFlagsProvider(cConf);
@@ -100,7 +115,13 @@ public final class GcpMetadataTaskContextUtil {
     HttpRequest httpRequest = HttpRequest.delete(new URL(clearContextEndpoint))
         .addHeader(METADATA_FLAVOR_HEADER_KEY, METADATA_FLAVOR_HEADER_VALUE)
         .build();
-    HttpResponse tokenResponse = HttpRequests.execute(httpRequest);
-    LOG.debug("Clear context response: {}", tokenResponse.getResponseCode());
+    HttpResponse tokenResponse = HttpRequests.execute(httpRequest, CLEAR_CONTEXT_HTTP_CONFIG);
+    int responseCode = tokenResponse.getResponseCode();
+    LOG.debug("Clear context response: {}", responseCode);
+    if (responseCode != HttpURLConnection.HTTP_OK) {
+      throw new IOException(
+          "Clearing the metadata sidecar context returned status " + responseCode);
+    }
   }
+
 }

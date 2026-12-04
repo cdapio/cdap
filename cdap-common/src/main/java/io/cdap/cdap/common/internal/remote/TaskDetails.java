@@ -63,6 +63,11 @@ public class TaskDetails {
   }
 
   @Nullable
+  public RunnableTaskRequest getRequest() {
+    return request;
+  }
+
+  @Nullable
   public String getClassName() {
     if (request == null) {
       return null;

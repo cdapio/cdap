@@ -5670,7 +5670,7 @@
 
   <property>
     <name>task.worker.exec.threads</name>
-    <value>10</value>
+    <value>11</value>
     <description>
       The number of executor threads for the task worker.
     </description>
