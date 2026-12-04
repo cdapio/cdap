@@ -91,7 +91,7 @@ public class PreviewApplicationManager<I, O> implements Manager<I, O> {
     pipeline.addLast(
         new LocalArtifactLoaderStage(cConf, store, accessEnforcer, authenticationContext,
             capabilityReader, configuratorFactory));
-    pipeline.addLast(new ApplicationVerificationStage(store, datasetFramework, ownerAdmin,
+    pipeline.addLast(new ApplicationVerificationStage(cConf, store, datasetFramework, ownerAdmin,
         authenticationContext, runtimeImpersonationAuthorizer));
     pipeline.addLast(new ValidateDatasetTypesStage(inMemoryDatasetFramework, datasetFramework));
     pipeline.addLast(new CreateDatasetInstancesStage(cConf, datasetFramework, ownerAdmin,

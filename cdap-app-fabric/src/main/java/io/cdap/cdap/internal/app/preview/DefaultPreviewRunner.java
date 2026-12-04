@@ -212,12 +212,22 @@ public class DefaultPreviewRunner extends AbstractIdleService implements Preview
     }
 
     LOG.debug("Starting preview for {}", programId);
-    ProgramStartRequest startRequest = programLifecycleService.prepareStart(programId, userProps, false, true);
-    ProgramController controller = programRuntimeService.run(
-        startRequest.getProgramDescriptor(), startRequest.getProgramOptions(), startRequest.getRunId())
-          .getController();
-
     long startTimeMillis = System.currentTimeMillis();
+    ProgramController controller;
+    try {
+      ProgramStartRequest startRequest =
+          programLifecycleService.prepareStart(programId, userProps, false, true);
+      controller = programRuntimeService.run(
+          startRequest.getProgramDescriptor(), startRequest.getProgramOptions(),
+          startRequest.getRunId()).getController();
+    } catch (Exception e) {
+      PreviewStatus previewStatus = new PreviewStatus(PreviewStatus.Status.RUN_FAILED,
+          submitTimeMillis,
+          new BasicThrowable(e), startTimeMillis, System.currentTimeMillis());
+      previewTerminated(programId, previewStatus);
+      throw e;
+    }
+
     AtomicBoolean timeout = new AtomicBoolean();
     CompletableFuture<PreviewRequest> resultFuture = new CompletableFuture<>();
     controller.addListener(new AbstractListener() {

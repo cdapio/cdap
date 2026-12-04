@@ -743,13 +743,17 @@ cdap_run_class() {
   cdap_create_local_dir || die "Could not create local directory : ${LOCAL_DIR}"
   # Replace the <LOG_DIR> with local directory if present in JVM OPTS.
   OPTS="${OPTS//<LOG_DIR>/$LOCAL_DIR}"
+  local -a __jvm_opts=()
+  if [[ -n "${OPTS}" ]]; then
+    IFS=$' \t\n' read -r -d '' -a __jvm_opts <<< "${OPTS}" || true
+  fi
   echo "$(date) Major Java version: $JAVA_VERSION"
   if [[ -n ${__args} ]] && [[ ${__args} != '' ]]; then
     echo "$(date) Running class ${__class} with arguments: ${__args} and JVM OPTS : ${OPTS}"
   else
     echo "$(date) Running class ${__class}"
   fi
-  "${JAVA}" ${JAVA_HEAPMAX} -Dhive.classpath=${HIVE_CLASSPATH} -Duser.dir=${LOCAL_DIR} -Djava.io.tmpdir=${TEMP_DIR} ${OPTS} -cp ${CLASSPATH} ${__class} ${__args}
+  "${JAVA}" ${JAVA_HEAPMAX} -Dhive.classpath="${HIVE_CLASSPATH}" -Duser.dir="${LOCAL_DIR}" -Djava.io.tmpdir="${TEMP_DIR}" ${__jvm_opts[@]+"${__jvm_opts[@]}"} -cp "${CLASSPATH}" "${__class}" ${__args}
   __ret=${?}
   return ${__ret}
 }
@@ -775,13 +779,17 @@ cdap_exec_class() {
   cdap_create_local_dir || die "Could not create local directory : ${LOCAL_DIR}"
   # Replace the <LOG_DIR> with local directory if present in JVM OPTS.
   OPTS="${OPTS//<LOG_DIR>/$LOCAL_DIR}"
+  local -a __jvm_opts=()
+  if [[ -n "${OPTS}" ]]; then
+    IFS=$' \t\n' read -r -d '' -a __jvm_opts <<< "${OPTS}" || true
+  fi
   echo "$(date) Major Java version: $JAVA_VERSION"
   if [[ -n ${__args} ]] && [[ ${__args} != '' ]]; then
     echo "$(date) Running class ${__class} with arguments: ${__args} and JVM OPTS : ${OPTS}"
   else
     echo "$(date) Running class ${__class}"
   fi
-  exec "${JAVA}" ${JAVA_HEAPMAX} -Dhive.classpath=${HIVE_CLASSPATH} -Duser.dir=${LOCAL_DIR} -Djava.io.tmpdir=${TEMP_DIR} ${OPTS} -cp ${CLASSPATH} ${__class} ${__args}
+  exec "${JAVA}" ${JAVA_HEAPMAX} -Dhive.classpath="${HIVE_CLASSPATH}" -Duser.dir="${LOCAL_DIR}" -Djava.io.tmpdir="${TEMP_DIR}" ${__jvm_opts[@]+"${__jvm_opts[@]}"} -cp "${CLASSPATH}" "${__class}" ${__args}
 }
 
 #

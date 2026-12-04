@@ -16,6 +16,7 @@
 
 package io.cdap.cdap.app.runtime.spark;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Charsets;
 import com.google.common.base.Function;
 import com.google.common.base.Joiner;
@@ -52,6 +53,7 @@ import io.cdap.cdap.common.lang.jar.BundleJarUtil;
 import io.cdap.cdap.common.logging.LoggingContextAccessor;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.utils.DirUtils;
+import io.cdap.cdap.common.utils.JvmOptionsValidator;
 import io.cdap.cdap.data2.metadata.lineage.field.FieldLineageInfo;
 import io.cdap.cdap.data2.metadata.writer.FieldLineageWriter;
 import io.cdap.cdap.data2.transaction.Transactions;
@@ -621,6 +623,9 @@ final class SparkRuntimeService extends AbstractExecutionThreadService {
     // Add user specified configs first. CDAP specifics config will override them later if there are duplicates.
     SparkConf sparkConf = context.getSparkConf();
     if (sparkConf != null) {
+      if (shouldValidateMasterEnvSparkConf(cConf, masterEnv)) {
+        validateMasterEnvSparkConf(cConf, sparkConf);
+      }
       for (Tuple2<String, String> tuple : sparkConf.getAll()) {
         configs.put(tuple._1(), tuple._2());
       }
@@ -687,6 +692,20 @@ final class SparkRuntimeService extends AbstractExecutionThreadService {
     }
 
     return configs;
+  }
+
+  @VisibleForTesting
+  static boolean shouldValidateMasterEnvSparkConf(CConfiguration cConf,
+      @Nullable MasterEnvironment masterEnv) {
+    return masterEnv != null
+        && cConf.getBoolean(Constants.Environment.PROGRAM_SUBMISSION_MASTER_ENV_ENABLED, true);
+  }
+
+  @VisibleForTesting
+  static void validateMasterEnvSparkConf(CConfiguration cConf, SparkConf sparkConf) {
+    for (Tuple2<String, String> tuple : sparkConf.getAll()) {
+      JvmOptionsValidator.validateMasterEnvSparkProperty(cConf, tuple._1(), tuple._2());
+    }
   }
 
   /**
