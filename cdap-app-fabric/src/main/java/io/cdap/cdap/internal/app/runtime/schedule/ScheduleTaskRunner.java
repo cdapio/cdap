@@ -87,7 +87,7 @@ public final class ScheduleTaskRunner {
     // Let the triggers update the arguments first before setting the triggering schedule info
     ((SatisfiableTrigger) job.getSchedule().getTrigger()).updateLaunchArguments(job.getSchedule(),
         job.getNotifications(),
-        userArgs, systemArgs);
+        systemArgs, userArgs);
 
     TriggeringScheduleInfo triggeringScheduleInfo = getTriggeringScheduleInfo(job);
     systemArgs.put(ProgramOptionConstants.TRIGGERING_SCHEDULE_INFO,

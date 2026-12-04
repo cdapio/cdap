@@ -16,20 +16,30 @@
 
 package io.cdap.cdap.messaging.server;
 
+import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
+import com.google.inject.name.Named;
 import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.SpillableBodyConsumer;
 import io.cdap.cdap.common.io.ByteBuffers;
 import io.cdap.cdap.common.utils.DirUtils;
+import io.cdap.cdap.messaging.DefaultStoreRequest;
+import io.cdap.cdap.messaging.MessagingServiceUtils;
+import io.cdap.cdap.messaging.Schemas;
 import io.cdap.cdap.messaging.spi.MessagingService;
 import io.cdap.cdap.messaging.spi.RollbackDetail;
-import io.cdap.cdap.messaging.Schemas;
 import io.cdap.cdap.messaging.spi.StoreRequest;
-import io.cdap.cdap.messaging.DefaultStoreRequest;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.TopicId;
+import io.cdap.cdap.proto.security.Credential;
+import io.cdap.cdap.proto.security.Principal;
+import io.cdap.cdap.security.auth.context.WorkerAuthenticationContext;
+import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
+import io.cdap.cdap.security.impersonation.SecurityUtil;
+import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
+import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.BodyConsumer;
 import io.cdap.http.HttpResponder;
@@ -49,6 +59,7 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 import javax.ws.rs.POST;
 import javax.ws.rs.Path;
 import javax.ws.rs.PathParam;
@@ -73,14 +84,32 @@ public final class StoreHandler extends AbstractHttpHandler {
   private final java.nio.file.Path tempDir;
   private final int bufferSize;
   private final MessagingService messagingService;
+  private final boolean internalAuthEnabled;
+  private final Set<String> workerPublishTopics;
+  private final AuthenticationContext authenticationContext;
+  private final AccessEnforcer internalAccessEnforcer;
 
+  /**
+   * Creates a {@link StoreHandler} for TMS publish, store, and rollback endpoints.
+   */
   @Inject
-  StoreHandler(CConfiguration cConf, MessagingService messagingService) {
+  public StoreHandler(CConfiguration cConf, MessagingService messagingService,
+      AuthenticationContext authenticationContext,
+      @Named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER) AccessEnforcer internalAccessEnforcer) {
     this.tempDir = new File(cConf.get(Constants.CFG_LOCAL_DATA_DIR),
         cConf.get(Constants.AppFabric.TEMP_DIR)).toPath();
     this.bufferSize =
         cConf.getInt(Constants.MessagingSystem.HTTP_SERVER_MAX_REQUEST_SIZE_MB) * 1024 * 1024;
     this.messagingService = messagingService;
+    this.internalAuthEnabled = SecurityUtil.isInternalAuthEnabled(cConf);
+    this.workerPublishTopics = MessagingServiceUtils
+        .getSystemTopics(
+            cConf.getTrimmedStringCollection(Constants.SystemWorker.MESSAGING_TOPICS), true)
+        .stream()
+        .map(TopicId::getTopic)
+        .collect(ImmutableSet.toImmutableSet());
+    this.authenticationContext = authenticationContext;
+    this.internalAccessEnforcer = internalAccessEnforcer;
 
     DirUtils.mkdirs(tempDir.toFile());
   }
@@ -90,7 +119,10 @@ public final class StoreHandler extends AbstractHttpHandler {
   public BodyConsumer publish(HttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace,
       @PathParam("topic") String topic) throws Exception {
-
+    if (!isAllowedWorkerPublish(namespace, topic)) {
+      MessagingServiceUtils.enforceInternalAuth(
+          internalAuthEnabled, internalAccessEnforcer, authenticationContext);
+    }
     TopicId topicId = new NamespaceId(namespace).topic(topic);
     return new SpillableBodyConsumer(Files.createTempFile(tempDir, "tms.publish", ".tmp"),
         bufferSize) {
@@ -123,7 +155,8 @@ public final class StoreHandler extends AbstractHttpHandler {
   public BodyConsumer store(HttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace,
       @PathParam("topic") String topic) throws Exception {
-
+    MessagingServiceUtils.enforceInternalAuth(
+        internalAuthEnabled, internalAccessEnforcer, authenticationContext);
     TopicId topicId = new NamespaceId(namespace).topic(topic);
     return new SpillableBodyConsumer(Files.createTempFile(tempDir, "tms.store", ".tmp"),
         bufferSize) {
@@ -149,6 +182,8 @@ public final class StoreHandler extends AbstractHttpHandler {
   public void rollback(FullHttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace,
       @PathParam("topic") String topic) throws Exception {
+    MessagingServiceUtils.enforceInternalAuth(
+        internalAuthEnabled, internalAccessEnforcer, authenticationContext);
     TopicId topicId = new NamespaceId(namespace).topic(topic);
 
     Decoder decoder = DecoderFactory.get()
@@ -158,6 +193,21 @@ public final class StoreHandler extends AbstractHttpHandler {
     messagingService.rollback(topicId,
         new GenericRecordRollbackDetail(datumReader.read(null, decoder)));
     responder.sendStatus(HttpResponseStatus.OK);
+  }
+
+  private boolean isAllowedWorkerPublish(String namespace, String topic) {
+    if (!internalAuthEnabled) {
+      return false;
+    }
+    if (!NamespaceId.SYSTEM.getNamespace().equals(namespace)
+        || !workerPublishTopics.contains(topic)) {
+      return false;
+    }
+    Principal caller = authenticationContext.getPrincipal();
+    Credential credential = caller == null ? null : caller.getFullCredential();
+    return credential != null
+        && credential.getType() == Credential.CredentialType.INTERNAL
+        && WorkerAuthenticationContext.EMPTY_WORKER_CREDENTIAL.equals(credential.getValue());
   }
 
   /**

@@ -1609,6 +1609,88 @@ public class TaskWorkerManagerHandlersTest {
   }
 
   @Test
+  public void testClientTokenReachesWorkerAndForbiddenReplyIsRelayed() throws Exception {
+    NioEventLoopGroup group = new NioEventLoopGroup(1);
+    try (ServerSocket worker = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+      String workerAddress = "127.0.0.1:" + worker.getLocalPort();
+      DiscoveryServiceClient mockDiscovery =
+          discoveryOf(discoverableAt("127.0.0.1", worker.getLocalPort()));
+      AtomicLong clock = new AtomicLong();
+      TaskWorkerLeaseManager leaseManager =
+          new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
+      TaskWorkerStatus status = new TaskWorkerStatus(null, 0, null, 0L);
+      leaseManager.getRegistry().put(workerAddress, status);
+
+      LocalAddress managerAddress = new LocalAddress("manager-client-token-test");
+      CompletableFuture<Channel> accepted = new CompletableFuture<>();
+      Channel server = new ServerBootstrap().group(group).channel(LocalServerChannel.class)
+          .childHandler(new ChannelInitializer<LocalChannel>() {
+            @Override
+            protected void initChannel(LocalChannel ch) {
+              ch.pipeline().addLast(new TaskWorkerManagerFrontendHandler(
+                  leaseManager, mockDiscovery, false));
+              accepted.complete(ch);
+            }
+          }).bind(managerAddress).sync().channel();
+      CompletableFuture<HttpResponse> callerHeader = new CompletableFuture<>();
+      CompletableFuture<LastHttpContent> callerEnd = new CompletableFuture<>();
+      Channel client = new Bootstrap().group(group).channel(LocalChannel.class)
+          .handler(new ChannelInboundHandlerAdapter() {
+            @Override
+            public void channelRead(ChannelHandlerContext ctx, Object msg) {
+              if (msg instanceof HttpResponse) {
+                callerHeader.complete((HttpResponse) msg);
+              } else if (msg instanceof LastHttpContent) {
+                callerEnd.complete((LastHttpContent) msg);
+              } else {
+                ReferenceCountUtil.release(msg);
+              }
+            }
+          }).connect(managerAddress).sync().channel();
+      Channel clientChannel = accepted.get(10, TimeUnit.SECONDS);
+
+      HttpRequest req =
+          new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/worker/run");
+      req.headers().set(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, "namespace-A");
+      req.headers().set(Constants.Security.Headers.WORKER_CLIENT_TOKEN, "client-token");
+      clientChannel.eventLoop().submit(() -> {
+        clientChannel.pipeline().fireChannelRead(req);
+        clientChannel.pipeline().fireChannelRead(new DefaultLastHttpContent());
+      }).sync();
+
+      try (Socket workerSide = worker.accept()) {
+        workerSide.setSoTimeout(10_000);
+        BufferedReader reader = new BufferedReader(
+            new InputStreamReader(workerSide.getInputStream(), StandardCharsets.US_ASCII));
+        List<String> requestHead = new ArrayList<>();
+        for (String line = reader.readLine(); line != null && !line.isEmpty();
+            line = reader.readLine()) {
+          requestHead.add(line);
+        }
+        // The worker checks its client with this header, so the manager must pass it on.
+        assertTrue("Worker received " + requestHead, requestHead.contains(
+            Constants.Security.Headers.WORKER_CLIENT_TOKEN + ": client-token"));
+        // A worker answers a client it does not accept with 403 and no worker status header.
+        workerSide.getOutputStream().write(
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .getBytes(StandardCharsets.US_ASCII));
+        workerSide.getOutputStream().flush();
+      }
+
+      assertEquals(HttpResponseStatus.FORBIDDEN, callerHeader.get(10, TimeUnit.SECONDS).status());
+      callerEnd.get(10, TimeUnit.SECONDS).release();
+      // The worker is healthy, so the slot is released and the worker stays in rotation.
+      assertEquals(0, status.getInflightRequests());
+      assertTrue(status.snapshot().isAvailableFor("namespace-A", clock.get()));
+
+      client.close().sync();
+      server.close().sync();
+    } finally {
+      group.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
+    }
+  }
+
+  @Test
   public void testSameNamespaceRejectionSkipsFullWorker() {
     AtomicLong clock = new AtomicLong();
     TaskWorkerLeaseManager leaseManager =

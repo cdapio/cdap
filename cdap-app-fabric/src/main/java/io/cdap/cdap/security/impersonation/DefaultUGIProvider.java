@@ -117,14 +117,16 @@ public class DefaultUGIProvider extends AbstractCachedUGIProvider {
     try {
       // Get impersonation keytab and principal from runtime arguments if present
       Map<String, String> properties = getRuntimeProperties(impersonationRequest.getEntityId());
-      if ((properties != null) && (properties.containsKey(SystemArguments.RUNTIME_KEYTAB_PATH))
-          && (properties.containsKey(SystemArguments.RUNTIME_PRINCIPAL_NAME))) {
+      if (properties != null) {
         String keytab = properties.get(SystemArguments.RUNTIME_KEYTAB_PATH);
         String principal = properties.get(SystemArguments.RUNTIME_PRINCIPAL_NAME);
-        LOG.debug("Using runtime config principal: {}, keytab: {}", principal, keytab);
-        UserGroupInformation ugi = UserGroupInformation.loginUserFromKeytabAndReturnUGI(principal,
-            keytab);
-        return new UGIWithPrincipal(principal, ugi);
+        if (keytab != null && !keytab.trim().isEmpty()
+            && principal != null && !principal.trim().isEmpty()) {
+          LOG.debug("Using runtime config principal: {}, keytab: {}", principal, keytab);
+          UserGroupInformation ugi = UserGroupInformation.loginUserFromKeytabAndReturnUGI(principal,
+              keytab);
+          return new UGIWithPrincipal(principal, ugi);
+        }
       }
 
       // no need to get a UGI if the current UGI is the one we're requesting; simply return it

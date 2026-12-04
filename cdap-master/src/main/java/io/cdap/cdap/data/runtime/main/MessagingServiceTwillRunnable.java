@@ -18,8 +18,11 @@ package io.cdap.cdap.data.runtime.main;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.Service;
+import com.google.inject.AbstractModule;
 import com.google.inject.Guice;
 import com.google.inject.Injector;
+import com.google.inject.Scopes;
+import com.google.inject.name.Names;
 import io.cdap.cdap.app.guice.AuditLogWriterModule;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
@@ -41,8 +44,14 @@ import io.cdap.cdap.messaging.guice.MessagingServerRuntimeModule;
 import io.cdap.cdap.messaging.spi.MessagingService;
 import io.cdap.cdap.metrics.guice.MetricsClientRuntimeModule;
 import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
+import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
+import io.cdap.cdap.security.authorization.InternalAccessEnforcer;
+import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.impersonation.SecurityUtil;
+import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 import java.util.List;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.twill.api.TwillContext;
@@ -61,6 +70,9 @@ public class MessagingServiceTwillRunnable extends AbstractMasterTwillRunnable {
 
   @Override
   protected void addServices(List<? super Service> services) {
+    if (SecurityUtil.isInternalAuthEnabled(getCConfiguration())) {
+      services.add(injector.getInstance(TokenManager.class));
+    }
     MessagingService messagingService = injector.getInstance(MessagingService.class);
     if (messagingService instanceof Service) {
       services.add((Service) messagingService);
@@ -103,6 +115,15 @@ public class MessagingServiceTwillRunnable extends AbstractMasterTwillRunnable {
         new DFSLocationModule(),
         new NamespaceQueryAdminModule(),
         new AuthorizationEnforcementModule().getDistributedModules(),
+        CoreSecurityRuntimeModule.getDistributedModule(cConf),
+        new AbstractModule() {
+          @Override
+          protected void configure() {
+            bind(AccessEnforcer.class)
+                .annotatedWith(Names.named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER))
+                .to(InternalAccessEnforcer.class).in(Scopes.SINGLETON);
+          }
+        },
         new AuthenticationContextModules().getMasterModule(),
         new AuditLogWriterModule(cConf).getDistributedModules(),
         new UserCredentialAeadEncryptionModule(),

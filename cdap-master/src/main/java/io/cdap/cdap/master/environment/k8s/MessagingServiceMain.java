@@ -17,10 +17,13 @@
 package io.cdap.cdap.master.environment.k8s;
 
 import com.google.common.util.concurrent.Service;
+import com.google.inject.AbstractModule;
 import com.google.inject.Binding;
 import com.google.inject.Injector;
 import com.google.inject.Key;
 import com.google.inject.Module;
+import com.google.inject.Scopes;
+import com.google.inject.name.Names;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.guice.DFSLocationModule;
@@ -34,6 +37,9 @@ import io.cdap.cdap.messaging.guice.MessagingServerRuntimeModule;
 import io.cdap.cdap.messaging.server.MessagingHttpService;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
+import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
+import io.cdap.cdap.security.authorization.InternalAccessEnforcer;
+import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 import java.util.Arrays;
 import java.util.List;
 import javax.annotation.Nullable;
@@ -58,6 +64,14 @@ public class MessagingServiceMain extends AbstractServiceMain<EnvironmentOptions
     return Arrays.asList(
         new NamespaceQueryAdminModule(),
         new AuthorizationEnforcementModule().getDistributedModules(),
+        new AbstractModule() {
+          @Override
+          protected void configure() {
+            bind(AccessEnforcer.class)
+                .annotatedWith(Names.named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER))
+                .to(InternalAccessEnforcer.class).in(Scopes.SINGLETON);
+          }
+        },
         new MessagingServerRuntimeModule().getStandaloneModules(),
         new DFSLocationModule()
     );

@@ -21,12 +21,19 @@ import com.google.common.collect.Lists;
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
 import com.google.inject.Inject;
+import com.google.inject.name.Named;
 import io.cdap.cdap.common.BadRequestException;
+import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.messaging.DefaultTopicMetadata;
+import io.cdap.cdap.messaging.MessagingServiceUtils;
 import io.cdap.cdap.messaging.spi.MessagingService;
 import io.cdap.cdap.messaging.spi.TopicMetadata;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.TopicId;
+import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
+import io.cdap.cdap.security.impersonation.SecurityUtil;
+import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
+import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HttpResponder;
 import io.netty.buffer.ByteBuf;
@@ -65,10 +72,21 @@ public final class MetadataHandler extends AbstractHttpHandler {
   };
 
   private final MessagingService messagingService;
+  private final boolean internalAuthEnabled;
+  private final AuthenticationContext authenticationContext;
+  private final AccessEnforcer internalAccessEnforcer;
 
+  /**
+   * Creates a {@link MetadataHandler} for TMS topic metadata endpoints.
+   */
   @Inject
-  MetadataHandler(MessagingService messagingService) {
+  public MetadataHandler(CConfiguration cConf, MessagingService messagingService,
+      AuthenticationContext authenticationContext,
+      @Named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER) AccessEnforcer internalAccessEnforcer) {
     this.messagingService = messagingService;
+    this.internalAuthEnabled = SecurityUtil.isInternalAuthEnabled(cConf);
+    this.authenticationContext = authenticationContext;
+    this.internalAccessEnforcer = internalAccessEnforcer;
   }
 
   @PUT
@@ -76,6 +94,8 @@ public final class MetadataHandler extends AbstractHttpHandler {
   public void createTopic(FullHttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace,
       @PathParam("topic") String topic) throws Exception {
+    MessagingServiceUtils.enforceInternalAuth(
+        internalAuthEnabled, internalAccessEnforcer, authenticationContext);
     TopicId topicId = new NamespaceId(namespace).topic(topic);
     messagingService.createTopic(
         new DefaultTopicMetadata(topicId, decodeTopicProperties(request.content())));
@@ -87,6 +107,8 @@ public final class MetadataHandler extends AbstractHttpHandler {
   public void updateTopic(FullHttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace,
       @PathParam("topic") String topic) throws Exception {
+    MessagingServiceUtils.enforceInternalAuth(
+        internalAuthEnabled, internalAccessEnforcer, authenticationContext);
     TopicId topicId = new NamespaceId(namespace).topic(topic);
     messagingService.updateTopic(
         new DefaultTopicMetadata(topicId, decodeTopicProperties(request.content())));
@@ -98,6 +120,8 @@ public final class MetadataHandler extends AbstractHttpHandler {
   public void getTopic(HttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace,
       @PathParam("topic") String topic) throws Exception {
+    MessagingServiceUtils.enforceInternalAuth(
+        internalAuthEnabled, internalAccessEnforcer, authenticationContext);
     TopicId topicId = new NamespaceId(namespace).topic(topic);
     TopicMetadata metadata =
         new DefaultTopicMetadata(topicId, messagingService.getTopicMetadataProperties(topicId));
@@ -109,6 +133,8 @@ public final class MetadataHandler extends AbstractHttpHandler {
   @Path("/topics")
   public void listTopics(HttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace) throws Exception {
+    MessagingServiceUtils.enforceInternalAuth(
+        internalAuthEnabled, internalAccessEnforcer, authenticationContext);
     responder.sendJson(HttpResponseStatus.OK,
         GSON.toJson(
             Lists.transform(messagingService.listTopics(new NamespaceId(namespace)), TOPIC_TO_NAME),
@@ -120,6 +146,8 @@ public final class MetadataHandler extends AbstractHttpHandler {
   public void deleteTopic(HttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace,
       @PathParam("topic") String topic) throws Exception {
+    MessagingServiceUtils.enforceInternalAuth(
+        internalAuthEnabled, internalAccessEnforcer, authenticationContext);
     TopicId topicId = new NamespaceId(namespace).topic(topic);
     messagingService.deleteTopic(topicId);
     responder.sendStatus(HttpResponseStatus.OK);
