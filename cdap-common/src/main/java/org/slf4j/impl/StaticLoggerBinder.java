@@ -18,7 +18,10 @@ package org.slf4j.impl;
 
 import org.slf4j.ILoggerFactory;
 import org.slf4j.LoggerFactory;
+import org.slf4j.helpers.NOPLoggerFactory;
 import org.slf4j.spi.LoggerFactoryBinder;
+
+import java.util.function.Supplier;
 
 /**
  * Compatibility shim for SLF4J 1.7 {@code StaticLoggerBinder} callers (such as Spark 3.1/3.3
@@ -35,6 +38,10 @@ public final class StaticLoggerBinder implements LoggerFactoryBinder {
   public static final String REQUESTED_API_VERSION = "1.7.16";
 
   private static final StaticLoggerBinder SINGLETON = new StaticLoggerBinder();
+  private static final ILoggerFactory NOP_FACTORY = new NOPLoggerFactory();
+  // Guards against infinite recursion when SLF4J 1.7 LoggerFactory binds directly to this shim
+  // and delegates getILoggerFactory() back into StaticLoggerBinder.getLoggerFactory().
+  private static final ThreadLocal<Boolean> DELEGATING = new ThreadLocal<>();
 
   private StaticLoggerBinder() {
   }
@@ -48,11 +55,23 @@ public final class StaticLoggerBinder implements LoggerFactoryBinder {
 
   @Override
   public ILoggerFactory getLoggerFactory() {
-    return LoggerFactory.getILoggerFactory();
+    return getLoggerFactory(LoggerFactory::getILoggerFactory);
+  }
+
+  ILoggerFactory getLoggerFactory(Supplier<ILoggerFactory> delegate) {
+    if (Boolean.TRUE.equals(DELEGATING.get())) {
+      return NOP_FACTORY;
+    }
+    DELEGATING.set(Boolean.TRUE);
+    try {
+      return delegate.get();
+    } finally {
+      DELEGATING.remove();
+    }
   }
 
   @Override
   public String getLoggerFactoryClassStr() {
-    return LoggerFactory.getILoggerFactory().getClass().getName();
+    return getLoggerFactory().getClass().getName();
   }
 }
