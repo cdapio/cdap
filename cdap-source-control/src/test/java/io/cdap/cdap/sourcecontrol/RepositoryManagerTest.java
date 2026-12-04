@@ -561,6 +561,8 @@ public class RepositoryManagerTest extends SourceControlTestBase {
         "a/../b",
         "a/../../escape",
         "..\\escape",
+        "C:foo",
+        "C:/tmp/escape",
         ".git",
         ".git/hooks",
         "sub/.git"
@@ -614,6 +616,7 @@ public class RepositoryManagerTest extends SourceControlTestBase {
         "/tmp/escape.json",
         "sub/app.json",
         "sub\\app.json",
+        "C:app.json",
         "app\0.json"
     };
     try (RepositoryManager manager = getRepositoryManager()) {
