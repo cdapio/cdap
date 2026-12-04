@@ -81,6 +81,7 @@ public class RemoteTaskExecutor {
   private final AeadCipher userEncryptionAeadCipher;
   private final String workerUrl;
   private final boolean isWorkerEncryptionRequired;
+  private final boolean sendClientToken;
 
   public RemoteTaskExecutor(CConfiguration cConf, MetricsCollectionService metricsCollectionService,
       RemoteClientFactory remoteClientFactory, Type workerType, AeadCipher aeadCipher) {
@@ -105,12 +106,14 @@ public class RemoteTaskExecutor {
           Constants.Service.TASK_WORKER + ".");
       this.retryablePredicate = RETRYABLE_PREDICATE_TASK_WORKER;
       this.isWorkerEncryptionRequired = true;
+      this.sendClientToken = cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED);
     } else {
       this.workerUrl = SYSTEM_WORKER_URL;
       this.retryStrategy = RetryStrategies.fromConfiguration(cConf,
           Constants.Service.SYSTEM_WORKER + ".");
       this.retryablePredicate = RETRYABLE_PREDICATE_SYSTEM_WORKER;
       this.isWorkerEncryptionRequired = false;
+      this.sendClientToken = false;
     }
   }
 
@@ -130,13 +133,7 @@ public class RemoteTaskExecutor {
     try {
       return Retries.callWithRetries((retryContext) -> {
         try {
-          HttpRequest.Builder requestBuilder = remoteClient
-              .requestBuilder(HttpMethod.POST, workerUrl)
-              .withBody(requestBody.duplicate());
-          if (compression) {
-            requestBuilder.addHeader(HttpHeaders.CONTENT_ENCODING, "gzip");
-            requestBuilder.addHeader(HttpHeaders.ACCEPT_ENCODING, "gzip, deflate");
-          }
+          HttpRequest httpRequest = buildHttpRequest(requestBody);
 
           // Encrypting user credentials for task worker calls
           Credential currentCredential = SecurityRequestContext.getUserCredential();
@@ -147,12 +144,14 @@ public class RemoteTaskExecutor {
             SecurityRequestContext.setUserCredential(encryptedCredential);
           }
 
-          HttpRequest httpRequest = requestBuilder.build();
-          HttpResponse httpResponse = remoteClient.execute(httpRequest);
-
-          // Resetting user credentials for further execution of current request
-          if (isWorkerEncryptionRequired) {
-            SecurityRequestContext.setUserCredential(currentCredential);
+          HttpResponse httpResponse;
+          try {
+            httpResponse = remoteClient.execute(httpRequest);
+          } finally {
+            // Resetting user credentials for further execution of current request
+            if (isWorkerEncryptionRequired) {
+              SecurityRequestContext.setUserCredential(currentCredential);
+            }
           }
 
           if (httpResponse.getResponseCode() == HttpResponseStatus.TOO_MANY_REQUESTS.code()) {
@@ -185,6 +184,21 @@ public class RemoteTaskExecutor {
       emitMetrics(startTime, false, runnableTaskRequest, getAttempts(e));
       throw e;
     }
+  }
+
+  private HttpRequest buildHttpRequest(ByteBuffer requestBody) {
+    HttpRequest.Builder requestBuilder = remoteClient
+        .requestBuilder(HttpMethod.POST, workerUrl)
+        .withBody(requestBody.duplicate());
+    if (compression) {
+      requestBuilder.addHeader(HttpHeaders.CONTENT_ENCODING, "gzip");
+      requestBuilder.addHeader(HttpHeaders.ACCEPT_ENCODING, "gzip, deflate");
+    }
+    if (sendClientToken) {
+      remoteClient.setSystemCredentialHeader(requestBuilder::addHeader,
+          Constants.Security.Headers.WORKER_CLIENT_TOKEN);
+    }
+    return requestBuilder.build();
   }
 
   private Exception getTaskException(ServiceException e) {

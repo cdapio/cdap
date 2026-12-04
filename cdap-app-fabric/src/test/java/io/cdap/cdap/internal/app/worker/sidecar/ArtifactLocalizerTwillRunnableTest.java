@@ -18,10 +18,12 @@ package io.cdap.cdap.internal.app.worker.sidecar;
 
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Configuration;
+import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.internal.app.runtime.distributed.MockMasterEnvironment;
 import io.cdap.cdap.master.environment.MasterEnvironments;
 import java.io.File;
 import java.io.FileOutputStream;
+import org.junit.Assert;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -36,18 +38,43 @@ public class ArtifactLocalizerTwillRunnableTest {
 
   @Test
   public void testDoInitialize() throws Exception {
+    ArtifactLocalizerTwillRunnable artifactLocalizerTwillRunnable =
+        createRunnable(CConfiguration.create());
+    artifactLocalizerTwillRunnable.doInitialize();
+  }
+
+  @Test
+  public void testDoInitializeWithInternalAuth() throws Exception {
     CConfiguration cConf = CConfiguration.create();
+    File keyFile = new File(temporaryFolder.newFolder(), "keyfile");
+    cConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
+    cConf.setInt(Constants.ArtifactLocalizer.PORT, 0);
+    cConf.setBoolean(Constants.Security.SSL.INTERNAL_ENABLED, false);
+    cConf.set(Constants.CFG_LOCAL_DATA_DIR, temporaryFolder.newFolder().getAbsolutePath());
+    cConf.set(Constants.Security.CFG_FILE_BASED_KEYFILE_PATH, keyFile.getAbsolutePath());
+
+    ArtifactLocalizerTwillRunnable artifactLocalizerTwillRunnable = createRunnable(cConf);
+    artifactLocalizerTwillRunnable.doInitialize();
+    try {
+      Assert.assertTrue(keyFile.exists());
+    } finally {
+      artifactLocalizerTwillRunnable.destroy();
+    }
+  }
+
+  private ArtifactLocalizerTwillRunnable createRunnable(CConfiguration cConf) throws Exception {
     File temporaryCConfFile = temporaryFolder.newFile("cConf.xml");
     File temporaryHConfFile = temporaryFolder.newFile("hConf.xml");
-    try (FileOutputStream fileOutputStream = new FileOutputStream(temporaryCConfFile.getAbsolutePath())) {
+    try (FileOutputStream fileOutputStream =
+        new FileOutputStream(temporaryCConfFile.getAbsolutePath())) {
       cConf.writeXml(fileOutputStream);
     }
-    try (FileOutputStream fileOutputStream = new FileOutputStream(temporaryHConfFile.getAbsolutePath())) {
+    try (FileOutputStream fileOutputStream =
+        new FileOutputStream(temporaryHConfFile.getAbsolutePath())) {
       new Configuration().writeXml(fileOutputStream);
     }
     MasterEnvironments.setMasterEnvironment(new MockMasterEnvironment());
-    ArtifactLocalizerTwillRunnable artifactLocalizerTwillRunnable = new ArtifactLocalizerTwillRunnable(
-      temporaryCConfFile.getAbsolutePath(), temporaryHConfFile.getAbsolutePath());
-    artifactLocalizerTwillRunnable.doInitialize();
+    return new ArtifactLocalizerTwillRunnable(
+        temporaryCConfFile.getAbsolutePath(), temporaryHConfFile.getAbsolutePath());
   }
 }
