@@ -116,7 +116,7 @@ public class AppStateHandlerTest extends AppFabricTestBase {
   public void setUp() throws Exception {
     NettyHttpService service = new CommonNettyHttpServiceBuilder(CConfiguration.create(), getClass().getSimpleName(),
                                                                  new NoOpMetricsCollectionService(), true,
-                                                                 auditLogContexts -> {}, new NoOpAeadCipher())
+                                                                 auditLogContexts -> {})
       .setHttpHandlers(new AppStateHandler(applicationLifecycleService, namespaceAdmin,
           new NoOpAccessController(),
           new AuthenticationTestContext(),

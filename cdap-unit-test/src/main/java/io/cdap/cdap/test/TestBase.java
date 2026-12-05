@@ -31,6 +31,7 @@ import com.google.inject.Key;
 import com.google.inject.Module;
 import com.google.inject.Provider;
 import com.google.inject.Scopes;
+import com.google.inject.TypeLiteral;
 import com.google.inject.assistedinject.FactoryModuleBuilder;
 import com.google.inject.name.Names;
 import com.google.inject.util.Modules;
@@ -72,6 +73,7 @@ import io.cdap.cdap.common.guice.NoOpAuditLogModule;
 import io.cdap.cdap.common.guice.RemoteAuthenticatorModules;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
 import io.cdap.cdap.common.io.Closeables;
+import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.namespace.NamespaceAdmin;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.test.TestRunner;
@@ -123,6 +125,7 @@ import io.cdap.cdap.proto.id.ProfileId;
 import io.cdap.cdap.proto.id.ScheduleId;
 import io.cdap.cdap.proto.profile.Profile;
 import io.cdap.cdap.proto.security.Authorizable;
+import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.proto.security.NamespacePermission;
 import io.cdap.cdap.proto.security.Permission;
 import io.cdap.cdap.proto.security.Principal;
@@ -130,11 +133,17 @@ import io.cdap.cdap.proto.security.StandardPermission;
 import io.cdap.cdap.runtime.spi.SparkCompat;
 import io.cdap.cdap.scheduler.CoreSchedulerService;
 import io.cdap.cdap.scheduler.Scheduler;
+import io.cdap.cdap.security.auth.AccessToken;
+import io.cdap.cdap.security.auth.TokenManager;
+import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AccessControllerInstantiator;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.authorization.RoleController;
+import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.guice.SecureStoreServerModule;
+import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authorization.AccessControllerSpi;
 import io.cdap.cdap.security.spi.authorization.PermissionManager;
@@ -157,6 +166,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashSet;
@@ -167,6 +177,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.jar.Manifest;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
+import javax.annotation.Nullable;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.tephra.TransactionManager;
 import org.apache.tephra.TransactionSystemClient;
@@ -228,7 +239,7 @@ public class TestBase {
   private static PreviewRunnerManager previewRunnerManager;
   private static MetadataService metadataService;
   private static MetadataSubscriberService metadataSubscriberService;
-  private static io.cdap.cdap.security.auth.TokenManager tokenManager;
+  private static TokenManager tokenManager;
   private static MetadataStorage metadataStorage;
   private static MetadataAdmin metadataAdmin;
   private static FieldLineageAdmin fieldLineageAdmin;
@@ -329,9 +340,8 @@ public class TestBase {
         new MockProvisionerModule(),
         new NoOpAuditLogModule(),
         new UserCredentialAeadEncryptionModule(),
-        new io.cdap.cdap.security.guice.CoreSecurityRuntimeModule().getInMemoryModules(),
-        new io.cdap.cdap.security.guice.HttpServerSecurityModule(
-            io.cdap.cdap.security.guice.HttpServerSecurityModule.Profile.STRICT),
+        new CoreSecurityRuntimeModule().getInMemoryModules(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new AbstractModule() {
           @Override
           protected void configure() {
@@ -352,8 +362,8 @@ public class TestBase {
     );
 
     if (cConf.getBoolean(Constants.Security.ENABLED)
-        || io.cdap.cdap.security.impersonation.SecurityUtil.isInternalAuthEnabled(cConf)) {
-      tokenManager = injector.getInstance(io.cdap.cdap.security.auth.TokenManager.class);
+        || SecurityUtil.isInternalAuthEnabled(cConf)) {
+      tokenManager = injector.getInstance(TokenManager.class);
       Services.startAndWait(tokenManager);
     } else {
       tokenManager = null;
@@ -401,7 +411,7 @@ public class TestBase {
     // This is needed so the logged-in user can successfully create the default namespace
     if (cConf.getBoolean(Constants.Security.Authorization.ENABLED)) {
       String user = System.getProperty("user.name");
-      SecurityRequestContext.setUserId(user);
+      actAsExternalUser(user);
       InstanceId instance = new InstanceId(cConf.get(Constants.INSTANCE_NAME));
       Principal principal = new Principal(user, Principal.PrincipalType.USER);
       permissionManager.grant(Authorizable.fromEntityId(instance), principal,
@@ -1202,5 +1212,32 @@ public class TestBase {
 
   public static AppStateStore getAppStateStore(String namespace, String application) {
     return appStateStoreProvider.getStateStore(namespace, application);
+  }
+
+  /**
+   * Populates {@link SecurityRequestContext} with {@code userId} and, when security/internal
+   * authentication is enabled, a signed {@link UserIdentity.IdentifierType#EXTERNAL} credential so
+   * unit tests authenticate as that external user rather than falling back to the master
+   * {@code SYSTEM} principal. Resets the context when {@code userId} is {@code null}.
+   *
+   * @param userId external username, or {@code null} to reset context
+   */
+  protected static void actAsExternalUser(@Nullable String userId) throws IOException {
+    if (userId == null) {
+      SecurityRequestContext.reset();
+      return;
+    }
+    SecurityRequestContext.setUserId(userId);
+    if (tokenManager != null && injector != null) {
+      Codec<AccessToken> codec = injector.getInstance(
+          Key.get(new TypeLiteral<Codec<AccessToken>>() { }));
+      long now = System.currentTimeMillis();
+      UserIdentity identity = new UserIdentity(userId, UserIdentity.IdentifierType.EXTERNAL,
+          Collections.emptyList(), now, now + TimeUnit.MINUTES.toMillis(5));
+      AccessToken token = tokenManager.signIdentifier(identity);
+      String encoded = Base64.getEncoder().encodeToString(codec.encode(token));
+      SecurityRequestContext.setUserCredential(
+          new Credential(encoded, Credential.CredentialType.EXTERNAL));
+    }
   }
 }

@@ -315,9 +315,11 @@
 
   <property>
     <name>twill.security.worker.mount.secret</name>
-    <value>true</value>
+    <value>false</value>
     <description>
-      Whether to mount a secret disk in worker runnables.
+      Whether to mount a secret disk in worker runnables. Must remain false when
+      security is enabled so untrusted worker containers never receive cluster
+      signing keys.
     </description>
   </property>
 
@@ -2594,10 +2596,30 @@
 
   <property>
     <name>system.worker.messaging.topics</name>
-    <value>${metrics.topic.prefix}:${metrics.messaging.topic.num},${auditlog.event.topic}:${auditlog.event.topic.num.partitions},${preview.messaging.topic},previewlog0</value>
+    <value>${metrics.topic.prefix}:${metrics.messaging.topic.num},${preview.messaging.topic},previewlog0</value>
     <description>
-      Comma-separated list of system-namespace topics (or prefix:count entries) that worker
-      containers without the internal signing key may publish to when internal auth is enabled.
+      Legacy fallback comma-separated list of system-namespace topics (or prefix:count
+      entries) for worker containers. Prefer the role-specific properties
+      system.worker.task.messaging.topics and system.worker.preview.messaging.topics.
+      Control-plane audit topics are excluded.
+    </description>
+  </property>
+
+  <property>
+    <name>system.worker.task.messaging.topics</name>
+    <value>${metrics.topic.prefix}:${metrics.messaging.topic.num}</value>
+    <description>
+      Comma-separated list of system-namespace topics (or prefix:count entries) that
+      TASK_WORKER pods may publish to using a signed TASK_WORKER role token.
+    </description>
+  </property>
+
+  <property>
+    <name>system.worker.preview.messaging.topics</name>
+    <value>${metrics.topic.prefix}:${metrics.messaging.topic.num},${preview.messaging.topic},previewlog0</value>
+    <description>
+      Comma-separated list of system-namespace topics (or prefix:count entries) that
+      PREVIEW_RUNNER pods may publish to using a signed PREVIEW_RUNNER role token.
     </description>
   </property>
 
@@ -3891,8 +3913,19 @@
     <value>0</value>
     <description>
       Number of preview runner containers for preview execution. If it is set to
-      0, preview execution will be
-      running in the same process as the preview manager.
+      0, preview execution will be running in the same process as the preview manager.
+      Must be >= 1 in Kubernetes distributed deployments when preview and security are
+      enabled so untrusted preview code never runs inside the secret-bearing preview
+      manager process.
+    </description>
+  </property>
+
+  <property>
+    <name>preview.runner.max.active.previews.per.pod</name>
+    <value>1</value>
+    <description>
+      Maximum number of concurrent active preview requests that a single
+      PREVIEW_RUNNER pod (identified by its signed pod claim) may hold at once.
     </description>
   </property>
 
@@ -4793,24 +4826,31 @@
 
   <property>
     <name>security.authentication.propagate.user.credentials</name>
-    <value>false</value>
+    <value>true</value>
     <description>
-      Determines whether credentials in the Authorization header of requests are
-      propagated from the request router
-      to the rest of the backend handlers. Should be false unless the
-      authorization extension requires the end-user
-      credential to authorize users.
+      Determines whether verified user credentials are propagated from the
+      request router to backend handlers. Must be true when security is enabled.
     </description>
   </property>
 
   <property>
     <name>security.authentication.proxy.user.identity.header</name>
-    <value>CDAP-UserId</value>
+    <value></value>
     <description>
-      The header to extract the user identity from. The user identity header
-      must be provided for PROXY mode to
-      function, and CDAP requires that the header must be set on all requests to
-      the backend.
+      The header to extract the user identity from in PROXY authentication mode.
+      Must be explicitly configured and must not collide with internal CDAP
+      security headers (CDAP-UserId, X-CDAP-Runtime-Token, CDAP-UserIP).
+    </description>
+  </property>
+
+  <property>
+    <name>security.authentication.proxy.require.credential</name>
+    <value>false</value>
+    <description>
+      When true, PROXY mode rejects external proxied requests that do not carry
+      an Authorization credential with 401 Unauthorized. When false, trusted
+      bearer-less proxies receive a short-lived Router-minted EXTERNAL token
+      when security.internal.auth.enabled is true.
     </description>
   </property>
 
@@ -5219,21 +5259,11 @@
 
   <property>
     <name>security.internal.auth.enabled</name>
-    <value>false</value>
+    <value>${security.enabled}</value>
     <description>
       A security-hardening measure which enforces authenticated communication
-      between internal system services.
-    </description>
-  </property>
-
-  <property>
-    <name>security.runtime.identity.compatibility.enabled</name>
-    <value>true</value>
-    <description>
-      A backwards-compatibility setting which does not add the runtime identity
-      handler to the runtime service. This
-      setting is enabled by default for backwards compatibility but should not
-      be used for new secure deployments.
+      between internal system services. Enabled automatically whenever
+      security.enabled is true.
     </description>
   </property>
 

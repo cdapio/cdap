@@ -43,6 +43,8 @@ import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.authorization.AuthorizationTestModule;
+import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.impersonation.NoOpOwnerAdmin;
 import io.cdap.cdap.security.impersonation.OwnerAdmin;
 import io.cdap.cdap.security.impersonation.UGIProvider;
@@ -151,9 +153,8 @@ abstract class MetricsProcessorServiceTestBase extends MetricsTestBase {
       new NamespaceAdminTestModule(),
       new MetricsStoreModule(),
       new AuthorizationTestModule(),
-      new io.cdap.cdap.security.guice.CoreSecurityRuntimeModule().getInMemoryModules(),
-      new io.cdap.cdap.security.guice.HttpServerSecurityModule(
-          io.cdap.cdap.security.guice.HttpServerSecurityModule.Profile.STRICT),
+      new CoreSecurityRuntimeModule().getInMemoryModules(),
+      new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
       new AuthorizationEnforcementModule().getInMemoryModules(),
       new AuthenticationContextModules().getMasterModule()
     ).with(new AbstractModule() {

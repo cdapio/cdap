@@ -21,6 +21,8 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
+import com.google.inject.Key;
+import com.google.inject.TypeLiteral;
 import io.cdap.cdap.api.dataset.DatasetManagementException;
 import io.cdap.cdap.api.dataset.DatasetProperties;
 import io.cdap.cdap.api.dataset.DatasetSpecification;
@@ -29,6 +31,7 @@ import io.cdap.cdap.api.dataset.table.Table;
 import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.test.AppJarHelper;
 import io.cdap.cdap.proto.DatasetModuleMeta;
 import io.cdap.cdap.proto.DatasetSpecificationSummary;
@@ -40,20 +43,26 @@ import io.cdap.cdap.proto.id.EntityId;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.security.ApplicationPermission;
 import io.cdap.cdap.proto.security.Authorizable;
+import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.proto.security.GrantedPermission;
 import io.cdap.cdap.proto.security.Permission;
 import io.cdap.cdap.proto.security.Principal;
 import io.cdap.cdap.proto.security.StandardPermission;
+import io.cdap.cdap.security.auth.AccessToken;
+import io.cdap.cdap.security.auth.TokenManager;
+import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.authorization.InMemoryAccessControllerV2;
 import io.cdap.cdap.security.authorization.RoleController;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authorization.PermissionManager;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import java.io.IOException;
+import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import org.apache.twill.filesystem.LocalLocationFactory;
 import org.apache.twill.filesystem.Location;
 import org.junit.After;
@@ -96,7 +105,7 @@ public class DatasetServiceAuthorizationTest extends DatasetServiceTestBase {
     final DatasetId dsId = NamespaceId.DEFAULT.dataset("myds");
     final DatasetId dsId1 = NamespaceId.DEFAULT.dataset("myds1");
     final DatasetId dsId2 = NamespaceId.DEFAULT.dataset("myds2");
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsUser(ALICE.getName());
     assertAuthorizationFailure(
         () -> dsFramework.addInstance(Table.class.getName(), dsId, DatasetProperties.EMPTY),
         "Alice should not be able to add a dataset instance since she does not have ADMIN"
@@ -111,7 +120,7 @@ public class DatasetServiceAuthorizationTest extends DatasetServiceTestBase {
     Assert.assertNotNull(dsFramework.getDataset(dsId, ImmutableMap.of(), null));
     dsFramework.updateInstance(dsId, DatasetProperties.builder().add("key", "value").build());
     // operations should fail for bob
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsUser(BOB.getName());
     assertAuthorizationFailure(() -> dsFramework.getDataset(dsId, ImmutableMap.of(), null),
                                String.format("Expected %s to not be have access to %s.", BOB, dsId));
     assertAuthorizationFailure(
@@ -142,7 +151,7 @@ public class DatasetServiceAuthorizationTest extends DatasetServiceTestBase {
     grantAndAssertSuccess(dsId1, ALICE, ImmutableSet.of(ApplicationPermission.EXECUTE));
     grantAndAssertSuccess(dsId2, ALICE, ImmutableSet.of(ApplicationPermission.EXECUTE));
 
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsUser(ALICE.getName());
     // Alice should not be able to delete any datasets since she does not have DELETE on all datasets in the namespace
     try {
       dsFramework.deleteAllInstances(NamespaceId.DEFAULT);
@@ -170,12 +179,12 @@ public class DatasetServiceAuthorizationTest extends DatasetServiceTestBase {
                         summaryToDatasetIdSet(dsFramework.getInstances(NamespaceId.DEFAULT)));
 
     // Bob should be able to see dsId and dsId2
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsUser(BOB.getName());
     Assert.assertEquals(ImmutableSet.of(dsId2, dsId),
                         summaryToDatasetIdSet(dsFramework.getInstances(NamespaceId.DEFAULT)));
     dsFramework.deleteInstance(dsId2);
 
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsUser(ALICE.getName());
     dsFramework.deleteInstance(dsId);
 
     grantAndAssertSuccess(dsId2, ALICE, EnumSet.of(StandardPermission.CREATE, StandardPermission.DELETE));
@@ -196,6 +205,8 @@ public class DatasetServiceAuthorizationTest extends DatasetServiceTestBase {
     final DatasetId nonExistingInstance = NamespaceId.DEFAULT.dataset("notfound");
     final DatasetModuleId nonExistingModule = NamespaceId.DEFAULT.datasetModule("notfound");
     final DatasetTypeId nonExistingType = NamespaceId.DEFAULT.datasetType("notfound");
+    SecurityRequestContext.reset();
+    actAsUser(ALICE.getName());
     try {
       // user will not be able to get the info about the instance since he does not have any privilege on the instance
       dsFramework.getDatasetSpec(nonExistingInstance);
@@ -211,7 +222,7 @@ public class DatasetServiceAuthorizationTest extends DatasetServiceTestBase {
     } catch (UnauthorizedException e) {
       // expected
     }
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsUser(ALICE.getName());
     // user need to have access to the dataset to do any operations, even though the dataset does not exist
     grantAndAssertSuccess(nonExistingInstance, ALICE, EnumSet.allOf(StandardPermission.class));
     grantAndAssertSuccess(nonExistingModule, ALICE, EnumSet.allOf(StandardPermission.class));
@@ -251,7 +262,7 @@ public class DatasetServiceAuthorizationTest extends DatasetServiceTestBase {
                                       createModuleJar(module2.getModule()).toURI(),
                                       ImmutableList.of(type2.getType()), Collections.emptyList()));
 
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsUser(ALICE.getName());
     assertAuthorizationFailure(
       () -> dsFramework.getTypeInfo(type1),
       String.format("Expected get type operation to fail for %s because she does not have %s on %s",
@@ -266,7 +277,7 @@ public class DatasetServiceAuthorizationTest extends DatasetServiceTestBase {
                     ALICE, StandardPermission.GET, type2));
 
     // creating an instance of a type should fail as Bob, even if he can create the dataset
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsUser(BOB.getName());
     grantAndAssertSuccess(datasetId, BOB, EnumSet.allOf(StandardPermission.class));
     assertAuthorizationFailure(
       () -> dsFramework.addInstance(type1.getType(), datasetId, DatasetProperties.EMPTY),
@@ -274,11 +285,11 @@ public class DatasetServiceAuthorizationTest extends DatasetServiceTestBase {
                     module1, BOB));
 
     // deleting modules requires privileges on the modules
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsUser(ALICE.getName());
     assertAuthorizationFailure(
       () -> dsFramework.deleteModule(module2),
       String.format("Deleting module %s should fail as %s does not have any privileges on it.", module2, ALICE));
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsUser(BOB.getName());
     assertAuthorizationFailure(
       () -> dsFramework.deleteModule(module1),
       String.format("Deleting module %s should fail as %s does not have any privileges on it.", module1, BOB));
@@ -291,14 +302,14 @@ public class DatasetServiceAuthorizationTest extends DatasetServiceTestBase {
     // After granting DELETE on all the modules, deleting all modules should succeed
     grantAndAssertSuccess(module2, BOB, EnumSet.of(StandardPermission.DELETE));
     dsFramework.deleteAllModules(NamespaceId.DEFAULT);
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsUser(ALICE.getName());
     Assert.assertNull(dsFramework.getTypeInfo(type1));
   }
 
   @Test
   public void testAddModuleNotSupported() throws Exception {
     final DatasetModuleId module = NamespaceId.DEFAULT.datasetModule("module3");
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsUser(ALICE.getName());
     // adding a module is not supported, regardless of the privileges
     grantAndAssertSuccess(module, ALICE, EnumSet.allOf(StandardPermission.class));
     try {
@@ -318,7 +329,26 @@ public class DatasetServiceAuthorizationTest extends DatasetServiceTestBase {
 
   @After
   public void cleanup() throws Exception {
+    SecurityRequestContext.reset();
     permissionManager.revoke(Authorizable.fromEntityId(NamespaceId.DEFAULT));
+  }
+
+  /**
+   * Populates {@link SecurityRequestContext} with {@code username} and a signed {@code EXTERNAL}
+   * credential so dataset RPCs authenticate as that external user under internal authentication.
+   */
+  private void actAsUser(String username) throws IOException {
+    TokenManager tm = injector.getInstance(TokenManager.class);
+    Codec<AccessToken> codec = injector.getInstance(
+        Key.get(new TypeLiteral<Codec<AccessToken>>() { }));
+    long now = System.currentTimeMillis();
+    UserIdentity identity = new UserIdentity(username, UserIdentity.IdentifierType.EXTERNAL,
+        Collections.emptyList(), now, now + TimeUnit.MINUTES.toMillis(5));
+    AccessToken token = tm.signIdentifier(identity);
+    String encoded = Base64.getEncoder().encodeToString(codec.encode(token));
+    SecurityRequestContext.setUserId(username);
+    SecurityRequestContext.setUserCredential(
+        new Credential(encoded, Credential.CredentialType.EXTERNAL));
   }
 
   private Set<DatasetId> summaryToDatasetIdSet(Collection<DatasetSpecificationSummary> datasetSpecs) {

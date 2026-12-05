@@ -86,6 +86,7 @@ import io.cdap.cdap.metrics.guice.MetricsClientRuntimeModule;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.security.auth.KeyManager;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
+import io.cdap.cdap.security.auth.verifier.SecurityStartupValidator;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.guice.CoreSecurityModule;
 import io.cdap.cdap.security.guice.FileBasedCoreSecurityModule;
@@ -339,6 +340,8 @@ public class SystemWorkerTwillRunnable extends AbstractTwillRunnable {
     SConfiguration sConf = SConfiguration.create(new File(getArgument("sConf")));
 
     Injector injector = createInjector(cConf, hConf, sConf);
+    injector.getInstance(SecurityStartupValidator.class)
+        .validateMasterServiceStartup(true, MasterEnvironments.getMasterEnvironment() != null);
 
     // Initialize logging context
     logAppenderInitializer = injector.getInstance(LogAppenderInitializer.class);

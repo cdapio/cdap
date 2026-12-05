@@ -61,6 +61,7 @@ import io.cdap.cdap.proto.id.ScheduleId;
 import io.cdap.cdap.proto.security.AccessPermission;
 import io.cdap.cdap.proto.security.ApplicationPermission;
 import io.cdap.cdap.proto.security.Authorizable;
+import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.proto.security.GrantedPermission;
 import io.cdap.cdap.proto.security.NamespacePermission;
 import io.cdap.cdap.proto.security.Permission;
@@ -187,7 +188,7 @@ public class AuthorizationTest extends TestBase {
   @Before
   public void setupTest() throws Exception {
     Assert.assertEquals(ImmutableSet.<GrantedPermission>of(), getAccessController().listGrants(ALICE));
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsExternalUser(ALICE.getName());
     cleanUpEntities = new HashSet<>();
   }
 
@@ -256,7 +257,7 @@ public class AuthorizationTest extends TestBase {
     // update should succeed because alice has admin privileges on the app
     appManager.update(new AppRequest(new ArtifactSummary(DummyApp.class.getSimpleName(), "1.0-SNAPSHOT")));
     // Update should fail for Bob
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsExternalUser(BOB.getName());
     try {
       appManager.update(new AppRequest(new ArtifactSummary(DummyApp.class.getSimpleName(), "1.0-SNAPSHOT")));
       Assert.fail("App update should have failed because Bob does not have admin privileges on the app.");
@@ -283,7 +284,7 @@ public class AuthorizationTest extends TestBase {
     // bob should still have privileges granted to him
     Assert.assertEquals(4, accessController.listGrants(BOB).size());
     // switch back to Alice
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsExternalUser(ALICE.getName());
     // Deploy a couple of apps in the namespace
     // Deploy dummy app should be successful since we already pre-grant the required privileges
     deployApplication(AUTH_NAMESPACE, DummyApp.class);
@@ -328,7 +329,7 @@ public class AuthorizationTest extends TestBase {
     deployApplication(AUTH_NAMESPACE, AllProgramsApp.class);
 
     // Switch to BOB since he does not have any privilege
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsExternalUser(BOB.getName());
     // deleting all apps should fail because bob does not have admin privileges on the apps and the namespace
     try {
       deleteAllApplications(AUTH_NAMESPACE);
@@ -340,7 +341,7 @@ public class AuthorizationTest extends TestBase {
     }
 
     // Switch to ALICE, deletion should be successful since ALICE has ADMIN privileges
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsExternalUser(ALICE.getName());
     deleteAllApplications(AUTH_NAMESPACE);
   }
 
@@ -383,7 +384,7 @@ public class AuthorizationTest extends TestBase {
     ArtifactManager pluginArtifactManager = addPluginArtifact(pluginArtifactId, appArtifactId, ToStringPlugin.class);
     // Bob should not be able to delete or write properties to artifacts since he does not have ADMIN permission on
     // the artifacts
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsExternalUser(BOB.getName());
     try {
       appArtifactManager.writeProperties(ImmutableMap.of("authorized", "no"));
       Assert.fail(
@@ -425,7 +426,7 @@ public class AuthorizationTest extends TestBase {
       // expected
     }
     // alice should be permitted to update properties/delete artifact
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsExternalUser(ALICE.getName());
     appArtifactManager.writeProperties(ImmutableMap.of("authorized", "yes"));
     appArtifactManager.removeProperties();
     appArtifactManager.delete();
@@ -469,7 +470,7 @@ public class AuthorizationTest extends TestBase {
     dummyAppManager.stopProgram(Id.Service.fromEntityId(serviceId));
     greetingService.waitForRun(ProgramRunStatus.KILLED, 10, TimeUnit.SECONDS);
     // Bob should not be able to start programs in dummy app because he does not have privileges on it
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsExternalUser(BOB.getName());
     try {
       dummyAppManager.startProgram(Id.Service.fromEntityId(serviceId));
       Assert.fail("Bob should not be able to start the service because he does not have execute privileges on it.");
@@ -518,7 +519,7 @@ public class AuthorizationTest extends TestBase {
       // expected
     }
 
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsExternalUser(ALICE.getName());
     dummyAppManager.delete();
   }
 
@@ -548,7 +549,7 @@ public class AuthorizationTest extends TestBase {
     ApplicationManager appManager = deployApplication(AUTH_NAMESPACE, CrossNsDatasetAccessApp.class);
 
     // switch to to ALICE
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsExternalUser(ALICE.getName());
 
     ServiceManager serviceManager = appManager.getServiceManager(CrossNsDatasetAccessApp.SERVICE_NAME);
 
@@ -563,7 +564,7 @@ public class AuthorizationTest extends TestBase {
     grantAndAssertSuccess(NamespaceId.SYSTEM.dataset("store"), BOB, EnumSet.of(StandardPermission.UPDATE));
 
     // switch to BOB
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsExternalUser(BOB.getName());
 
     Map<String, String> args = ImmutableMap.of(
       CrossNsDatasetAccessApp.OUTPUT_DATASET_NS, NamespaceId.SYSTEM.getNamespace(),
@@ -584,7 +585,7 @@ public class AuthorizationTest extends TestBase {
     serviceManager.waitForStopped(10, TimeUnit.SECONDS);
 
     // switch to back to ALICE
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsExternalUser(ALICE.getName());
 
     // cleanup
     deleteDatasetInstance(NamespaceId.SYSTEM.dataset("store"));
@@ -608,7 +609,7 @@ public class AuthorizationTest extends TestBase {
     addDatasetInstance(datasetId, "keyValueTable");
 
     // switch to BOB
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsExternalUser(BOB.getName());
 
     Map<String, String> args = ImmutableMap.of(
       CrossNsDatasetAccessApp.OUTPUT_DATASET_NS, outputDatasetNs.getNamespaceId().getNamespace(),
@@ -630,7 +631,7 @@ public class AuthorizationTest extends TestBase {
 
     serviceManager.stop();
     serviceManager.waitForStopped(10, TimeUnit.SECONDS);
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsExternalUser(ALICE.getName());
 
     assertDatasetIsEmpty(outputDatasetNs.getNamespaceId(), "store");
 
@@ -638,7 +639,7 @@ public class AuthorizationTest extends TestBase {
     grantAndAssertSuccess(datasetId, BOB, EnumSet.of(StandardPermission.GET, StandardPermission.UPDATE));
 
     // switch back to BOB to run service again
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsExternalUser(BOB.getName());
 
     // Write data in another namespace should be successful now
     serviceManager.start(args);
@@ -653,7 +654,7 @@ public class AuthorizationTest extends TestBase {
     serviceManager.waitForStopped(10, TimeUnit.SECONDS);
 
     // switch back to alice and verify the data its fine now to verify.
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsExternalUser(ALICE.getName());
 
     DataSetManager<KeyValueTable> dataSetManager = getDataset(outputDatasetNs.getNamespaceId().dataset("store"));
     KeyValueTable results = dataSetManager.get();
@@ -731,7 +732,7 @@ public class AuthorizationTest extends TestBase {
 
     // Switch to BOB and run the  mapreduce job. The job will fail at the runtime since BOB is trying to read from
     // system namespace
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsExternalUser(BOB.getName());
     assertProgramFailure(argsForMr, mrManager);
     assertDatasetIsEmpty(otherNs.getNamespaceId(), "otherTable");
 
@@ -749,7 +750,7 @@ public class AuthorizationTest extends TestBase {
     assertDatasetIsEmpty(NamespaceId.SYSTEM, "table2");
 
     // switch to back to ALICE
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsExternalUser(ALICE.getName());
 
     // cleanup
     deleteDatasetInstance(NamespaceId.SYSTEM.dataset("table1"));
@@ -795,11 +796,11 @@ public class AuthorizationTest extends TestBase {
 
     // Switch to BOB and run the  mapreduce job. The job will fail at the runtime since BOB does not have permission
     // on the input and output datasets in another namespaces.
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsExternalUser(BOB.getName());
     assertProgramFailure(argsForMr, mrManager);
 
     // Switch back to Alice
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsExternalUser(ALICE.getName());
     // Verify nothing write to the output dataset
     assertDatasetIsEmpty(outputDatasetNs.getNamespaceId(), "table2");
 
@@ -808,11 +809,11 @@ public class AuthorizationTest extends TestBase {
 
     // switch back to bob and try running again. this will still fail since bob does not have access on the output
     // dataset
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsExternalUser(BOB.getName());
     assertProgramFailure(argsForMr, mrManager);
 
     // Switch back to Alice
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsExternalUser(ALICE.getName());
     // Verify nothing write to the output dataset
     assertDatasetIsEmpty(outputDatasetNs.getNamespaceId(), "table2");
 
@@ -821,12 +822,12 @@ public class AuthorizationTest extends TestBase {
                           EnumSet.of(StandardPermission.GET, StandardPermission.UPDATE));
 
     // switch back to BOB and run MR again. this should work
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsExternalUser(BOB.getName());
     mrManager.start(argsForMr);
     mrManager.waitForRun(ProgramRunStatus.COMPLETED, 60, TimeUnit.SECONDS);
 
     // Verify results as alice
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsExternalUser(ALICE.getName());
     verifyDummyData(outputDatasetNs.getNamespaceId(), "table2");
     getNamespaceAdmin().delete(inputDatasetNs.getNamespaceId());
     getNamespaceAdmin().delete(outputDatasetNs.getNamespaceId());
@@ -894,7 +895,7 @@ public class AuthorizationTest extends TestBase {
     ScheduleManager scheduleManager = workflowManager.getSchedule(AppWithSchedule.EVERY_HOUR_SCHEDULE);
 
     // switch to BOB
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsExternalUser(BOB.getName());
     // try to resume schedule as BOB. It should fail since BOB does not have execute privileges on the programs
     try {
       scheduleManager.resume();
@@ -915,7 +916,7 @@ public class AuthorizationTest extends TestBase {
     grantAndAssertSuccess(workflowId, BOB, EnumSet.of(StandardPermission.GET));
 
     // switch to BOB
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsExternalUser(BOB.getName());
     // try to resume schedule as BOB. It should fail since BOB has READ but not EXECUTE on the workflow
     try {
       scheduleManager.resume();
@@ -931,7 +932,7 @@ public class AuthorizationTest extends TestBase {
     grantAndAssertSuccess(workflowId, BOB, EnumSet.of(ApplicationPermission.EXECUTE));
 
     // switch to BOB
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsExternalUser(BOB.getName());
     // try to resume the schedule. This should pass and workflow should run
     scheduleManager.resume();
     Assert.assertEquals(ProgramScheduleStatus.SCHEDULED.name(), scheduleManager.status(HttpURLConnection.HTTP_OK));
@@ -992,7 +993,7 @@ public class AuthorizationTest extends TestBase {
     workflowManager.getSchedule(scheduleId.getSchedule()).status(HttpURLConnection.HTTP_NOT_FOUND);
 
     // switch to Alice
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsExternalUser(ALICE.getName());
   }
 
   private void testCrossNsSystemDatasetAccessWithAuthSpark(SparkManager sparkManager) throws Exception {
@@ -1021,7 +1022,7 @@ public class AuthorizationTest extends TestBase {
     grantAndAssertSuccess(otherNs.getNamespaceId().dataset("otherTable"), BOB, ALL_STANDARD_PERMISSIONS);
 
     // Switch to Bob and run the spark program. this will fail because bob is trying to read from a system dataset
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsExternalUser(BOB.getName());
     Map<String, String> args = ImmutableMap.of(
       TestSparkCrossNSDatasetApp.INPUT_DATASET_NAMESPACE,
       NamespaceId.SYSTEM.getNamespace(),
@@ -1050,7 +1051,7 @@ public class AuthorizationTest extends TestBase {
     assertDatasetIsEmpty(NamespaceId.SYSTEM, "table2");
 
     // switch to back to ALICE
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsExternalUser(ALICE.getName());
 
     // cleanup
     deleteDatasetInstance(NamespaceId.SYSTEM.dataset("table1"));
@@ -1088,7 +1089,7 @@ public class AuthorizationTest extends TestBase {
 
     // Switch to Bob and run the spark program. this will fail because bob does not have access to either input or
     // output dataset
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsExternalUser(BOB.getName());
     Map<String, String> args = ImmutableMap.of(
       TestSparkCrossNSDatasetApp.INPUT_DATASET_NAMESPACE,
       inputDatasetNsMeta.getNamespaceId().getNamespace(),
@@ -1100,7 +1101,7 @@ public class AuthorizationTest extends TestBase {
 
     assertProgramFailure(args, sparkManager);
 
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsExternalUser(ALICE.getName());
     // Verify nothing write to the output dataset
     assertDatasetIsEmpty(outputDatasetNsMeta.getNamespaceId(), "output");
 
@@ -1110,11 +1111,11 @@ public class AuthorizationTest extends TestBase {
 
     // switch back to bob and try running again. this will still fail since bob does not have access on the output
     // dataset
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsExternalUser(BOB.getName());
     assertProgramFailure(args, sparkManager);
 
     // Switch back to Alice
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsExternalUser(ALICE.getName());
     // Verify nothing write to the output dataset
     assertDatasetIsEmpty(outputDatasetNsMeta.getNamespaceId(), "output");
 
@@ -1123,14 +1124,14 @@ public class AuthorizationTest extends TestBase {
                           EnumSet.of(StandardPermission.GET, StandardPermission.UPDATE));
 
     // switch back to BOB and run spark again. this should work
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsExternalUser(BOB.getName());
     sparkManager.start(args);
     sparkManager.waitForRun(ProgramRunStatus.COMPLETED, 120, TimeUnit.SECONDS);
 
     waitForStoppedPrograms(sparkManager);
 
     // Verify the results as alice
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsExternalUser(ALICE.getName());
     verifyDummyData(outputDatasetNsMeta.getNamespaceId(), "output");
     getNamespaceAdmin().delete(inputDatasetNsMeta.getNamespaceId());
     getNamespaceAdmin().delete(outputDatasetNsMeta.getNamespaceId());
@@ -1162,7 +1163,7 @@ public class AuthorizationTest extends TestBase {
     grantAndAssertSuccess(artifact, BOB, EnumSet.of(StandardPermission.GET));
 
     ApplicationManager appMgr = deployApplication(AUTH_NAMESPACE, PartitionTestApp.class);
-    SecurityRequestContext.setUserId(BOB.getName());
+    actAsExternalUser(BOB.getName());
     String partition = "p1";
     String subPartition = "1";
     String text = "some random text for pfs";
@@ -1202,7 +1203,7 @@ public class AuthorizationTest extends TestBase {
     } finally {
       pfsService.stop();
       pfsService.waitForRuns(ProgramRunStatus.KILLED, 2, 1, TimeUnit.MINUTES);
-      SecurityRequestContext.setUserId(ALICE.getName());
+      actAsExternalUser(ALICE.getName());
     }
   }
 
@@ -1338,7 +1339,7 @@ public class AuthorizationTest extends TestBase {
   @After
   @Override
   public void afterTest() throws Exception {
-    SecurityRequestContext.setUserId(ALICE.getName());
+    actAsExternalUser(ALICE.getName());
     grantAndAssertSuccess(AUTH_NAMESPACE, SecurityRequestContext.toPrincipal(),
         new HashSet<Permission>() {
           {
@@ -1369,7 +1370,7 @@ public class AuthorizationTest extends TestBase {
   public static void cleanup() throws Exception {
     // we want to execute TestBase's @AfterClass after unsetting userid, because the old userid has been granted ADMIN
     // on default namespace in TestBase so it can clean the namespace.
-    SecurityRequestContext.setUserId(oldUser);
+    actAsExternalUser(oldUser);
     finish();
   }
 
@@ -1503,8 +1504,12 @@ public class AuthorizationTest extends TestBase {
   }
 
   private HttpResponse executeAuthenticated(HttpRequest.Builder builder) throws IOException {
-    return executeHttp(builder
-                         .addHeader(Constants.Security.Headers.USER_ID, SecurityRequestContext.getUserId())
-                         .build());
+    builder.addHeader(Constants.Security.Headers.USER_ID, SecurityRequestContext.getUserId());
+    Credential credential = SecurityRequestContext.getUserCredential();
+    if (credential != null) {
+      builder.addHeader(Constants.Security.Headers.RUNTIME_TOKEN,
+          credential.getType().getQualifiedName() + " " + credential.getValue());
+    }
+    return executeHttp(builder.build());
   }
 }

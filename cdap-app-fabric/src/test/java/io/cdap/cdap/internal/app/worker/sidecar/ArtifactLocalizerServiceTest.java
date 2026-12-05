@@ -23,7 +23,6 @@ import io.cdap.cdap.api.artifact.CloseableClassLoader;
 import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.id.Id;
 import io.cdap.cdap.common.internal.remote.DefaultInternalAuthenticator;
@@ -88,7 +87,7 @@ public class ArtifactLocalizerServiceTest extends AppFabricTestBase {
       cConf, new ArtifactLocalizer(cConf, remoteClientFactory, (namespaceId, retryStrategy) -> {
       return new NoOpArtifactManager();
     }), new CommonNettyHttpServiceFactory(cConf, new NoOpMetricsCollectionService(), auditLogContexts -> {},
-        new NoOpAeadCipher(), Collections.emptyMap()),
+        Collections.emptyMap()),
         remoteClientFactory, new NoOpRemoteAuthenticator());
     // start the service
     Services.startAndWait(artifactLocalizerService);

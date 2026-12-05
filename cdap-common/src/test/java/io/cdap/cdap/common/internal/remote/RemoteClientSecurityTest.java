@@ -63,7 +63,7 @@ public class RemoteClientSecurityTest {
     CConfiguration cConf = CConfiguration.create();
     httpService = new CommonNettyHttpServiceBuilder(
         cConf, "remote-client-security-test", new NoOpMetricsCollectionService(), false,
-        auditLogContexts -> { }, new NoOpAeadCipher())
+        auditLogContexts -> { })
         .setHttpHandlers(new InspectingHandler())
         .build();
     httpService.start();

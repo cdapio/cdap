@@ -52,6 +52,7 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.id.Id;
 import io.cdap.cdap.common.io.Closeables;
+import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.lang.jar.BundleJarUtil;
 import io.cdap.cdap.common.namespace.NamespaceAdmin;
 import io.cdap.cdap.common.service.Retries;
@@ -83,9 +84,14 @@ import io.cdap.cdap.proto.artifact.ChangeDetail;
 import io.cdap.cdap.proto.id.ApplicationId;
 import io.cdap.cdap.proto.id.KerberosPrincipalId;
 import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.scheduler.CoreSchedulerService;
 import io.cdap.cdap.scheduler.Scheduler;
+import io.cdap.cdap.security.auth.AccessToken;
+import io.cdap.cdap.security.auth.TokenManager;
+import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.authorization.InMemoryAccessControllerV2;
+import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.spi.data.StructuredTableAdmin;
 import io.cdap.cdap.spi.metadata.MetadataStorage;
 import io.cdap.cdap.store.StoreDefinition;
@@ -93,6 +99,8 @@ import java.io.File;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.util.ArrayList;
+import java.util.Base64;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
@@ -170,6 +178,10 @@ public class AppFabricTestHelper {
 
       injector = Guice.createInjector(Modules.override(new AppFabricTestModule(configuration, sConf)).with(overrides));
 
+      if (configuration.getBoolean(Constants.Security.ENABLED)
+          || configuration.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED)) {
+        startService(injector, TokenManager.class);
+      }
       startService(injector, MessagingService.class);
       startService(injector, TransactionManager.class);
 
@@ -431,6 +443,47 @@ public class AppFabricTestHelper {
     confSetter.accept(Constants.Security.Authorization.EXTENSION_JAR_PATH, externalAuthJar.toString());
     confSetter.accept(Constants.Security.Authorization.EXTENSION_CONFIG_PREFIX + "superusers",
               UserGroupInformation.getCurrentUser().getShortUserName());
+  }
+
+  /**
+   * Mints a signed HMAC {@link UserIdentity.IdentifierType#EXTERNAL} {@link Credential} for
+   * {@code username} using {@code injector}'s started {@link TokenManager}.
+   *
+   * @param injector Guice injector containing a running {@link TokenManager} and
+   *     {@code Codec<AccessToken>}
+   * @param username external username
+   * @return signed {@link Credential.CredentialType#EXTERNAL} credential
+   */
+  public static Credential signExternalCredential(Injector injector, String username)
+      throws IOException {
+    TokenManager tokenManager = injector.getInstance(TokenManager.class);
+    Codec<AccessToken> accessTokenCodec = injector.getInstance(
+        Key.get(new TypeLiteral<Codec<AccessToken>>() { }));
+    long now = System.currentTimeMillis();
+    UserIdentity identity = new UserIdentity(username, UserIdentity.IdentifierType.EXTERNAL,
+        Collections.emptyList(), now, now + TimeUnit.MINUTES.toMillis(5));
+    AccessToken token = tokenManager.signIdentifier(identity);
+    String encoded = Base64.getEncoder().encodeToString(accessTokenCodec.encode(token));
+    return new Credential(encoded, Credential.CredentialType.EXTERNAL);
+  }
+
+  /**
+   * Populates {@link SecurityRequestContext} with {@code username} and a signed {@code EXTERNAL}
+   * credential so in-process authorization tests authenticate as that external user rather than
+   * falling back to the master {@code SYSTEM} principal. Resets the context when {@code username}
+   * is {@code null}.
+   *
+   * @param injector Guice injector containing a running {@link TokenManager}
+   * @param username external username, or {@code null} to reset context
+   */
+  public static void actAsExternalUser(Injector injector, @Nullable String username)
+      throws IOException {
+    if (username == null) {
+      SecurityRequestContext.reset();
+      return;
+    }
+    SecurityRequestContext.setUserId(username);
+    SecurityRequestContext.setUserCredential(signExternalCredential(injector, username));
   }
 
 }
