@@ -60,7 +60,7 @@ public class DefaultStreamingContext extends AbstractStageContext implements Str
     super(new PipelineRuntime(sec.getNamespace(), sec.getApplicationSpecification().getName(),
                               sec.getLogicalStartTime(), new BasicArguments(sec), sec.getMetrics(),
                               sec.getPluginContext(), sec.getServiceDiscoverer(), sec, sec, sec,
-                              sec.getPluginContext()), stageSpec);
+                              sec.getPluginContext(), PipelineRuntime.isPreviewEnabled(sec)), stageSpec);
     this.sec = sec;
     this.jsc = jsc;
     this.admin = sec.getAdmin();
