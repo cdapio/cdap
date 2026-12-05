@@ -111,7 +111,10 @@ public class MetricsAdminSubscriberServiceTest {
         }
       },
       new NoOpAuditLogModule(),
-      new UserCredentialAeadEncryptionModule()
+      new UserCredentialAeadEncryptionModule(),
+      new io.cdap.cdap.security.guice.CoreSecurityRuntimeModule().getInMemoryModules(),
+      new io.cdap.cdap.security.guice.HttpServerSecurityModule(
+          io.cdap.cdap.security.guice.HttpServerSecurityModule.Profile.STRICT)
     );
 
     messagingService = injector.getInstance(MessagingService.class);

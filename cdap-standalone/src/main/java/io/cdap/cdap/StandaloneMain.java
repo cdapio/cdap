@@ -162,6 +162,8 @@ public class StandaloneMain {
   private final ArtifactLocalizerService artifactLocalizerService;
   private final EventPublishManager eventPublishManager;
   private final EventSubscriberManager eventSubscriberManager;
+  @javax.annotation.Nullable
+  private final io.cdap.cdap.security.auth.TokenManager tokenManager;
 
   private ExternalAuthenticationServer externalAuthenticationServer;
 
@@ -196,6 +198,12 @@ public class StandaloneMain {
     artifactLocalizerService = injector.getInstance(ArtifactLocalizerService.class);
     eventPublishManager = injector.getInstance(EventPublishManager.class);
     eventSubscriberManager = injector.getInstance(EventSubscriberManager.class);
+    if (cConf.getBoolean(Constants.Security.ENABLED)
+        || SecurityUtil.isInternalAuthEnabled(cConf)) {
+      tokenManager = injector.getInstance(io.cdap.cdap.security.auth.TokenManager.class);
+    } else {
+      tokenManager = null;
+    }
 
     if (cConf.getBoolean(Constants.Transaction.TX_ENABLED)) {
       txService = injector.getInstance(InMemoryTransactionService.class);
@@ -247,6 +255,10 @@ public class StandaloneMain {
     URLConnections.setDefaultUseCaches(false);
 
     ConfigurationLogger.logImportantConfig(cConf);
+
+    if (tokenManager != null) {
+      Services.startAndWait(tokenManager);
+    }
 
     if (messagingService instanceof Service) {
       Services.startAndWait((Service) messagingService);
@@ -381,6 +393,9 @@ public class StandaloneMain {
       Services.startAndWait(injector.getInstance(MessagingHttpService.class));
       if (messagingService instanceof Service) {
         Services.stopAndWait((Service) messagingService);
+      }
+      if (tokenManager != null) {
+        Services.stopAndWait(tokenManager);
       }
 
       logAppenderInitializer.close();
@@ -561,6 +576,8 @@ public class StandaloneMain {
         new AuthorizationModule(),
         new NoOpAuditLogModule(),
         new UserCredentialAeadEncryptionModule(),
+        new io.cdap.cdap.security.guice.HttpServerSecurityModule(
+            io.cdap.cdap.security.guice.HttpServerSecurityModule.Profile.STRICT),
         new AuthorizationEnforcementModule().getStandaloneModules(),
         new PreviewConfigModule(cConf, new Configuration(), SConfiguration.create()),
         new PreviewManagerModule(cConf, false),

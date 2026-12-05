@@ -28,17 +28,22 @@ import io.cdap.cdap.common.HttpExceptionHandler;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
+import io.cdap.cdap.common.guice.NoOpAuditLogModule;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.runtime.DaemonMain;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.security.auth.AccessToken;
 import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HttpResponder;
 import io.cdap.http.NettyHttpService;
@@ -161,6 +166,9 @@ public class AccessTokenGeneratorService extends DaemonMain {
     return Guice.createInjector(
         new ConfigModule(cConf),
         new IOModule(),
+        new NoOpAuditLogModule(),
+        new UserCredentialAeadEncryptionModule(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new AbstractModule() {
           @Override
           protected void configure() {
@@ -218,7 +226,10 @@ public class AccessTokenGeneratorService extends DaemonMain {
 
     this.handler = injector.getInstance(TokenGeneratorHttpHandler.class);
     SConfiguration sConf = injector.getInstance(SConfiguration.class);
-    NettyHttpService.Builder builder = NettyHttpService.builder("accesstoken.generator")
+    CommonNettyHttpServiceFactory serviceFactory =
+        injector.getInstance(CommonNettyHttpServiceFactory.class);
+    NettyHttpService.Builder builder = serviceFactory.builder("accesstoken.generator",
+            ChannelAuthenticationMode.LOOPBACK_LOCAL)
         .setHost(cConf.get(ADDRESS_CONFIG, ADDRESS_DEFAULT))
         .setPort(cConf.getInt(PORT_CONFIG, PORT_DEFAULT))
         .setExecThreadPoolSize(cConf.getInt(EXEC_POOL_SIZE_CONFIG, EXEC_POOL_SIZE_DEFAULT))

@@ -19,6 +19,8 @@ package io.cdap.cdap.data.runtime.main.transaction;
 import com.google.gson.JsonObject;
 import com.google.inject.Inject;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
 import io.cdap.cdap.gateway.handlers.PingHandler;
 import io.cdap.http.HttpResponder;
 import io.netty.handler.codec.http.HttpRequest;
@@ -50,6 +52,9 @@ public class TransactionPingHandler extends PingHandler {
   @Override
   @Path(Constants.Gateway.API_VERSION_3 + "/system/services/{service-name}/status")
   @GET
+  @EndpointAuth(
+      allowAnonymous = true,
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER})
   public void status(HttpRequest request, HttpResponder responder) {
     // ignore the service-name, since we dont need it. its only used for routing
     responder.sendJson(HttpResponseStatus.OK,

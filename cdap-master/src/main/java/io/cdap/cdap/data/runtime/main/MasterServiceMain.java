@@ -544,6 +544,8 @@ public class MasterServiceMain extends DaemonMain {
         new AuditLogWriterModule(cConf).getDistributedModules(),
         new UserCredentialAeadEncryptionModule(),
         CoreSecurityRuntimeModule.getDistributedModule(cConf),
+        new io.cdap.cdap.security.guice.HttpServerSecurityModule(
+            io.cdap.cdap.security.guice.HttpServerSecurityModule.Profile.STRICT),
         new AuthenticationContextModules().getMasterModule(),
         new AuthorizationModule(),
         new AuthorizationEnforcementModule().getMasterModule(),
@@ -626,6 +628,12 @@ public class MasterServiceMain extends DaemonMain {
       }
 
       accessControllerInstantiator = injector.getInstance(AccessControllerInstantiator.class);
+      if (SecurityUtil.isInternalAuthEnabled(cConf)) {
+        io.cdap.cdap.security.auth.TokenManager tokenManager =
+            injector.getInstance(io.cdap.cdap.security.auth.TokenManager.class);
+        Services.startAndWait(tokenManager);
+        services.add(tokenManager);
+      }
       services.add(injector.getInstance(KafkaClientService.class));
       services.add(injector.getInstance(MetricsCollectionService.class));
       services.add(injector.getInstance(OperationalStatsService.class));

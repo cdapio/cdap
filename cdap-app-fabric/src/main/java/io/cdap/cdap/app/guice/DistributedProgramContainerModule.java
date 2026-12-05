@@ -82,6 +82,7 @@ import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.guice.CoreSecurityModule;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.guice.SecureStoreClientModule;
 import io.cdap.cdap.security.impersonation.CurrentUGIProvider;
 import io.cdap.cdap.security.impersonation.DefaultOwnerAdmin;
@@ -197,7 +198,7 @@ public class DistributedProgramContainerModule extends AbstractModule {
     });
 
     addDataFabricModules(modules);
-    addServiceProgramModules(modules);
+    addServiceProgramModules(modules, clusterMode);
 
     switch (clusterMode) {
       case ON_PREMISE:
@@ -307,7 +308,7 @@ public class DistributedProgramContainerModule extends AbstractModule {
    * Returned distributed modules if program is of SERVICE in SYSTEM namespace
    * else return NoOp Modules
    */
-  private void addServiceProgramModules(List<Module> modules) {
+  private void addServiceProgramModules(List<Module> modules, ClusterMode clusterMode) {
     if (programRunId.getNamespaceId().equals(NamespaceId.SYSTEM)
         && programRunId.getType().equals(ProgramType.SERVICE)) {
       modules.add(new AuditLogWriterModule(cConf).getDistributedModules());
@@ -324,6 +325,13 @@ public class DistributedProgramContainerModule extends AbstractModule {
               .to(NoOpAeadCipher.class);
         }
       });
+    }
+    if (clusterMode == ClusterMode.ON_PREMISE
+        && programRunId.getNamespaceId().equals(NamespaceId.SYSTEM)
+        && programRunId.getType().equals(ProgramType.SERVICE)) {
+      modules.add(new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT));
+    } else {
+      modules.add(new HttpServerSecurityModule(HttpServerSecurityModule.Profile.ISOLATED_RUNTIME));
     }
   }
 

@@ -19,6 +19,7 @@ package io.cdap.cdap.gateway.handlers;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.google.inject.name.Named;
+import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.LocationBodyProducer;
@@ -87,7 +88,15 @@ public class FileFetcherHttpHandlerInternal extends AbstractHttpHandler {
           "Only CDAP system services can download files from this endpoint");
     }
     String prefix = String.format("%s/location/", Constants.Gateway.INTERNAL_API_VERSION_3);
-    String path = request.uri().substring(prefix.length());
+    String rawPath = request.uri().substring(prefix.length());
+    int queryIdx = rawPath.indexOf('?');
+    if (queryIdx >= 0) {
+      rawPath = rawPath.substring(0, queryIdx);
+    }
+    String path = rawPath.startsWith("/") ? rawPath : "/" + rawPath;
+    if (path.indexOf('\0') != -1) {
+      throw new BadRequestException("Invalid path");
+    }
     Location location = Locations.getLocationFromAbsolutePath(locationFactory, path);
 
     if (!location.exists()) {

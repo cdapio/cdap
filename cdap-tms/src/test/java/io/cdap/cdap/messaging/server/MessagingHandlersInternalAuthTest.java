@@ -144,6 +144,8 @@ public class MessagingHandlersInternalAuthTest {
         new MessagingServerRuntimeModule().getInMemoryModules(),
         new NoOpAuditLogModule(),
         new UserCredentialAeadEncryptionModule(),
+        new io.cdap.cdap.security.guice.HttpServerSecurityModule(
+            io.cdap.cdap.security.guice.HttpServerSecurityModule.Profile.STRICT),
         Modules.override(new AuthorizationEnforcementModule().getNoOpModules()).with(
             new AbstractModule() {
               @Override
@@ -392,6 +394,8 @@ public class MessagingHandlersInternalAuthTest {
         new MessagingServerRuntimeModule().getInMemoryModules(),
         new NoOpAuditLogModule(),
         new UserCredentialAeadEncryptionModule(),
+        new io.cdap.cdap.security.guice.HttpServerSecurityModule(
+            io.cdap.cdap.security.guice.HttpServerSecurityModule.Profile.STRICT),
         Modules.override(new AuthorizationEnforcementModule().getNoOpModules()).with(
             new AbstractModule() {
               @Override
@@ -433,7 +437,7 @@ public class MessagingHandlersInternalAuthTest {
     CConfiguration enabledConf = CConfiguration.create();
     enabledConf.set(Constants.CFG_LOCAL_DATA_DIR, TEMP_FOLDER.newFolder().getAbsolutePath());
     enabledConf.set(Constants.MessagingSystem.HTTP_SERVER_BIND_ADDRESS,
-        InetAddress.getLocalHost().getHostName());
+        InetAddress.getLoopbackAddress().getHostAddress());
     enabledConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
 
     InMemoryDiscoveryService isolatedDiscovery = new InMemoryDiscoveryService();
@@ -444,6 +448,8 @@ public class MessagingHandlersInternalAuthTest {
         new MessagingServerRuntimeModule().getInMemoryModules(),
         new NoOpAuditLogModule(),
         new UserCredentialAeadEncryptionModule(),
+        new io.cdap.cdap.security.guice.HttpServerSecurityModule(
+            io.cdap.cdap.security.guice.HttpServerSecurityModule.Profile.PREVIEW_RUNNER),
         new AbstractModule() {
           @Override
           protected void configure() {
@@ -494,6 +500,8 @@ public class MessagingHandlersInternalAuthTest {
         new MessagingServerRuntimeModule().getInMemoryModules(),
         new NoOpAuditLogModule(),
         new UserCredentialAeadEncryptionModule(),
+        new io.cdap.cdap.security.guice.HttpServerSecurityModule(
+            io.cdap.cdap.security.guice.HttpServerSecurityModule.Profile.STRICT),
         Modules.override(new AuthorizationEnforcementModule().getNoOpModules()).with(
             new AbstractModule() {
               @Override

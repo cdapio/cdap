@@ -30,6 +30,7 @@ import io.cdap.cdap.common.id.Id;
 import io.cdap.cdap.common.logging.LoggingContextAccessor;
 import io.cdap.cdap.common.logging.ServiceLoggingContext;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.http.HttpHandler;
 import io.cdap.http.NettyHttpService;
 import java.util.Set;
@@ -53,7 +54,7 @@ public class LogSaverStatusService extends AbstractIdleService {
       CommonNettyHttpServiceFactory commonNettyHttpServiceFactory) {
     this.discoveryService = discoveryService;
     NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(
-            Constants.Service.LOGSAVER)
+            Constants.Service.LOGSAVER, ChannelAuthenticationMode.STRICT)
         .setHttpHandlers(handlers)
         .setHost(cConf.get(Constants.LogSaver.ADDRESS))
         .setPort(cConf.getInt(Constants.LogSaver.PORT));

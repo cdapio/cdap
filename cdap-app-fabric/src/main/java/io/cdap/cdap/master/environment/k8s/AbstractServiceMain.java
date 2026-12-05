@@ -60,6 +60,7 @@ import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.guice.CoreSecurityModule;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.cdap.spi.data.StorageProvider;
 import java.io.File;
@@ -191,6 +192,7 @@ public abstract class AbstractServiceMain<T extends EnvironmentOptions> extends 
       modules.add(new ZkClientModule());
     }
     modules.add(new AuthenticationContextModules().getMasterModule());
+    modules.add(new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT));
 
     modules.addAll(getServiceModules(masterEnv, options, cConf));
 

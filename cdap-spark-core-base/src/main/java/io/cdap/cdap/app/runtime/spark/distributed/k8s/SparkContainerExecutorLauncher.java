@@ -72,6 +72,10 @@ public class SparkContainerExecutorLauncher {
     URL fetchArtifactURL =
       new URL(String.format("http://%s:%s%s", driverHost, artifactFetcherPort, ARTIFACT_FETCHER_ENDPOINT));
     HttpURLConnection connection = (HttpURLConnection) fetchArtifactURL.openConnection();
+    String sparkToken = System.getenv("CDAP_SPARK_RUNTIME_TOKEN");
+    if (sparkToken != null && !sparkToken.isEmpty()) {
+      connection.setRequestProperty(Constants.Security.Headers.RUNTIME_TOKEN, sparkToken);
+    }
     connection.connect();
 
     Path bundleJarFile = new File(WORKING_DIRECTORY).toPath().resolve("bundle.jar");

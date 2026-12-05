@@ -26,6 +26,8 @@ import io.cdap.cdap.app.runtime.spark.SparkRuntimeEnv;
 import io.cdap.cdap.app.runtime.spark.SparkRuntimeUtils;
 import io.cdap.cdap.app.runtime.spark.distributed.SparkExecutionService;
 import io.cdap.cdap.common.conf.CConfiguration;
+import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.internal.app.runtime.SystemArguments;
 import io.cdap.cdap.internal.app.runtime.distributed.LocalizeResource;
@@ -71,11 +73,14 @@ public class MasterEnvironmentSparkSubmitter extends AbstractSparkSubmitter {
    */
   public MasterEnvironmentSparkSubmitter(CConfiguration cConf, LocationFactory locationFactory, String hostname,
                                          SparkRuntimeContext runtimeContext, MasterEnvironment masterEnv,
-                                         ProgramOptions options) {
+                                         ProgramOptions options,
+                                         CommonNettyHttpServiceFactory commonNettyHttpServiceFactory) {
     ProgramRunId programRunId = runtimeContext.getProgram().getId().run(runtimeContext.getRunId().getId());
     WorkflowProgramInfo workflowInfo = runtimeContext.getWorkflowInfo();
     BasicWorkflowToken workflowToken = workflowInfo == null ? null : workflowInfo.getWorkflowToken();
-    this.sparkExecutionService = new SparkExecutionService(locationFactory, hostname, programRunId, workflowToken);
+    String sparkToken = cConf.get(Constants.Security.Authentication.SPARK_RUNTIME_TOKEN);
+    this.sparkExecutionService = new SparkExecutionService(locationFactory, hostname, programRunId, workflowToken,
+                                                           commonNettyHttpServiceFactory, sparkToken);
     this.runtimeContext = runtimeContext;
     this.masterEnv = masterEnv;
     this.cConf = cConf;
@@ -107,6 +112,11 @@ public class MasterEnvironmentSparkSubmitter extends AbstractSparkSubmitter {
     config.put(SparkConfig.DRIVER_ENV_PREFIX + "CDAP_LOG_DIR", ApplicationConstants.LOG_DIR_EXPANSION_VAR);
     config.put("spark.executorEnv.CDAP_LOG_DIR", ApplicationConstants.LOG_DIR_EXPANSION_VAR);
     config.put("spark.executorEnv.ARTIFACT_FECTHER_PORT", cConf.get(ArtifactFetcher.PORT));
+    String sparkToken = cConf.get(Constants.Security.Authentication.SPARK_RUNTIME_TOKEN);
+    if (sparkToken != null && !sparkToken.isEmpty()) {
+      config.put(SparkConfig.DRIVER_ENV_PREFIX + "CDAP_SPARK_RUNTIME_TOKEN", sparkToken);
+      config.put("spark.executorEnv.CDAP_SPARK_RUNTIME_TOKEN", sparkToken);
+    }
 
     SparkConfig environmentConfig = generateOrGetSparkConfig();
     config.putAll(mergeSparkConfs(appConf, environmentConfig));

@@ -91,7 +91,8 @@ public class TaskWorkerMetricsTest {
     taskWorkerService = new TaskWorkerService(cConf, sConf, discoveryService, discoveryService,
                                               mockMetricsCollector,
                                               new CommonNettyHttpServiceFactory(cConf, mockMetricsCollector,
-                                                                                auditLogContexts -> {}, aeadCipher));
+                                                                                auditLogContexts -> {}, aeadCipher,
+                                                                                java.util.Collections.emptyMap()));
     taskWorkerStateFuture = TaskWorkerTestUtil.getServiceCompletionFuture(taskWorkerService);
     // start the service
     Services.startAndWait(taskWorkerService);

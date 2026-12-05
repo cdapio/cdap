@@ -49,6 +49,8 @@ public class RouterMain extends DaemonMain {
   private CConfiguration cConf;
   private ZKClientService zkClientService;
   private NettyRouter router;
+  @javax.annotation.Nullable
+  private io.cdap.cdap.security.auth.TokenManager tokenManager;
 
   /**
    * Entry point for the router.
@@ -94,6 +96,10 @@ public class RouterMain extends DaemonMain {
 
       Injector injector = createGuiceInjector(cConf);
       zkClientService = injector.getInstance(ZKClientService.class);
+      if (cConf.getBoolean(Constants.Security.ENABLED)
+          || SecurityUtil.isInternalAuthEnabled(cConf)) {
+        tokenManager = injector.getInstance(io.cdap.cdap.security.auth.TokenManager.class);
+      }
 
       // Get the Router
       router = injector.getInstance(NettyRouter.class);
@@ -116,6 +122,9 @@ public class RouterMain extends DaemonMain {
                 + "ZooKeeper quorum settings are correct in "
                 + "cdap-site.xml. Currently configured as: %s",
             zkClientService.getConnectString()));
+    if (tokenManager != null) {
+      io.cdap.cdap.common.service.Services.startAndWait(tokenManager);
+    }
     router.startAsync().awaitRunning();
     LOG.info("Router started.");
   }
@@ -123,7 +132,11 @@ public class RouterMain extends DaemonMain {
   @Override
   public void stop() {
     LOG.info("Stopping Router...");
-    Futures.getUnchecked(Services.chainStop(router, zkClientService));
+    if (tokenManager != null) {
+      Futures.getUnchecked(Services.chainStop(router, tokenManager, zkClientService));
+    } else {
+      Futures.getUnchecked(Services.chainStop(router, zkClientService));
+    }
     LOG.info("Router stopped.");
   }
 
@@ -142,7 +155,9 @@ public class RouterMain extends DaemonMain {
         CoreSecurityRuntimeModule.getDistributedModule(cConf),
         new ExternalAuthenticationModule(),
         new IOModule(),
-        new UserCredentialAeadEncryptionModule()
+        new UserCredentialAeadEncryptionModule(),
+        new io.cdap.cdap.security.guice.HttpServerSecurityModule(
+            io.cdap.cdap.security.guice.HttpServerSecurityModule.Profile.STRICT)
     );
   }
 }
