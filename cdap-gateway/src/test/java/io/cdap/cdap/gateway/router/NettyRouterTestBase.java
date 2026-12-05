@@ -36,7 +36,7 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.discovery.RandomEndpointStrategy;
 import io.cdap.cdap.common.discovery.ResolvingDiscoverable;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
+import io.cdap.cdap.common.encryption.DisabledCredentialCipherService;
 import io.cdap.cdap.common.http.AbstractBodyConsumer;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.security.auth.TokenValidator;
@@ -561,7 +561,7 @@ public abstract class NettyRouterTestBase {
         new RouterServiceLookup(cConfSpy1, discoveryService, new RouterPathLookup()),
         successValidator,
         new MockAccessTokenIdentityExtractor(successValidator), discoveryService,
-        new NoOpAeadCipher());
+        new DisabledCredentialCipherService());
     Services.startAndWait(router1);
 
     // Configure router with config-reloading time set to 0
@@ -573,7 +573,7 @@ public abstract class NettyRouterTestBase {
         new RouterServiceLookup(cConfSpy2, discoveryService, new RouterPathLookup()),
         successValidator,
         new MockAccessTokenIdentityExtractor(successValidator), discoveryService,
-        new NoOpAeadCipher());
+        new DisabledCredentialCipherService());
     Services.startAndWait(router2);
 
     // Wait sometime for cConf to reload
