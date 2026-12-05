@@ -17,6 +17,7 @@
 package io.cdap.cdap.security.auth;
 
 import com.google.common.util.concurrent.AbstractIdleService;
+import com.google.common.util.concurrent.Service;
 import com.google.inject.Inject;
 import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.service.Services;
@@ -33,6 +34,7 @@ public class AccessTokenValidator extends AbstractIdleService implements TokenVa
   private static final Logger LOG = LoggerFactory.getLogger(AccessTokenValidator.class);
   private final TokenManager tokenManager;
   private final Codec<AccessToken> accessTokenCodec;
+  private volatile boolean startedTokenManager;
 
   @Inject
   public AccessTokenValidator(TokenManager tokenManager, Codec<AccessToken> accessTokenCodec) {
@@ -43,35 +45,43 @@ public class AccessTokenValidator extends AbstractIdleService implements TokenVa
   @Override
   protected void startUp() throws Exception {
     LOG.info("Starting up AccessTokenValidator service");
-    Services.startAndWait(tokenManager);
+    if (tokenManager.state() == Service.State.NEW) {
+      Services.startAndWait(tokenManager);
+      startedTokenManager = true;
+    }
   }
 
   @Override
   protected void shutDown() throws Exception {
     LOG.info("Shutting down AccessTokenValidator service");
-    Services.stopAndWait(tokenManager);
+    if (startedTokenManager) {
+      Services.stopAndWait(tokenManager);
+      startedTokenManager = false;
+    }
   }
 
   @Override
   public TokenState validate(String token) {
-    AccessToken accessToken;
-    TokenState state = TokenState.VALID;
-    if (token == null) {
+    if (token == null || token.isEmpty()) {
       LOG.debug("Token is missing");
       return TokenState.MISSING;
     }
-    byte[] decodedToken = Base64.getDecoder().decode(token);
 
     try {
-      accessToken = accessTokenCodec.decode(decodedToken);
+      byte[] decodedToken = Base64.getDecoder().decode(token);
+      AccessToken accessToken = accessTokenCodec.decode(decodedToken);
       tokenManager.validateSecret(accessToken);
+      return TokenState.VALID;
+    } catch (IllegalArgumentException e) {
+      LOG.debug("Malformed Base64 access token: {}", e.getMessage());
+      return TokenState.INVALID;
     } catch (IOException ioe) {
-      state = TokenState.INVALID;
-      LOG.debug("Unknown Schema version for Access Token. {}", ioe);
+      LOG.debug("Unknown Schema version for Access Token: {}", ioe.getMessage());
+      return TokenState.INVALID;
     } catch (InvalidTokenException ite) {
-      state = ite.getReason();
-      LOG.debug("{} {}", state, ite);
+      LOG.debug("Access token validation failed with state {}: {}",
+          ite.getReason(), ite.getMessage());
+      return ite.getReason();
     }
-    return state;
   }
 }
