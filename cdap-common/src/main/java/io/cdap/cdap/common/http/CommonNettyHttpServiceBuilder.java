@@ -120,8 +120,7 @@ public class CommonNettyHttpServiceBuilder extends NettyHttpService.Builder {
     this.setExceptionHandler(new HttpExceptionHandler());
     this.configuredHooks = Collections.unmodifiableList(Arrays.asList(
         new MetricsReporterHook(cConf, metricsCollectionService, serviceName),
-        new AuditLogSetterHook(cConf, serviceName),
-        new EncryptionExemptionHook()));
+        new AuditLogSetterHook(cConf, serviceName)));
   }
 
   /**
@@ -232,8 +231,8 @@ public class CommonNettyHttpServiceBuilder extends NettyHttpService.Builder {
       credentialVerifier.validateBindAddress(configuredHost);
     }
 
-    boolean useResolvedAuth = resolvedHandlerAuthEnabled && securityEnabled
-        && credentialVerifier != null;
+    boolean useResolvedAuth = ((resolvedHandlerAuthEnabled && securityEnabled)
+        || internalAuthEnabled) && credentialVerifier != null;
 
     // Install mandatory pre-router RequestGuardChannelHandler and executor security handler.
     ChannelPipelineModifier securityModifier = pipelineModifier != null
@@ -251,6 +250,8 @@ public class CommonNettyHttpServiceBuilder extends NettyHttpService.Builder {
       RequestAuthenticator authenticator = new RequestAuthenticator(
           credentialVerifier, effectivePolicy, metricsCollectionService);
       finalHooks.add(new AuthenticationHandlerHook(authenticator));
+    } else {
+      finalHooks.add(new EncryptionExemptionHook());
     }
     if (configuredHooks != null) {
       for (HandlerHook hook : configuredHooks) {
@@ -296,7 +297,7 @@ public class CommonNettyHttpServiceBuilder extends NettyHttpService.Builder {
           pipeline.addBefore("router", RequestGuardChannelHandler.HANDLER_NAME,
               new RequestGuardChannelHandler(metricsCollectionService));
         }
-        if (!securityEnabled) {
+        if (!securityEnabled && !useResolvedAuth) {
           return;
         }
         ChannelHandlerContext dispatcherCtx = pipeline.context("dispatcher");
