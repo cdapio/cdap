@@ -42,6 +42,8 @@ import io.cdap.cdap.common.guice.RemoteAuthenticatorModules;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
 import io.cdap.cdap.data.dataset.SystemDatasetInstantiatorFactory;
 import io.cdap.cdap.data.runtime.StorageModule;
 import io.cdap.cdap.data.runtime.SystemDatasetRuntimeModule;
@@ -74,6 +76,8 @@ import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.authorization.AuthorizationTestModule;
+import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.impersonation.DefaultImpersonator;
 import io.cdap.cdap.security.impersonation.Impersonator;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
@@ -131,9 +135,8 @@ public class RemoteDatasetFrameworkTest extends AbstractDatasetFrameworkTest {
       new StorageModule(),
       new SystemDatasetRuntimeModule().getInMemoryModules(),
       new AuthorizationEnforcementModule().getInMemoryModules(),
-      new io.cdap.cdap.security.guice.CoreSecurityRuntimeModule().getInMemoryModules(),
-      new io.cdap.cdap.security.guice.HttpServerSecurityModule(
-          io.cdap.cdap.security.guice.HttpServerSecurityModule.Profile.STRICT),
+      new CoreSecurityRuntimeModule().getInMemoryModules(),
+      new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
       new AuthenticationContextModules().getMasterModule(),
       new TransactionInMemoryModule(),
       new AbstractModule() {
@@ -175,11 +178,13 @@ public class RemoteDatasetFrameworkTest extends AbstractDatasetFrameworkTest {
 
     DatasetAdminService datasetAdminService =
       new DatasetAdminService(framework, cConf, datasetInstantiatorFactory, impersonator, systemModules);
+    InternalCallAuthorizer internalCallAuthorizer =
+      injector.getInstance(InternalCallAuthorizer.class);
     ImmutableSet<HttpHandler> handlers =
-      ImmutableSet.of(new DatasetAdminOpHTTPHandler(datasetAdminService));
+      ImmutableSet.of(new DatasetAdminOpHTTPHandler(datasetAdminService, internalCallAuthorizer));
     opExecutorService = new DatasetOpExecutorService(cConf, SConfiguration.create(),
                                                      discoveryService, commonNettyHttpServiceFactory,
-                                                     io.cdap.cdap.common.security.auth.ChannelAuthenticationMode.STRICT,
+                                                     ChannelAuthenticationMode.STRICT,
                                                      handlers);
     opExecutorService.startAsync().awaitRunning();
 
@@ -204,9 +209,9 @@ public class RemoteDatasetFrameworkTest extends AbstractDatasetFrameworkTest {
 
     service = new DatasetService(cConf, SConfiguration.create(),
                                  discoveryService, discoveryServiceClient, commonNettyHttpServiceFactory,
-                                 io.cdap.cdap.common.security.auth.ChannelAuthenticationMode.STRICT,
+                                 ChannelAuthenticationMode.STRICT,
                                  new HashSet<>(),
-                                 typeService, instanceService);
+                                 typeService, instanceService, internalCallAuthorizer, accessEnforcer);
     // Start dataset service, wait for it to be discoverable
     service.startAsync().awaitRunning();
     EndpointStrategy endpointStrategy = new RandomEndpointStrategy(

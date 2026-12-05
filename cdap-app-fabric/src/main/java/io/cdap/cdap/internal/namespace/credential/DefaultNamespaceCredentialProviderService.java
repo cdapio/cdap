@@ -24,6 +24,7 @@ import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.namespace.NamespaceAdmin;
+import io.cdap.cdap.common.security.auth.InternalSystemContextRunner;
 import io.cdap.cdap.internal.credential.CredentialProfileManager;
 import io.cdap.cdap.master.environment.MasterEnvironments;
 import io.cdap.cdap.master.spi.environment.MasterEnvironment;
@@ -39,11 +40,11 @@ import io.cdap.cdap.proto.credential.ProvisionedCredential;
 import io.cdap.cdap.proto.id.CredentialProfileId;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.security.NamespacePermission;
-import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authorization.ContextAccessEnforcer;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Default implementation for {@link NamespaceCredentialProviderService} used in AppFabric.
@@ -52,22 +53,26 @@ public class DefaultNamespaceCredentialProviderService extends AbstractIdleServi
     implements NamespaceCredentialProviderService {
 
   private static final String CREDENTIAL_PROVIDER_NAME = "gcp-wi-credential-provider";
+  private static final String SYSTEM_INTERNAL_PRINCIPAL = "system";
   private final CredentialProvider credentialProvider;
   private final NamespaceAdmin namespaceAdmin;
   private final ContextAccessEnforcer contextAccessEnforcer;
   private final CredentialProfileManager credentialProfileManager;
+  private final InternalSystemContextRunner systemContextRunner;
   private final CConfiguration cConf;
 
 
   @Inject
   DefaultNamespaceCredentialProviderService(CConfiguration cConf,
       CredentialProvider credentialProvider, ContextAccessEnforcer contextAccessEnforcer,
-      NamespaceAdmin namespaceAdmin, CredentialProfileManager credentialProfileManager) {
+      NamespaceAdmin namespaceAdmin, CredentialProfileManager credentialProfileManager,
+      InternalSystemContextRunner systemContextRunner) {
     this.cConf = cConf;
     this.credentialProvider = credentialProvider;
     this.contextAccessEnforcer = contextAccessEnforcer;
     this.namespaceAdmin = namespaceAdmin;
     this.credentialProfileManager = credentialProfileManager;
+    this.systemContextRunner = Objects.requireNonNull(systemContextRunner, "systemContextRunner");
   }
 
   /**
@@ -95,10 +100,17 @@ public class DefaultNamespaceCredentialProviderService extends AbstractIdleServi
     }
     String identityName =
         GcpWorkloadIdentityUtil.getWorkloadIdentityName(namespaceId);
-    switchToInternalUser();
-    return credentialProvider.provision(NamespaceId.SYSTEM.getNamespace(), identityName,
-        new CredentialProvisionContext(
-            GcpWorkloadIdentityUtil.createProvisionPropertiesMap(scopes, namespaceMeta)));
+    CredentialProvisionContext provisionContext = new CredentialProvisionContext(
+        GcpWorkloadIdentityUtil.createProvisionPropertiesMap(scopes, namespaceMeta));
+    try {
+      return systemContextRunner.runAsSystem(SYSTEM_INTERNAL_PRINCIPAL,
+          () -> credentialProvider.provision(NamespaceId.SYSTEM.getNamespace(), identityName,
+              provisionContext));
+    } catch (CredentialProvisioningException | IOException | NotFoundException e) {
+      throw e;
+    } catch (Exception e) {
+      throw new CredentialProvisioningException("Failed to provision namespace credential", e);
+    }
   }
 
   @Override
@@ -114,20 +126,23 @@ public class DefaultNamespaceCredentialProviderService extends AbstractIdleServi
     CredentialIdentity credentialIdentity = new CredentialIdentity(
         NamespaceId.SYSTEM.getNamespace(), GcpWorkloadIdentityUtil.SYSTEM_PROFILE_NAME,
         namespaceMeta.getIdentity(), serviceAccount);
+    CredentialProvisionContext provisionContext = new CredentialProvisionContext(
+        GcpWorkloadIdentityUtil.createProvisionPropertiesMap(null, namespaceMeta));
     try {
-      credentialProvider
-          .validateIdentity(NamespaceId.SYSTEM.getNamespace(), credentialIdentity,
-              new CredentialProvisionContext(
-                  GcpWorkloadIdentityUtil.createProvisionPropertiesMap(null, namespaceMeta)));
+      systemContextRunner.runAsSystem(SYSTEM_INTERNAL_PRINCIPAL, () -> {
+        credentialProvider.validateIdentity(NamespaceId.SYSTEM.getNamespace(), credentialIdentity,
+            provisionContext);
+        return null;
+      });
     } catch (NotFoundException e) {
       // This should never happen.
       throw new IdentityValidationException("Could not find GCP workload identity provider profile",
           e);
+    } catch (IdentityValidationException | IOException e) {
+      throw e;
+    } catch (Exception e) {
+      throw new IdentityValidationException("Failed to validate GCP workload identity", e);
     }
-  }
-
-  private void switchToInternalUser() {
-    SecurityRequestContext.reset();
   }
 
   /**

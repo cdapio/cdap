@@ -49,6 +49,8 @@ import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.namespace.NamespaceAdmin;
 import io.cdap.cdap.common.namespace.NamespacePathLocator;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
 import io.cdap.cdap.common.utils.DirUtils;
 import io.cdap.cdap.data.dataset.SystemDatasetInstantiatorFactory;
 import io.cdap.cdap.data.runtime.StorageModule;
@@ -235,15 +237,17 @@ public abstract class DatasetServiceTestBase {
     Impersonator impersonator = new DefaultImpersonator(cConf, null);
     DatasetAdminService datasetAdminService =
       new DatasetAdminService(dsFramework, cConf, datasetInstantiatorFactory, impersonator, defaultModules);
+    InternalCallAuthorizer internalCallAuthorizer =
+      injector.getInstance(InternalCallAuthorizer.class);
     ImmutableSet<HttpHandler> handlers =
-      ImmutableSet.<HttpHandler>of(new DatasetAdminOpHTTPHandler(datasetAdminService));
+      ImmutableSet.<HttpHandler>of(new DatasetAdminOpHTTPHandler(datasetAdminService, internalCallAuthorizer));
     CommonNettyHttpServiceFactory commonNettyHttpServiceFactory =
       injector.getInstance(CommonNettyHttpServiceFactory.class);
     DiscoveryService discoveryService = injector.getInstance(DiscoveryService.class);
 
     opExecutorService = new DatasetOpExecutorService(cConf, SConfiguration.create(),
                                                      discoveryService, commonNettyHttpServiceFactory,
-                                                     io.cdap.cdap.common.security.auth.ChannelAuthenticationMode.STRICT,
+                                                     ChannelAuthenticationMode.STRICT,
                                                      handlers);
     opExecutorService.startAsync().awaitRunning();
 
@@ -285,8 +289,9 @@ public abstract class DatasetServiceTestBase {
 
     service = new DatasetService(cConf, SConfiguration.create(),
                                  discoveryService, discoveryServiceClient, commonNettyHttpServiceFactory,
-                                 io.cdap.cdap.common.security.auth.ChannelAuthenticationMode.STRICT,
-                                 new HashSet<>(), typeService, instanceService);
+                                 ChannelAuthenticationMode.STRICT,
+                                 new HashSet<>(), typeService, instanceService,
+                                 internalCallAuthorizer, authEnforcer);
 
     // Start dataset service, wait for it to be discoverable
     service.startAsync().awaitRunning();

@@ -16,7 +16,11 @@
 
 package io.cdap.cdap.logging.logbuffer.handler;
 
+import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.io.ByteBuffers;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
+import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
 import io.cdap.cdap.logging.logbuffer.ConcurrentLogBufferWriter;
 import io.cdap.cdap.logging.logbuffer.LogBufferRequest;
 import io.cdap.http.AbstractHttpHandler;
@@ -28,7 +32,10 @@ import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Objects;
+import java.util.Set;
 import java.util.stream.Collectors;
 import javax.ws.rs.POST;
 import javax.ws.rs.Path;
@@ -45,16 +52,45 @@ import org.apache.avro.io.DecoderFactory;
 @Path("/v1/logs")
 public class LogBufferHandler extends AbstractHttpHandler {
 
-  private final ConcurrentLogBufferWriter writer;
+  private static final Set<CallerTrustTier> ALLOWED_TIERS = EnumSet.of(
+      CallerTrustTier.SYSTEM,
+      CallerTrustTier.RUNTIME,
+      CallerTrustTier.TASK_WORKER,
+      CallerTrustTier.PREVIEW_RUNNER);
 
-  public LogBufferHandler(ConcurrentLogBufferWriter writer) {
-    this.writer = writer;
+  private final ConcurrentLogBufferWriter writer;
+  private final InternalCallAuthorizer internalCallAuthorizer;
+  private final int numPartitions;
+
+  /**
+   * Constructs a {@link LogBufferHandler}.
+   *
+   * @param writer concurrent log buffer writer
+   * @param internalCallAuthorizer authorizer restricting callers to service/worker/runtime tiers
+   * @param numPartitions configured upper bound (exclusive) for valid partition IDs
+   */
+  public LogBufferHandler(ConcurrentLogBufferWriter writer,
+      InternalCallAuthorizer internalCallAuthorizer, int numPartitions) {
+    this.writer = Objects.requireNonNull(writer, "writer");
+    this.internalCallAuthorizer = Objects.requireNonNull(internalCallAuthorizer,
+        "internalCallAuthorizer");
+    this.numPartitions = numPartitions;
   }
 
+  /**
+   * Publishes serialized log events to the specified partition.
+   */
   @POST
   @Path("/partitions/{partition-id}/publish")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.RUNTIME,
+          CallerTrustTier.TASK_WORKER, CallerTrustTier.PREVIEW_RUNNER})
   public void publish(FullHttpRequest request, HttpResponder responder,
       @PathParam("partition-id") int partitionId) throws Exception {
+    internalCallAuthorizer.requireTier(ALLOWED_TIERS);
+    if (partitionId < 0 || partitionId >= numPartitions) {
+      throw new BadRequestException("Invalid partition id: " + partitionId);
+    }
     LogBufferRequest bufferRequest = createLogBufferRequest(request, partitionId);
     writer.process(bufferRequest);
     responder.sendStatus(HttpResponseStatus.OK);

@@ -28,6 +28,7 @@ import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.conf.Constants.Gateway;
 import io.cdap.cdap.common.conf.Constants.Metrics.WorkloadIdentity;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
+import io.cdap.cdap.common.security.auth.InternalSystemContextRunner;
 import io.cdap.cdap.internal.credential.CredentialIdentityManager;
 import io.cdap.cdap.internal.namespace.credential.GcpWorkloadIdentityUtil;
 import io.cdap.cdap.proto.NamespaceMeta;
@@ -38,7 +39,6 @@ import io.cdap.cdap.proto.credential.NamespaceWorkloadIdentity;
 import io.cdap.cdap.proto.id.CredentialIdentityId;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.security.NamespacePermission;
-import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authorization.ContextAccessEnforcer;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.http.AbstractHttpHandler;
@@ -53,7 +53,7 @@ import java.io.InputStreamReader;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
-import java.util.Optional;
+import java.util.Objects;
 import javax.ws.rs.DELETE;
 import javax.ws.rs.GET;
 import javax.ws.rs.POST;
@@ -69,24 +69,28 @@ import javax.ws.rs.PathParam;
 public class GcpWorkloadIdentityHttpHandler extends AbstractHttpHandler {
 
   private static final Gson GSON = new Gson();
+  private static final String SYSTEM_INTERNAL_PRINCIPAL = "system";
 
   private final ContextAccessEnforcer accessEnforcer;
   private final NamespaceQueryAdmin namespaceQueryAdmin;
   private final CredentialIdentityManager credentialIdentityManager;
   private final NamespaceCredentialProvider credentialProvider;
   private final MetricsCollectionService metricsCollectionService;
+  private final InternalSystemContextRunner systemContextRunner;
 
   @Inject
   GcpWorkloadIdentityHttpHandler(ContextAccessEnforcer accessEnforcer,
       NamespaceQueryAdmin namespaceQueryAdmin,
       CredentialIdentityManager credentialIdentityManager,
       NamespaceCredentialProvider credentialProvider,
-      MetricsCollectionService metricsCollectionService) {
+      MetricsCollectionService metricsCollectionService,
+      InternalSystemContextRunner systemContextRunner) {
     this.accessEnforcer = accessEnforcer;
     this.namespaceQueryAdmin = namespaceQueryAdmin;
     this.credentialIdentityManager = credentialIdentityManager;
     this.credentialProvider = credentialProvider;
     this.metricsCollectionService = metricsCollectionService;
+    this.systemContextRunner = Objects.requireNonNull(systemContextRunner, "systemContextRunner");
   }
 
   /**
@@ -105,10 +109,12 @@ public class GcpWorkloadIdentityHttpHandler extends AbstractHttpHandler {
     accessEnforcer.enforce(new NamespaceId(namespace), NamespacePermission.PROVISION_CREDENTIAL);
     NamespaceWorkloadIdentity namespaceWorkloadIdentity =
         deserializeRequestContent(request, NamespaceWorkloadIdentity.class);
-    switchToInternalUser();
     try {
-      credentialProvider
-          .validateIdentity(namespace, namespaceWorkloadIdentity.getServiceAccount());
+      systemContextRunner.runAsSystem(SYSTEM_INTERNAL_PRINCIPAL, () -> {
+        credentialProvider
+            .validateIdentity(namespace, namespaceWorkloadIdentity.getServiceAccount());
+        return null;
+      });
     } catch (IdentityValidationException e) {
       throw new BadRequestException(String.format("Identity validation failed with error: %s",
           e.getCause() == null ? e.getMessage() : e.getCause().getMessage()), e);
@@ -134,13 +140,11 @@ public class GcpWorkloadIdentityHttpHandler extends AbstractHttpHandler {
     CredentialIdentityId credentialIdentityId = createIdentityIdOrPropagate(
         NamespaceId.SYSTEM.getNamespace(),
         GcpWorkloadIdentityUtil.getWorkloadIdentityName(namespaceMeta.getNamespaceId()));
-    switchToInternalUser();
-    Optional<CredentialIdentity> identity = credentialIdentityManager.get(credentialIdentityId);
-    if (!identity.isPresent()) {
-      throw new NotFoundException("Namespace identity not found.");
-    }
+    CredentialIdentity identity = systemContextRunner.runAsSystem(
+        SYSTEM_INTERNAL_PRINCIPAL, () -> credentialIdentityManager.get(credentialIdentityId))
+        .orElseThrow(() -> new NotFoundException("Namespace identity not found."));
     NamespaceWorkloadIdentity workloadIdentity =
-        new NamespaceWorkloadIdentity(identity.get().getSecureValue());
+        new NamespaceWorkloadIdentity(identity.getSecureValue());
     responder.sendJson(HttpResponseStatus.OK, GSON.toJson(workloadIdentity));
   }
 
@@ -166,16 +170,19 @@ public class GcpWorkloadIdentityHttpHandler extends AbstractHttpHandler {
     CredentialIdentityId credentialIdentityId = createIdentityIdOrPropagate(
         NamespaceId.SYSTEM.getNamespace(),
         GcpWorkloadIdentityUtil.getWorkloadIdentityName(namespaceMeta.getNamespaceId()));
-    switchToInternalUser();
-    Optional<CredentialIdentity> identity = credentialIdentityManager.get(credentialIdentityId);
     CredentialIdentity credentialIdentity = new CredentialIdentity(
         NamespaceId.SYSTEM.getNamespace(), GcpWorkloadIdentityUtil.SYSTEM_PROFILE_NAME,
         namespaceMeta.getIdentity(), namespaceWorkloadIdentity.getServiceAccount());
-    if (identity.isPresent()) {
-      credentialIdentityManager.update(credentialIdentityId, credentialIdentity);
-    } else {
-      credentialIdentityManager.create(credentialIdentityId, credentialIdentity);
-    }
+    systemContextRunner.runAsSystem(SYSTEM_INTERNAL_PRINCIPAL, () -> {
+      CredentialIdentity existing = credentialIdentityManager.get(credentialIdentityId)
+          .orElse(null);
+      if (existing != null) {
+        credentialIdentityManager.update(credentialIdentityId, credentialIdentity);
+      } else {
+        credentialIdentityManager.create(credentialIdentityId, credentialIdentity);
+      }
+      return null;
+    });
     responder.sendStatus(HttpResponseStatus.OK);
     emitNamespaceWorkloadIdentityCountMetric();
   }
@@ -199,8 +206,10 @@ public class GcpWorkloadIdentityHttpHandler extends AbstractHttpHandler {
     CredentialIdentityId credentialIdentityId = createIdentityIdOrPropagate(
         NamespaceId.SYSTEM.getNamespace(),
         GcpWorkloadIdentityUtil.getWorkloadIdentityName(namespaceMeta.getNamespaceId()));
-    switchToInternalUser();
-    credentialIdentityManager.delete(credentialIdentityId);
+    systemContextRunner.runAsSystem(SYSTEM_INTERNAL_PRINCIPAL, () -> {
+      credentialIdentityManager.delete(credentialIdentityId);
+      return null;
+    });
     responder.sendStatus(HttpResponseStatus.OK);
     emitNamespaceWorkloadIdentityCountMetric();
   }
@@ -219,10 +228,6 @@ public class GcpWorkloadIdentityHttpHandler extends AbstractHttpHandler {
       throw new IOException(String.format("Failed to get namespace '%s' metadata",
           namespace), e);
     }
-  }
-
-  private void switchToInternalUser() {
-    SecurityRequestContext.resetUserDetails();
   }
 
   private CredentialIdentityId createIdentityIdOrPropagate(String namespace, String name)

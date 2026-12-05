@@ -26,6 +26,7 @@ import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
+import io.cdap.cdap.common.http.DefaultCallerIdentityAccessor;
 import io.cdap.cdap.common.id.Id;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.namespace.NamespaceAdmin;
@@ -36,6 +37,8 @@ import io.cdap.cdap.internal.app.services.http.AppFabricTestBase;
 import io.cdap.cdap.proto.NamespaceMeta;
 import io.cdap.cdap.proto.artifact.AppRequest;
 import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.security.auth.context.AuthenticationTestContext;
+import io.cdap.cdap.security.spi.authorization.NoOpAccessController;
 import io.cdap.common.http.HttpMethod;
 import io.cdap.common.http.HttpRequest;
 import io.cdap.common.http.HttpRequests;
@@ -114,7 +117,10 @@ public class AppStateHandlerTest extends AppFabricTestBase {
     NettyHttpService service = new CommonNettyHttpServiceBuilder(CConfiguration.create(), getClass().getSimpleName(),
                                                                  new NoOpMetricsCollectionService(), true,
                                                                  auditLogContexts -> {}, new NoOpAeadCipher())
-      .setHttpHandlers(new AppStateHandler(applicationLifecycleService, namespaceAdmin))
+      .setHttpHandlers(new AppStateHandler(applicationLifecycleService, namespaceAdmin,
+          new NoOpAccessController(),
+          new AuthenticationTestContext(),
+          new DefaultCallerIdentityAccessor()))
       .build();
     service.start();
     config = ClientConfig.builder()
