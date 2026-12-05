@@ -145,6 +145,9 @@ public class DatasetOpExecutorServiceTest {
         new NamespaceAdminTestModule(),
         new AuthenticationContextModules().getMasterModule(),
         new AuthorizationTestModule(),
+        new io.cdap.cdap.security.guice.CoreSecurityRuntimeModule().getInMemoryModules(),
+        new io.cdap.cdap.security.guice.HttpServerSecurityModule(
+            io.cdap.cdap.security.guice.HttpServerSecurityModule.Profile.STRICT),
         new AuthorizationEnforcementModule().getInMemoryModules(),
         new AbstractModule() {
           @Override

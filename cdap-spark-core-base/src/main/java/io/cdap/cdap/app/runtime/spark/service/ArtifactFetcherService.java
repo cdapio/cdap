@@ -19,13 +19,17 @@ package io.cdap.cdap.app.runtime.spark.service;
 import com.google.common.util.concurrent.AbstractIdleService;
 import io.cdap.cdap.app.runtime.spark.Constant;
 import io.cdap.cdap.common.conf.CConfiguration;
+import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.CredentialVerifier;
+import io.cdap.cdap.common.security.auth.PerRunTokenVerifier;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
 import io.cdap.http.NettyHttpService;
+import java.util.concurrent.TimeUnit;
 import org.apache.twill.filesystem.Location;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-
-import java.util.concurrent.TimeUnit;
 
 /**
  * Launches an HTTP server for fetching artifacts.
@@ -36,9 +40,22 @@ public class ArtifactFetcherService extends AbstractIdleService {
 
   private final NettyHttpService httpService;
 
+  /**
+   * Creates an {@link ArtifactFetcherService} protected by per-submission runtime token
+   * authentication.
+   *
+   * @param cConf cluster configuration
+   * @param bundleLocation location of the artifact bundle
+   * @param commonNettyHttpServiceFactory HTTP service factory
+   */
   public ArtifactFetcherService(CConfiguration cConf, Location bundleLocation,
                                 CommonNettyHttpServiceFactory commonNettyHttpServiceFactory) {
-    httpService = commonNettyHttpServiceFactory.builder("artifact.fetcher")
+    String sparkToken = cConf.get(Constants.Security.Authentication.SPARK_RUNTIME_TOKEN);
+    CredentialVerifier verifier = (sparkToken != null && !sparkToken.trim().isEmpty())
+        ? new PerRunTokenVerifier(sparkToken) : null;
+    httpService = commonNettyHttpServiceFactory.builder("artifact.fetcher",
+            ChannelAuthenticationMode.PER_RUN_TOKEN,
+            new ServiceEndpointAuthPolicy(), verifier)
       .setHttpHandlers(
         new ArtifactFetcherHttpHandler(bundleLocation)
       )

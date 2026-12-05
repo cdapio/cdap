@@ -26,9 +26,13 @@ import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
+<<<<<<< HEAD
 import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.security.auth.AccessToken;
 import io.cdap.cdap.security.auth.TokenManager;
+=======
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+>>>>>>> cb0a5997846 (Wire 3-stage Netty security pipeline, mandatory ChannelAuthenticationMode, and Spark per-run tokens)
 import io.cdap.cdap.security.spi.authenticator.RemoteAuthenticator;
 import io.cdap.http.HttpHandler;
 import io.cdap.http.NettyHttpService;
@@ -86,7 +90,8 @@ public class ArtifactLocalizerService extends AbstractIdleService {
           injector.getInstance(Key.get(new TypeLiteral<Codec<AccessToken>>() { }));
       handlers.add(new TaskWorkerClientAuthHttpHandler(cConf, tokenManager, accessTokenCodec));
     }
-    this.httpService = commonNettyHttpServiceFactory.builder(Constants.Service.TASK_WORKER, false)
+    this.httpService = commonNettyHttpServiceFactory.builder(Constants.Service.TASK_WORKER,
+            ChannelAuthenticationMode.LOOPBACK_LOCAL)
         .setHost(InetAddress.getLoopbackAddress().getHostName())
         .setPort(cConf.getInt(Constants.ArtifactLocalizer.PORT))
         .setBossThreadPoolSize(cConf.getInt(Constants.ArtifactLocalizer.BOSS_THREADS))

@@ -21,6 +21,10 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.Service;
 import io.cdap.cdap.api.workflow.Value;
 import io.cdap.cdap.common.app.RunIds;
+import io.cdap.cdap.common.conf.CConfiguration;
+import io.cdap.cdap.common.encryption.NoOpAeadCipher;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
+import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.utils.Tasks;
 import io.cdap.cdap.internal.app.runtime.workflow.BasicWorkflowToken;
@@ -49,6 +53,7 @@ import org.junit.rules.TemporaryFolder;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.net.InetAddress;
+import java.util.Collections;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -64,6 +69,7 @@ public class SparkExecutionServiceTest {
 
   private static LocationFactory locationFactory;
   private static MiniDFSCluster dfsCluster;
+  private static CommonNettyHttpServiceFactory httpServiceFactory;
 
   @BeforeClass
   public static void init() throws IOException {
@@ -72,6 +78,9 @@ public class SparkExecutionServiceTest {
     dfsCluster = new MiniDFSCluster.Builder(hConf).numDataNodes(1).build();
     dfsCluster.waitClusterUp();
     locationFactory = new FileContextLocationFactory(dfsCluster.getFileSystem().getConf());
+    httpServiceFactory = new CommonNettyHttpServiceFactory(CConfiguration.create(),
+        new NoOpMetricsCollectionService(), auditLogContexts -> { }, new NoOpAeadCipher(),
+        Collections.emptyMap());
   }
 
   @AfterClass
@@ -86,7 +95,7 @@ public class SparkExecutionServiceTest {
     // Start a service that no token is supported
     SparkExecutionService service = new SparkExecutionService(locationFactory,
                                                               InetAddress.getLoopbackAddress().getCanonicalHostName(),
-                                                              programRunId, null);
+                                                              programRunId, null, httpServiceFactory, null);
     Services.startAndWait(service);
     try {
       SparkExecutionClient client = new SparkExecutionClient(service.getBaseURI(), programRunId);
@@ -111,7 +120,7 @@ public class SparkExecutionServiceTest {
     // Start a service that no token is supported
     SparkExecutionService service = new SparkExecutionService(locationFactory,
                                                               InetAddress.getLoopbackAddress().getCanonicalHostName(),
-                                                              programRunId, null);
+                                                              programRunId, null, httpServiceFactory, null);
     Services.startAndWait(service);
     try {
       final SparkExecutionClient client = new SparkExecutionClient(service.getBaseURI(), programRunId);
@@ -153,7 +162,7 @@ public class SparkExecutionServiceTest {
     token.setCurrentNode("spark");
     SparkExecutionService service = new SparkExecutionService(locationFactory,
                                                               InetAddress.getLoopbackAddress().getCanonicalHostName(),
-                                                              programRunId, token);
+                                                              programRunId, token, httpServiceFactory, null);
     Services.startAndWait(service);
     try {
       SparkExecutionClient client = new SparkExecutionClient(service.getBaseURI(), programRunId);
@@ -199,7 +208,7 @@ public class SparkExecutionServiceTest {
     // Start a service that doesn't support workflow token
     SparkExecutionService service = new SparkExecutionService(locationFactory,
                                                               InetAddress.getLoopbackAddress().getCanonicalHostName(),
-                                                              programRunId, null);
+                                                              programRunId, null, httpServiceFactory, null);
     Services.startAndWait(service);
     try {
       SparkExecutionClient client = new SparkExecutionClient(service.getBaseURI(), programRunId);

@@ -17,6 +17,10 @@
 package io.cdap.cdap.app.runtime.spark;
 
 import com.google.common.collect.ImmutableSet;
+import io.cdap.cdap.common.conf.CConfiguration;
+import io.cdap.cdap.common.encryption.NoOpAeadCipher;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
+import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.service.Services;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.tephra.Transaction;
@@ -64,6 +68,7 @@ public class SparkTransactionHandlerTest {
   private static SparkTransactionHandler sparkTxHandler;
   private static SparkDriverHttpService httpService;
   private static SparkTransactionClient sparkTxClient;
+  private static CommonNettyHttpServiceFactory httpServiceFactory;
 
   @BeforeClass
   public static void init() throws UnknownHostException {
@@ -72,9 +77,12 @@ public class SparkTransactionHandlerTest {
 
     txClient = new InMemoryTxSystemClient(txManager);
 
+    httpServiceFactory = new CommonNettyHttpServiceFactory(CConfiguration.create(),
+        new NoOpMetricsCollectionService(), auditLogContexts -> { }, new NoOpAeadCipher(),
+        Collections.emptyMap());
     sparkTxHandler = new SparkTransactionHandler(txClient);
     httpService = new SparkDriverHttpService("test", InetAddress.getLoopbackAddress().getCanonicalHostName(),
-                                             sparkTxHandler);
+                                             httpServiceFactory, null, sparkTxHandler);
     Services.startAndWait(httpService);
 
     sparkTxClient = new SparkTransactionClient(httpService.getBaseURI());
@@ -181,7 +189,7 @@ public class SparkTransactionHandlerTest {
     try {
       SparkTransactionHandler txHandler = new SparkTransactionHandler(new InMemoryTxSystemClient(txManager));
       SparkDriverHttpService httpService = new SparkDriverHttpService(
-        "test", InetAddress.getLoopbackAddress().getCanonicalHostName(), txHandler);
+        "test", InetAddress.getLoopbackAddress().getCanonicalHostName(), httpServiceFactory, null, txHandler);
       Services.startAndWait(httpService);
       try {
         // Start a job

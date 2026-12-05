@@ -20,6 +20,7 @@ import io.cdap.cdap.api.data.batch.Split
 import io.cdap.cdap.api.dataset.Dataset
 import io.cdap.cdap.app.runtime.spark.SparkRuntimeContextProvider
 import io.cdap.cdap.app.runtime.spark.SparkTransactionClient
+import io.cdap.cdap.common.conf.Constants
 import io.cdap.cdap.data2.metadata.lineage.AccessType
 import org.apache.spark.Partition
 import org.apache.spark.SparkContext
@@ -53,9 +54,14 @@ abstract class DatumScannerBasedRDD[R: ClassTag](@(transient @param) sc: SparkCo
 
   final override def compute(partition: Partition, context: TaskContext): Iterator[R] = {
     val split = partition.asInstanceOf[SplitPartition].split
-    val sparkTxClient = new SparkTransactionClient(txServiceBaseURI.value)
+    val runtimeCtx = SparkRuntimeContextProvider.get()
+    val txToken = Option(runtimeCtx.getCConfiguration.get(Constants.Security.Authentication.SPARK_RUNTIME_TOKEN))
+      .filter(_.nonEmpty)
+      .orElse(Option(System.getenv("CDAP_SPARK_RUNTIME_TOKEN")))
+      .orNull
+    val sparkTxClient = new SparkTransactionClient(txServiceBaseURI.value, txToken)
 
-    val datasetCache = SparkRuntimeContextProvider.get().getDatasetCache
+    val datasetCache = runtimeCtx.getDatasetCache
     val dataset: Dataset = datasetCache.getDataset(namespace, datasetName, arguments, true, AccessType.READ)
 
     try {

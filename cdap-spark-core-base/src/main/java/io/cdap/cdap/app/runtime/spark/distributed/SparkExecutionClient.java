@@ -23,6 +23,7 @@ import com.google.common.io.ByteStreams;
 import com.google.common.reflect.TypeToken;
 import com.google.gson.Gson;
 import io.cdap.cdap.common.BadRequestException;
+import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.internal.app.runtime.workflow.BasicWorkflowToken;
 import io.cdap.cdap.proto.id.ProgramRunId;
 import org.apache.twill.filesystem.Location;
@@ -49,10 +50,25 @@ public class SparkExecutionClient {
 
   private final URI executionServiceBaseURI;
   private final ProgramRunId programRunId;
+  @Nullable
+  private final String runtimeToken;
 
   public SparkExecutionClient(URI executionServiceBaseURI, ProgramRunId programRunId) {
+    this(executionServiceBaseURI, programRunId, System.getenv("CDAP_SPARK_RUNTIME_TOKEN"));
+  }
+
+  /**
+   * Creates a {@link SparkExecutionClient} attaching the per-submission runtime token when present.
+   *
+   * @param executionServiceBaseURI execution service base URI
+   * @param programRunId Spark program run ID
+   * @param runtimeToken optional per-submission shared secret
+   */
+  public SparkExecutionClient(URI executionServiceBaseURI, ProgramRunId programRunId,
+      @Nullable String runtimeToken) {
     this.executionServiceBaseURI = executionServiceBaseURI;
     this.programRunId = programRunId;
+    this.runtimeToken = runtimeToken;
   }
 
   /**
@@ -123,6 +139,9 @@ public class SparkExecutionClient {
     URL url = executionServiceBaseURI.resolve(
       String.format("/v1/spark/%s/runs/%s/%s", programName, runId, action)).toURL();
     HttpURLConnection urlConn = (HttpURLConnection) url.openConnection();
+    if (runtimeToken != null && !runtimeToken.isEmpty()) {
+      urlConn.setRequestProperty(Constants.Security.Headers.RUNTIME_TOKEN, runtimeToken);
+    }
     urlConn.setDoOutput(true);
     return urlConn;
   }

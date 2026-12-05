@@ -131,6 +131,9 @@ public class RemoteDatasetFrameworkTest extends AbstractDatasetFrameworkTest {
       new StorageModule(),
       new SystemDatasetRuntimeModule().getInMemoryModules(),
       new AuthorizationEnforcementModule().getInMemoryModules(),
+      new io.cdap.cdap.security.guice.CoreSecurityRuntimeModule().getInMemoryModules(),
+      new io.cdap.cdap.security.guice.HttpServerSecurityModule(
+          io.cdap.cdap.security.guice.HttpServerSecurityModule.Profile.STRICT),
       new AuthenticationContextModules().getMasterModule(),
       new TransactionInMemoryModule(),
       new AbstractModule() {
@@ -175,7 +178,9 @@ public class RemoteDatasetFrameworkTest extends AbstractDatasetFrameworkTest {
     ImmutableSet<HttpHandler> handlers =
       ImmutableSet.of(new DatasetAdminOpHTTPHandler(datasetAdminService));
     opExecutorService = new DatasetOpExecutorService(cConf, SConfiguration.create(),
-                                                     discoveryService, commonNettyHttpServiceFactory, handlers);
+                                                     discoveryService, commonNettyHttpServiceFactory,
+                                                     io.cdap.cdap.common.security.auth.ChannelAuthenticationMode.STRICT,
+                                                     handlers);
     opExecutorService.startAsync().awaitRunning();
 
     AccessEnforcer accessEnforcer = injector.getInstance(AccessEnforcer.class);
@@ -199,6 +204,7 @@ public class RemoteDatasetFrameworkTest extends AbstractDatasetFrameworkTest {
 
     service = new DatasetService(cConf, SConfiguration.create(),
                                  discoveryService, discoveryServiceClient, commonNettyHttpServiceFactory,
+                                 io.cdap.cdap.common.security.auth.ChannelAuthenticationMode.STRICT,
                                  new HashSet<>(),
                                  typeService, instanceService);
     // Start dataset service, wait for it to be discoverable

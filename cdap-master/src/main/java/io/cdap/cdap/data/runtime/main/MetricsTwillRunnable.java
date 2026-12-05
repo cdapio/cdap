@@ -97,6 +97,9 @@ public class MetricsTwillRunnable extends AbstractMasterTwillRunnable {
 
   @Override
   public void addServices(List<? super Service> services) {
+    if (io.cdap.cdap.security.impersonation.SecurityUtil.isInternalAuthEnabled(getCConfiguration())) {
+      services.add(injector.getInstance(io.cdap.cdap.security.auth.TokenManager.class));
+    }
     services.add(injector.getInstance(LogQueryService.class));
     services.add(injector.getInstance(MetricsQueryService.class));
   }
@@ -127,9 +130,12 @@ public class MetricsTwillRunnable extends AbstractMasterTwillRunnable {
         new MetricsStoreModule(),
         new AuditModule(),
         new AuthorizationEnforcementModule().getDistributedModules(),
+        io.cdap.cdap.security.guice.CoreSecurityRuntimeModule.getDistributedModule(cConf),
         new AuthenticationContextModules().getMasterModule(),
         new NoOpAuditLogModule(),
         new UserCredentialAeadEncryptionModule(),
+        new io.cdap.cdap.security.guice.HttpServerSecurityModule(
+            io.cdap.cdap.security.guice.HttpServerSecurityModule.Profile.STRICT),
         new AbstractModule() {
           @Override
           protected void configure() {

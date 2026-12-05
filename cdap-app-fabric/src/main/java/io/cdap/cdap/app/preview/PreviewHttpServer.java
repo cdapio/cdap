@@ -29,6 +29,7 @@ import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.logging.LoggingContextAccessor;
 import io.cdap.cdap.common.logging.ServiceLoggingContext;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.internal.app.services.AppFabricServer;
 import io.cdap.cdap.proto.id.NamespaceId;
@@ -61,7 +62,7 @@ public class PreviewHttpServer extends AbstractIdleService {
       PreviewManager previewManager, CommonNettyHttpServiceFactory commonNettyHttpServiceFactory) {
     this.discoveryService = discoveryService;
     NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(
-            Constants.Service.PREVIEW_HTTP)
+            Constants.Service.PREVIEW_HTTP, ChannelAuthenticationMode.STRICT)
         .setHost(cConf.get(Constants.Preview.ADDRESS))
         .setPort(cConf.getInt(Constants.Preview.PORT))
         .setHttpHandlers(httpHandlers)

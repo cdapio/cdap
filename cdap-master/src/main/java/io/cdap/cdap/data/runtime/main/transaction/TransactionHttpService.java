@@ -26,6 +26,7 @@ import io.cdap.cdap.common.discovery.ResolvingDiscoverable;
 import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.http.HttpHandler;
 import io.cdap.http.NettyHttpService;
 import java.util.Set;
@@ -55,7 +56,7 @@ public class TransactionHttpService extends AbstractIdleService {
     String address = cConf.get(Constants.Transaction.Container.ADDRESS);
 
     NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(
-            Constants.Service.TRANSACTION_HTTP)
+            Constants.Service.TRANSACTION_HTTP, ChannelAuthenticationMode.STRICT)
         .setHttpHandlers(handlers)
         .setHost(address);
 

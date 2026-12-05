@@ -18,11 +18,16 @@ package io.cdap.cdap.app.runtime.spark;
 
 import com.google.common.util.concurrent.AbstractIdleService;
 import io.cdap.cdap.common.HttpExceptionHandler;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.CredentialVerifier;
+import io.cdap.cdap.common.security.auth.PerRunTokenVerifier;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
 import io.cdap.http.HttpHandler;
 import io.cdap.http.NettyHttpService;
-
 import java.net.InetSocketAddress;
 import java.net.URI;
+import javax.annotation.Nullable;
 
 /**
  * An HTTP service that runs in the Spark driver process for providing various functionalities to executors,
@@ -32,8 +37,24 @@ final class SparkDriverHttpService extends AbstractIdleService {
 
   private final NettyHttpService httpServer;
 
-  SparkDriverHttpService(String programName, String hostname, HttpHandler...handlers) {
-    this.httpServer = NettyHttpService.builder(programName + "-http-service")
+  /**
+   * Creates a {@link SparkDriverHttpService} routed through {@link CommonNettyHttpServiceFactory}
+   * with {@link ChannelAuthenticationMode#PER_RUN_TOKEN}.
+   *
+   * @param programName Spark program name
+   * @param hostname bind hostname
+   * @param commonNettyHttpServiceFactory HTTP service factory
+   * @param runtimeToken optional per-submission shared secret
+   * @param handlers HTTP handlers to mount
+   */
+  SparkDriverHttpService(String programName, String hostname,
+      CommonNettyHttpServiceFactory commonNettyHttpServiceFactory,
+      @Nullable String runtimeToken, HttpHandler... handlers) {
+    CredentialVerifier verifier = (runtimeToken != null && !runtimeToken.trim().isEmpty())
+        ? new PerRunTokenVerifier(runtimeToken) : null;
+    this.httpServer = commonNettyHttpServiceFactory.builder(programName + "-http-service",
+            ChannelAuthenticationMode.PER_RUN_TOKEN,
+            new ServiceEndpointAuthPolicy(), verifier)
       .setHttpHandlers(handlers)
       .setExceptionHandler(new HttpExceptionHandler())
       .setHost(hostname)

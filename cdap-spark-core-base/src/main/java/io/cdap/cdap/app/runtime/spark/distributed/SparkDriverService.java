@@ -26,6 +26,7 @@ import io.cdap.cdap.app.runtime.spark.SparkProgramCompletion;
 import io.cdap.cdap.app.runtime.spark.SparkRuntimeContext;
 import io.cdap.cdap.app.runtime.spark.SparkRuntimeEnv;
 import io.cdap.cdap.common.BadRequestException;
+import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.internal.app.runtime.workflow.BasicWorkflowToken;
 import io.cdap.cdap.internal.app.runtime.workflow.WorkflowProgramInfo;
@@ -81,7 +82,12 @@ public class SparkDriverService extends AbstractExecutionThreadService implement
 
   public SparkDriverService(URI baseURI, SparkRuntimeContext runtimeContext) {
     this.baseURI = baseURI;
-    this.client = new SparkExecutionClient(baseURI, runtimeContext.getProgramRunId());
+    String sparkToken = runtimeContext.getCConfiguration()
+        .get(Constants.Security.Authentication.SPARK_RUNTIME_TOKEN);
+    if (sparkToken == null || sparkToken.isEmpty()) {
+      sparkToken = System.getenv("CDAP_SPARK_RUNTIME_TOKEN");
+    }
+    this.client = new SparkExecutionClient(baseURI, runtimeContext.getProgramRunId(), sparkToken);
     this.credentialsUpdater = createCredentialsUpdater(runtimeContext.getConfiguration(), client);
     WorkflowProgramInfo workflowInfo = runtimeContext.getWorkflowInfo();
     this.workflowToken = workflowInfo == null ? null : workflowInfo.getWorkflowToken();
