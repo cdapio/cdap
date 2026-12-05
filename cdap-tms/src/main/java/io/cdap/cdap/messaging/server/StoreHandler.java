@@ -24,6 +24,7 @@ import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.SpillableBodyConsumer;
 import io.cdap.cdap.common.io.ByteBuffers;
+import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.utils.DirUtils;
 import io.cdap.cdap.messaging.DefaultStoreRequest;
 import io.cdap.cdap.messaging.MessagingServiceUtils;
@@ -35,6 +36,11 @@ import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.TopicId;
 import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.proto.security.Principal;
+import io.cdap.cdap.security.auth.AccessToken;
+import io.cdap.cdap.security.auth.InvalidDigestException;
+import io.cdap.cdap.security.auth.InvalidTokenException;
+import io.cdap.cdap.security.auth.TokenManager;
+import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.auth.context.WorkerAuthenticationContext;
 import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
@@ -57,9 +63,13 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import javax.annotation.Nullable;
 import javax.ws.rs.POST;
 import javax.ws.rs.Path;
 import javax.ws.rs.PathParam;
@@ -74,6 +84,8 @@ import org.apache.avro.io.Decoder;
 import org.apache.avro.io.DecoderFactory;
 import org.apache.avro.io.Encoder;
 import org.apache.avro.io.EncoderFactory;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * A netty http handler for handling message storage REST API for the messaging system.
@@ -81,13 +93,21 @@ import org.apache.avro.io.EncoderFactory;
 @Path("/v1/namespaces/{namespace}/topics/{topic}")
 public final class StoreHandler extends AbstractHttpHandler {
 
+  private static final Logger LOG = LoggerFactory.getLogger(StoreHandler.class);
+
   private final java.nio.file.Path tempDir;
   private final int bufferSize;
   private final MessagingService messagingService;
   private final boolean internalAuthEnabled;
-  private final Set<String> workerPublishTopics;
+  private final Set<String> legacyWorkerPublishTopics;
+  private final Set<String> taskWorkerPublishTopics;
+  private final Set<String> previewRunnerPublishTopics;
   private final AuthenticationContext authenticationContext;
   private final AccessEnforcer internalAccessEnforcer;
+  @Nullable
+  private TokenManager tokenManager;
+  @Nullable
+  private Codec<AccessToken> accessTokenCodec;
 
   /**
    * Creates a {@link StoreHandler} for TMS publish, store, and rollback endpoints.
@@ -102,16 +122,42 @@ public final class StoreHandler extends AbstractHttpHandler {
         cConf.getInt(Constants.MessagingSystem.HTTP_SERVER_MAX_REQUEST_SIZE_MB) * 1024 * 1024;
     this.messagingService = messagingService;
     this.internalAuthEnabled = SecurityUtil.isInternalAuthEnabled(cConf);
-    this.workerPublishTopics = MessagingServiceUtils
+    this.legacyWorkerPublishTopics = MessagingServiceUtils
         .getSystemTopics(
             cConf.getTrimmedStringCollection(Constants.SystemWorker.MESSAGING_TOPICS), true)
         .stream()
         .map(TopicId::getTopic)
         .collect(ImmutableSet.toImmutableSet());
+    Set<String> excludedAuditTopics = resolveExcludedAuditTopics(cConf);
+    this.taskWorkerPublishTopics = resolveWorkerTopics(
+        cConf, Constants.SystemWorker.TASK_MESSAGING_TOPICS,
+        Arrays.asList(
+            cConf.get(Constants.Metrics.TOPIC_PREFIX) + ":"
+                + cConf.getInt(Constants.Metrics.MESSAGING_TOPIC_NUM)),
+        excludedAuditTopics);
+    this.previewRunnerPublishTopics = resolveWorkerTopics(
+        cConf, Constants.SystemWorker.PREVIEW_MESSAGING_TOPICS,
+        Arrays.asList(
+            cConf.get(Constants.Preview.MESSAGING_TOPIC),
+            "previewlog0",
+            cConf.get(Constants.Metrics.TOPIC_PREFIX) + ":"
+                + cConf.getInt(Constants.Metrics.MESSAGING_TOPIC_NUM)),
+        excludedAuditTopics);
     this.authenticationContext = authenticationContext;
     this.internalAccessEnforcer = internalAccessEnforcer;
 
     DirUtils.mkdirs(tempDir.toFile());
+  }
+
+  /**
+   * Optionally wires {@link TokenManager} and exposed {@link Codec} for Phase 2a dual-accept
+   * verification of signed {@code TASK_WORKER} and {@code PREVIEW_RUNNER} role tokens.
+   */
+  @Inject(optional = true)
+  void setTokenVerifierComponents(TokenManager tokenManager,
+      Codec<AccessToken> accessTokenCodec) {
+    this.tokenManager = tokenManager;
+    this.accessTokenCodec = accessTokenCodec;
   }
 
   @POST
@@ -195,19 +241,97 @@ public final class StoreHandler extends AbstractHttpHandler {
     responder.sendStatus(HttpResponseStatus.OK);
   }
 
-  private boolean isAllowedWorkerPublish(String namespace, String topic) {
-    if (!internalAuthEnabled) {
-      return false;
+  /**
+   * Resolves the set of control-plane audit topic names that worker roles must never publish to.
+   */
+  private static Set<String> resolveExcludedAuditTopics(CConfiguration cConf) {
+    ImmutableSet.Builder<String> excluded = ImmutableSet.builder();
+    String auditTopic = cConf.get(Constants.Audit.TOPIC);
+    if (auditTopic != null && !auditTopic.isEmpty()) {
+      excluded.add(auditTopic);
     }
-    if (!NamespaceId.SYSTEM.getNamespace().equals(namespace)
-        || !workerPublishTopics.contains(topic)) {
+    String auditLogEventTopic = cConf.get(Constants.AuditLogging.AUDIT_LOG_EVENT_TOPIC);
+    int auditLogPartitions = cConf.getInt(Constants.AuditLogging.AUDIT_LOG_EVENT_NUM_PARTITIONS);
+    if (auditLogEventTopic != null && !auditLogEventTopic.isEmpty() && auditLogPartitions > 0) {
+      for (TopicId topicId : MessagingServiceUtils.getSystemTopics(
+          Arrays.asList(auditLogEventTopic + ":" + auditLogPartitions), true)) {
+        excluded.add(topicId.getTopic());
+      }
+    }
+    return excluded.build();
+  }
+
+  /**
+   * Resolves the allowlisted system topics for a worker role while stripping audit topics.
+   */
+  private static Set<String> resolveWorkerTopics(CConfiguration cConf, String configKey,
+      Collection<String> fallbackSpecs, Set<String> excludedAuditTopics) {
+    Collection<String> configured = cConf.get(configKey) != null
+        ? cConf.getTrimmedStringCollection(configKey)
+        : fallbackSpecs;
+    return MessagingServiceUtils.getSystemTopics(configured, true)
+        .stream()
+        .map(TopicId::getTopic)
+        .filter(t -> !excludedAuditTopics.contains(t))
+        .collect(ImmutableSet.toImmutableSet());
+  }
+
+  /**
+   * Returns {@code true} if the current caller is authorized to publish to the given topic as a
+   * signed {@code TASK_WORKER} or {@code PREVIEW_RUNNER} role (or legacy Phase 2a worker
+   * placeholder).
+   */
+  private boolean isAllowedWorkerPublish(String namespace, String topic) {
+    if (!internalAuthEnabled || !NamespaceId.SYSTEM.getNamespace().equals(namespace)) {
       return false;
     }
     Principal caller = authenticationContext.getPrincipal();
     Credential credential = caller == null ? null : caller.getFullCredential();
-    return credential != null
-        && credential.getType() == Credential.CredentialType.INTERNAL
-        && WorkerAuthenticationContext.EMPTY_WORKER_CREDENTIAL.equals(credential.getValue());
+    if (credential == null || credential.getType() != Credential.CredentialType.INTERNAL
+        || credential.getValue() == null || credential.getValue().isEmpty()) {
+      return false;
+    }
+    if (WorkerAuthenticationContext.EMPTY_WORKER_CREDENTIAL.equals(credential.getValue())) {
+      return legacyWorkerPublishTopics.contains(topic);
+    }
+    return isVerifiedWorkerRolePublish(caller.getName(), credential.getValue(), topic);
+  }
+
+  /**
+   * Validates a signed worker role token ({@code TASK_WORKER} or {@code PREVIEW_RUNNER}) and
+   * checks membership in that role's topic allowlist.
+   */
+  private boolean isVerifiedWorkerRolePublish(@Nullable String callerName,
+      String encodedToken, String topic) {
+    if (tokenManager == null || accessTokenCodec == null || callerName == null) {
+      return false;
+    }
+    try {
+      byte[] raw = Base64.getDecoder().decode(encodedToken);
+      AccessToken token = accessTokenCodec.decode(raw);
+      tokenManager.validateSecret(token);
+      UserIdentity identity = token.getIdentifier();
+      if (identity == null || !callerName.equals(identity.getUsername())) {
+        return false;
+      }
+      long now = System.currentTimeMillis();
+      if (identity.getExpireTimestamp() <= now) {
+        return false;
+      }
+      UserIdentity.IdentifierType type = identity.getIdentifierType();
+      if (type == UserIdentity.IdentifierType.TASK_WORKER) {
+        return Constants.Security.Authentication.TASK_WORKER_IDENTITY.equals(callerName)
+            && taskWorkerPublishTopics.contains(topic);
+      }
+      if (type == UserIdentity.IdentifierType.PREVIEW_RUNNER) {
+        return Constants.Security.Authentication.PREVIEW_RUNNER_IDENTITY.equals(callerName)
+            && previewRunnerPublishTopics.contains(topic);
+      }
+      return false;
+    } catch (InvalidTokenException | IOException | IllegalArgumentException e) {
+      LOG.debug("Rejected worker publish token for topic '{}': {}", topic, e.getMessage());
+      return false;
+    }
   }
 
   /**
