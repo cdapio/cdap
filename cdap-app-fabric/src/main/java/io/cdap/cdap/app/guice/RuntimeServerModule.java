@@ -26,6 +26,7 @@ import com.google.inject.multibindings.Multibinder;
 import com.google.inject.name.Names;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.security.auth.EndpointAuthPolicyFragment;
 import io.cdap.cdap.gateway.handlers.CommonHandlers;
 import io.cdap.cdap.internal.app.runtime.monitor.DirectRuntimeRequestValidator;
 import io.cdap.cdap.internal.app.runtime.monitor.LogAppenderLogProcessor;
@@ -33,6 +34,7 @@ import io.cdap.cdap.internal.app.runtime.monitor.RemoteExecutionLogProcessor;
 import io.cdap.cdap.internal.app.runtime.monitor.RuntimeHandler;
 import io.cdap.cdap.internal.app.runtime.monitor.RuntimeRequestValidator;
 import io.cdap.cdap.internal.app.runtime.monitor.RuntimeServer;
+import io.cdap.cdap.internal.app.runtime.monitor.RuntimeServerEndpointAuthPolicyFragment;
 import io.cdap.cdap.internal.app.runtime.monitor.RuntimeServiceRoutingHandler;
 import io.cdap.cdap.logging.gateway.handlers.ProgramRunRecordFetcher;
 import io.cdap.http.HttpHandler;
@@ -49,6 +51,13 @@ public class RuntimeServerModule extends PrivateModule {
     handlerBinder.addBinding().to(RuntimeHandler.class);
     handlerBinder.addBinding().to(RuntimeServiceRoutingHandler.class);
     CommonHandlers.add(handlerBinder);
+
+    Multibinder<EndpointAuthPolicyFragment> policyBinder =
+        Multibinder.newSetBinder(binder(),
+            EndpointAuthPolicyFragment.class,
+            Names.named(Constants.Service.RUNTIME));
+    policyBinder.addBinding().toInstance(
+        new RuntimeServerEndpointAuthPolicyFragment().getFragment());
 
     bindRequestValidator();
     bindLogProcessor();
