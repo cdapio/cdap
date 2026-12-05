@@ -31,7 +31,6 @@ import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
@@ -412,7 +411,7 @@ public class TaskWorkerClientAuthTest {
     if (cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED)) {
       artifactLocalizerService = new ArtifactLocalizerService(cConf, artifactLocalizer,
           new CommonNettyHttpServiceFactory(cConf, METRICS, auditLogContexts -> { },
-              new NoOpAeadCipher(), Collections.emptyMap()),
+              Collections.emptyMap()),
           remoteClientFactory, new NoOpRemoteAuthenticator(),
           injector.getInstance(TokenManager.class),
           injector.getInstance(Key.get(new TypeLiteral<Codec<AccessToken>>() { })),
@@ -420,7 +419,7 @@ public class TaskWorkerClientAuthTest {
     } else {
       artifactLocalizerService = new ArtifactLocalizerService(cConf, artifactLocalizer,
           new CommonNettyHttpServiceFactory(cConf, METRICS, auditLogContexts -> { },
-              new NoOpAeadCipher(), Collections.emptyMap()),
+              Collections.emptyMap()),
           remoteClientFactory, new NoOpRemoteAuthenticator());
     }
     Services.startAndWait(artifactLocalizerService);
@@ -436,7 +435,7 @@ public class TaskWorkerClientAuthTest {
                     Provider<CredentialVerifier>>>() { }));
     taskWorkerService = new TaskWorkerService(cConf, SConfiguration.create(), discoveryService,
         discoveryService, METRICS, new CommonNettyHttpServiceFactory(cConf, METRICS,
-            auditLogContexts -> { }, new NoOpAeadCipher(), verifiers));
+            auditLogContexts -> { }, verifiers));
     Services.startAndWait(taskWorkerService);
   }
 

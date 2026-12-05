@@ -91,7 +91,7 @@ public class GcpMetadataHttpHandlerInternalTest {
     RemoteClientFactory remoteClientFactory =
         new RemoteClientFactory(discoveryService, new NoOpInternalAuthenticator());
     httpService = new CommonNettyHttpServiceBuilder(cConf, "test",
-        new NoOpMetricsCollectionService(), true, auditLogContexts -> {}, new NoOpAeadCipher())
+        new NoOpMetricsCollectionService(), true, auditLogContexts -> {})
         // GcpMetadataTaskContextUtil connects to the loopback address.
         .setHost(InetAddress.getLoopbackAddress().getHostName())
         .setHttpHandlers(

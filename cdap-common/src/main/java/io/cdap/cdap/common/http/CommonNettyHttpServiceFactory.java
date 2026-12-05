@@ -18,13 +18,10 @@ package io.cdap.cdap.common.http;
 
 import com.google.inject.Inject;
 import com.google.inject.Provider;
-import com.google.inject.name.Named;
 import io.cdap.cdap.api.auditlogging.AuditLogWriter;
 import io.cdap.cdap.api.metrics.MetricsCollectionService;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
-import io.cdap.cdap.common.encryption.AeadCipher;
-import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.security.auth.CredentialVerifier;
 import io.cdap.cdap.common.security.auth.LoopbackLocalVerifier;
@@ -45,8 +42,6 @@ public class CommonNettyHttpServiceFactory {
   private final MetricsCollectionService metricsCollectionService;
   @Nullable
   private final AuditLogWriter auditLogWriter;
-  @Nullable
-  private final AeadCipher userEncryptionAeadCipher;
   private final Map<ChannelAuthenticationMode, Provider<CredentialVerifier>> verifierProviders;
   private final ServiceEndpointAuthPolicy defaultPolicy;
 
@@ -57,21 +52,17 @@ public class CommonNettyHttpServiceFactory {
    * @param cConf cluster configuration
    * @param metricsCollectionService metrics collection service
    * @param auditLogWriter audit log writer
-   * @param userEncryptionAeadCipher user credential AEAD cipher
    * @param verifierProviders map of {@link ChannelAuthenticationMode} to verifier providers
    */
   @Inject
   public CommonNettyHttpServiceFactory(CConfiguration cConf,
       MetricsCollectionService metricsCollectionService,
       AuditLogWriter auditLogWriter,
-      @Named(UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION)
-      AeadCipher userEncryptionAeadCipher,
       Map<ChannelAuthenticationMode, Provider<CredentialVerifier>> verifierProviders) {
     this.cConf = Objects.requireNonNull(cConf, "cConf");
     this.metricsCollectionService = Objects.requireNonNull(metricsCollectionService,
         "metricsCollectionService");
     this.auditLogWriter = auditLogWriter;
-    this.userEncryptionAeadCipher = userEncryptionAeadCipher;
     this.verifierProviders = Collections.unmodifiableMap(
         Objects.requireNonNull(verifierProviders, "verifierProviders"));
     this.defaultPolicy = new ServiceEndpointAuthPolicy();
@@ -126,7 +117,7 @@ public class CommonNettyHttpServiceFactory {
 
     CredentialVerifier verifier = resolveVerifier(serviceName, mode, verifierOverride);
     return new CommonNettyHttpServiceBuilder(cConf, serviceName, metricsCollectionService,
-        mode, policy, verifier, auditLogWriter, userEncryptionAeadCipher);
+        mode, policy, verifier, auditLogWriter);
   }
 
   /**
@@ -146,7 +137,8 @@ public class CommonNettyHttpServiceFactory {
     if (mode == ChannelAuthenticationMode.LOOPBACK_LOCAL) {
       return new LoopbackLocalVerifier();
     }
-    if (cConf.getBoolean(Constants.Security.ENABLED)) {
+    if (cConf.getBoolean(Constants.Security.ENABLED)
+        || cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED)) {
       throw new IllegalStateException(
           "No CredentialVerifier bound for ChannelAuthenticationMode " + mode
               + " on service '" + serviceName + "'");

@@ -223,8 +223,7 @@ public class TetheringServerHandlerTest {
                 CConfiguration.create(),
                 getClass().getSimpleName(),
                 new NoOpMetricsCollectionService(), true,
-                auditLogContexts -> {},
-                new NoOpAeadCipher())
+                auditLogContexts -> {})
             .setHttpHandlers(
                 new TetheringServerHandler(
                     cConf,

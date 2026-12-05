@@ -52,8 +52,8 @@ import io.cdap.cdap.client.config.ClientConfig;
 import io.cdap.cdap.client.config.ConnectionConfig;
 import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.conf.CConfiguration;
-import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.Constants.Gateway;
+import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.discovery.EndpointStrategy;
 import io.cdap.cdap.common.discovery.RandomEndpointStrategy;
 import io.cdap.cdap.common.discovery.URIScheme;
@@ -121,6 +121,7 @@ import io.cdap.cdap.proto.sourcecontrol.PushMultipleAppsRequest;
 import io.cdap.cdap.runtime.spi.profile.ProfileStatus;
 import io.cdap.cdap.scheduler.CoreSchedulerService;
 import io.cdap.cdap.scheduler.Scheduler;
+import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationTestContext;
 import io.cdap.cdap.security.impersonation.CurrentUGIProvider;
 import io.cdap.cdap.security.impersonation.UGIProvider;
@@ -233,6 +234,8 @@ public abstract class AppFabricTestBase {
   private static MetricStore metricStore;
   private static RemoteClientFactory remoteClientFactory;
   private static LogQueryService logQueryService;
+  @Nullable
+  private static TokenManager tokenManager;
 
   private static HttpRequestConfig httpRequestConfig;
 
@@ -266,6 +269,14 @@ public abstract class AppFabricTestBase {
     int connectionTimeout = cConf.getInt(Constants.HTTP_CLIENT_CONNECTION_TIMEOUT_MS);
     int readTimeout = cConf.getInt(Constants.HTTP_CLIENT_READ_TIMEOUT_MS);
     httpRequestConfig = new HttpRequestConfig(connectionTimeout, readTimeout, false);
+
+    if (cConf.getBoolean(Constants.Security.ENABLED)
+        || cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED)) {
+      tokenManager = injector.getInstance(TokenManager.class);
+      Services.startAndWait(tokenManager);
+    } else {
+      tokenManager = null;
+    }
 
     messagingService = injector.getInstance(MessagingService.class);
     if (messagingService instanceof Service) {
@@ -336,6 +347,10 @@ public abstract class AppFabricTestBase {
     Services.stopAndWait(logQueryService);
     if (messagingService instanceof Service) {
       Services.stopAndWait((Service) messagingService);
+    }
+    if (tokenManager != null) {
+      Services.stopAndWait(tokenManager);
+      tokenManager = null;
     }
     Closeables.closeQuietly(metadataStorage);
   }

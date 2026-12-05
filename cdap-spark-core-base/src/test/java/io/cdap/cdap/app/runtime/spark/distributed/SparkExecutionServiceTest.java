@@ -79,8 +79,7 @@ public class SparkExecutionServiceTest {
     dfsCluster.waitClusterUp();
     locationFactory = new FileContextLocationFactory(dfsCluster.getFileSystem().getConf());
     httpServiceFactory = new CommonNettyHttpServiceFactory(CConfiguration.create(),
-        new NoOpMetricsCollectionService(), auditLogContexts -> { }, new NoOpAeadCipher(),
-        Collections.emptyMap());
+        new NoOpMetricsCollectionService(), auditLogContexts -> { }, Collections.emptyMap());
   }
 
   @AfterClass

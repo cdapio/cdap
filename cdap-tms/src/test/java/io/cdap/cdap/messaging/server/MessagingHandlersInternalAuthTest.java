@@ -60,11 +60,11 @@ import io.cdap.cdap.security.auth.AccessTokenCodec;
 import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
-import io.cdap.cdap.security.auth.context.WorkerAuthenticationContext;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
 import io.cdap.cdap.security.authorization.InternalAccessEnforcer;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authenticator.RemoteAuthenticator;
@@ -150,8 +150,7 @@ public class MessagingHandlersInternalAuthTest {
         new MessagingServerRuntimeModule().getInMemoryModules(),
         new NoOpAuditLogModule(),
         new UserCredentialAeadEncryptionModule(),
-        new io.cdap.cdap.security.guice.HttpServerSecurityModule(
-            io.cdap.cdap.security.guice.HttpServerSecurityModule.Profile.STRICT),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         Modules.override(new AuthorizationEnforcementModule().getNoOpModules()).with(
             new AbstractModule() {
               @Override
@@ -372,16 +371,17 @@ public class MessagingHandlersInternalAuthTest {
   @Test
   public void testWorkerPlaceholderBackdoorRejectedOnAllTopics() throws Exception {
     // EXTERNAL credential carrying the legacy worker placeholder string must be rejected.
+    String legacyPlaceholder = "empty-worker-user-credential";
     CALLER.set(new Principal("alice", Principal.PrincipalType.USER,
-        new Credential(WorkerAuthenticationContext.EMPTY_WORKER_CREDENTIAL,
+        new Credential(legacyPlaceholder,
             Credential.CredentialType.EXTERNAL)));
     assertThrowsUnauthorized(() ->
         client.publish(StoreRequestBuilder.of(SYSTEM_METRICS_TOPIC).addPayload("forged").build()));
 
-    // Legacy EMPTY_WORKER_CREDENTIAL (INTERNAL) backdoor is unconditionally removed:
+    // Legacy empty-worker-user-credential (INTERNAL) backdoor is unconditionally removed:
     // workers must authenticate with signed TASK_WORKER or PREVIEW_RUNNER role tokens.
     CALLER.set(new Principal("empty-worker-user-id", Principal.PrincipalType.USER,
-        new Credential(WorkerAuthenticationContext.EMPTY_WORKER_CREDENTIAL,
+        new Credential(legacyPlaceholder,
             Credential.CredentialType.INTERNAL)));
     assertThrowsUnauthorized(() ->
         client.publish(StoreRequestBuilder.of(SYSTEM_METRICS_TOPIC).addPayload("m1").build()));
@@ -421,8 +421,7 @@ public class MessagingHandlersInternalAuthTest {
         new MessagingServerRuntimeModule().getInMemoryModules(),
         new NoOpAuditLogModule(),
         new UserCredentialAeadEncryptionModule(),
-        new io.cdap.cdap.security.guice.HttpServerSecurityModule(
-            io.cdap.cdap.security.guice.HttpServerSecurityModule.Profile.STRICT),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         Modules.override(new AuthorizationEnforcementModule().getNoOpModules()).with(
             new AbstractModule() {
               @Override
@@ -527,8 +526,7 @@ public class MessagingHandlersInternalAuthTest {
         new MessagingServerRuntimeModule().getInMemoryModules(),
         new NoOpAuditLogModule(),
         new UserCredentialAeadEncryptionModule(),
-        new io.cdap.cdap.security.guice.HttpServerSecurityModule(
-            io.cdap.cdap.security.guice.HttpServerSecurityModule.Profile.STRICT),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         Modules.override(new AuthorizationEnforcementModule().getNoOpModules()).with(
             new AbstractModule() {
               @Override

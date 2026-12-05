@@ -52,11 +52,16 @@ import io.cdap.cdap.metrics.guice.MetricsHandlerModule;
 import io.cdap.cdap.metrics.guice.MetricsStoreModule;
 import io.cdap.cdap.metrics.query.MetricsQueryService;
 import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
+import io.cdap.cdap.security.auth.verifier.SecurityStartupValidator;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
+import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.impersonation.DefaultOwnerAdmin;
 import io.cdap.cdap.security.impersonation.OwnerAdmin;
 import io.cdap.cdap.security.impersonation.RemoteUGIProvider;
+import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.cdap.security.impersonation.UGIProvider;
 import java.util.List;
 import org.apache.hadoop.conf.Configuration;
@@ -97,8 +102,10 @@ public class MetricsTwillRunnable extends AbstractMasterTwillRunnable {
 
   @Override
   public void addServices(List<? super Service> services) {
-    if (io.cdap.cdap.security.impersonation.SecurityUtil.isInternalAuthEnabled(getCConfiguration())) {
-      services.add(injector.getInstance(io.cdap.cdap.security.auth.TokenManager.class));
+    injector.getInstance(SecurityStartupValidator.class)
+        .validateMasterServiceStartup(true, false);
+    if (SecurityUtil.isInternalAuthEnabled(getCConfiguration())) {
+      services.add(injector.getInstance(TokenManager.class));
     }
     services.add(injector.getInstance(LogQueryService.class));
     services.add(injector.getInstance(MetricsQueryService.class));
@@ -130,12 +137,11 @@ public class MetricsTwillRunnable extends AbstractMasterTwillRunnable {
         new MetricsStoreModule(),
         new AuditModule(),
         new AuthorizationEnforcementModule().getDistributedModules(),
-        io.cdap.cdap.security.guice.CoreSecurityRuntimeModule.getDistributedModule(cConf),
+        CoreSecurityRuntimeModule.getDistributedModule(cConf),
         new AuthenticationContextModules().getMasterModule(),
         new NoOpAuditLogModule(),
         new UserCredentialAeadEncryptionModule(),
-        new io.cdap.cdap.security.guice.HttpServerSecurityModule(
-            io.cdap.cdap.security.guice.HttpServerSecurityModule.Profile.STRICT),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new AbstractModule() {
           @Override
           protected void configure() {

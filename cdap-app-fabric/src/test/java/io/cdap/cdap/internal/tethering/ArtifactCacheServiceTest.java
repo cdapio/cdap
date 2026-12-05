@@ -84,7 +84,7 @@ public class ArtifactCacheServiceTest extends AppFabricTestBase {
     artifactCacheService = new ArtifactCacheService(
       cConf, artifactCache, tetheringStore, null, discoveryService,
       new CommonNettyHttpServiceFactory(cConf, new NoOpMetricsCollectionService(), auditLogContexts -> {},
-      new NoOpAeadCipher(), Collections.emptyMap()),
+      Collections.emptyMap()),
       allowedTiers -> new VerifiedCaller.Builder(
           CallerTrustTier.SYSTEM, "system").build());
     Services.startAndWait(artifactCacheService);
