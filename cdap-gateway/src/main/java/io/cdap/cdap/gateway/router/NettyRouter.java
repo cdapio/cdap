@@ -18,16 +18,20 @@ package io.cdap.cdap.gateway.router;
 
 import com.google.common.base.Strings;
 import com.google.common.base.Throwables;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import com.google.common.util.concurrent.AbstractIdleService;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonPrimitive;
 import com.google.inject.Inject;
 import com.google.inject.name.Named;
 import io.cdap.cdap.common.ServiceBindException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
-import io.cdap.cdap.common.encryption.AeadCipher;
-import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
+import io.cdap.cdap.common.encryption.CredentialCipherService;
+import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.security.HttpsEnabler;
 import io.cdap.cdap.common.security.KeyStores;
 import io.cdap.cdap.common.service.Services;
@@ -36,9 +40,13 @@ import io.cdap.cdap.gateway.router.handlers.AuthenticationHandler;
 import io.cdap.cdap.gateway.router.handlers.ConfigBasedRequestBlockingHandler;
 import io.cdap.cdap.gateway.router.handlers.HttpRequestRouter;
 import io.cdap.cdap.gateway.router.handlers.HttpStatusRequestHandler;
+import io.cdap.cdap.security.auth.AccessToken;
+import io.cdap.cdap.security.auth.AuthenticationMode;
+import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.TokenValidator;
 import io.cdap.cdap.security.auth.UserIdentityExtractor;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
+import io.cdap.cdap.security.server.GrantAccessToken;
 import io.cdap.http.SSLConfig;
 import io.cdap.http.SSLHandlerFactory;
 import io.netty.bootstrap.ServerBootstrap;
@@ -64,6 +72,7 @@ import java.nio.file.Paths;
 import java.security.KeyStore;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
@@ -71,14 +80,18 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
+import javax.annotation.Nullable;
 import org.apache.twill.common.Cancellable;
 import org.apache.twill.common.Threads;
+import org.apache.twill.discovery.Discoverable;
 import org.apache.twill.discovery.DiscoveryServiceClient;
+import org.apache.twill.discovery.ServiceDiscovered;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Proxies request to a set of servers. Experimental.
+ * Proxies request to a set of servers.
  */
 public class NettyRouter extends AbstractIdleService {
 
@@ -97,21 +110,37 @@ public class NettyRouter extends AbstractIdleService {
   private final UserIdentityExtractor userIdentityExtractor;
   private final boolean sslEnabled;
   private final DiscoveryServiceClient discoveryServiceClient;
-  private final AeadCipher userCredentialAeadCipher;
+  private final CredentialCipherService credentialCipherService;
+
+  @Nullable
+  private volatile TokenManager tokenManager;
+  @Nullable
+  private volatile Codec<AccessToken> accessTokenCodec;
 
   private InetSocketAddress boundAddress;
   private Cancellable serverCancellable;
 
   private ScheduledExecutorService scheduledExecutorService;
 
+  /**
+   * Constructs a {@link NettyRouter}.
+   *
+   * @param cConf cluster configuration
+   * @param sConf secure configuration
+   * @param hostname bind address
+   * @param serviceLookup router path-to-service lookup
+   * @param tokenValidator token validator service
+   * @param userIdentityExtractor configured edge user identity extractor
+   * @param discoveryServiceClient discovery client for backend services
+   * @param credentialCipherService unified AEAD credential cipher service
+   */
   @Inject
   public NettyRouter(CConfiguration cConf, SConfiguration sConf,
       @Named(Constants.Router.ADDRESS) InetAddress hostname,
       RouterServiceLookup serviceLookup, TokenValidator tokenValidator,
       UserIdentityExtractor userIdentityExtractor,
       DiscoveryServiceClient discoveryServiceClient,
-      @Named(UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION)
-          AeadCipher userCredentialAeadCipher) {
+      CredentialCipherService credentialCipherService) {
     this.cConf = cConf;
     this.sConf = sConf;
     this.serverBossThreadPoolSize = cConf.getInt(Constants.Router.SERVER_BOSS_THREADS);
@@ -127,7 +156,22 @@ public class NettyRouter extends AbstractIdleService {
     this.port = sslEnabled
         ? cConf.getInt(Constants.Router.ROUTER_SSL_PORT)
         : cConf.getInt(Constants.Router.ROUTER_PORT);
-    this.userCredentialAeadCipher = userCredentialAeadCipher;
+    this.credentialCipherService = credentialCipherService;
+  }
+
+  /**
+   * Optionally injects {@link TokenManager} and exposed {@link Codec} so the Router can mint
+   * short-lived signed {@code EXTERNAL} tokens for OSS bearer-less trusted proxies when internal
+   * auth is enabled.
+   *
+   * @param tokenManager cluster token manager
+   * @param accessTokenCodec exposed access token codec
+   */
+  @Inject(optional = true)
+  void setTokenSigningComponents(@Nullable TokenManager tokenManager,
+      @Nullable Codec<AccessToken> accessTokenCodec) {
+    this.tokenManager = tokenManager;
+    this.accessTokenCodec = accessTokenCodec;
   }
 
   /**
@@ -140,6 +184,8 @@ public class NettyRouter extends AbstractIdleService {
 
   @Override
   protected void startUp() throws Exception {
+    validateProxyHeaderConfig();
+
     // If internal authorization enforcement is enabled, we avoid re-initialization of the token manager.
     if (SecurityUtil.isManagedSecurity(cConf) && !SecurityUtil.isInternalAuthEnabled(cConf)) {
       Services.startAndWait(tokenValidator);
@@ -149,13 +195,41 @@ public class NettyRouter extends AbstractIdleService {
     scheduleConfigReloadThread();
   }
 
+  /**
+   * Validates fail-closed {@code PROXY} mode header invariants at Router startup.
+   */
+  private void validateProxyHeaderConfig() {
+    if (!securityEnabled) {
+      return;
+    }
+    AuthenticationMode mode = cConf.getEnum(Constants.Security.Authentication.MODE,
+        AuthenticationMode.MANAGED);
+    if (mode != AuthenticationMode.PROXY) {
+      return;
+    }
+    String proxyHeader = cConf.get(Constants.Security.Authentication.PROXY_USER_ID_HEADER);
+    if (proxyHeader == null || proxyHeader.trim().isEmpty()) {
+      throw new IllegalStateException(
+          Constants.Security.Authentication.PROXY_USER_ID_HEADER
+              + " must be explicitly configured when security.authentication.mode=PROXY");
+    }
+    if (Constants.Security.Headers.RESERVED_INTERNAL_HEADERS
+        .contains(proxyHeader.trim().toLowerCase(Locale.ROOT))) {
+      throw new IllegalStateException(
+          Constants.Security.Authentication.PROXY_USER_ID_HEADER
+              + " must not collide with internal CDAP security headers (" + proxyHeader + ")");
+    }
+  }
+
   @Override
   protected void shutDown() {
     stopConfigReloadThread();
     boundAddress = null;
     LOG.info("Stopping Netty Router...");
 
-    serverCancellable.cancel();
+    if (serverCancellable != null) {
+      serverCancellable.cancel();
+    }
     // If internal authorization enforcement is enabled, we avoid duplicate cleanup of the token manager.
     if (SecurityUtil.isManagedSecurity(cConf) && !SecurityUtil.isInternalAuthEnabled(cConf)) {
       Services.stopAndWait(tokenValidator);
@@ -214,6 +288,17 @@ public class NettyRouter extends AbstractIdleService {
       }
     }
 
+    Supplier<JsonArray> authUrlSupplier = securityEnabled
+        ? createNonBlockingAuthUrlSupplier()
+        : JsonArray::new;
+    Cache<String, String> proxyMintedTokenCache = securityEnabled
+        ? CacheBuilder.newBuilder()
+            .maximumSize(AuthenticationHandler.PROXY_MINTED_EXTERNAL_TOKEN_CACHE_MAX_SIZE)
+            .expireAfterWrite(AuthenticationHandler.PROXY_MINTED_EXTERNAL_TOKEN_CACHE_TTL_MS,
+                TimeUnit.MILLISECONDS)
+            .build()
+        : null;
+
     SSLHandlerFactory finalSSLHandlerFactory = sslHandlerFactory;
     return new ServerBootstrap()
         .group(bossGroup, workerGroup)
@@ -232,7 +317,8 @@ public class NettyRouter extends AbstractIdleService {
             if (securityEnabled) {
               pipeline.addLast("access-token-authenticator",
                   new AuthenticationHandler(cConf, sConf, discoveryServiceClient,
-                      userIdentityExtractor, userCredentialAeadCipher));
+                      userIdentityExtractor, credentialCipherService,
+                      tokenManager, accessTokenCodec, authUrlSupplier, proxyMintedTokenCache));
             }
             if (cConf.getBoolean(Constants.Router.ROUTER_AUDIT_LOG_ENABLED)) {
               pipeline.addLast("audit-log", new AuditLogHandler());
@@ -307,5 +393,44 @@ public class NettyRouter extends AbstractIdleService {
       LOG.debug("Stopping CConfiguration-reload thread");
       scheduledExecutorService.shutdownNow();
     }
+  }
+
+  /**
+   * Builds a shared non-blocking supplier of external authentication server URLs backed by a single
+   * live discovery subscription so Netty event-loop threads never block on service discovery.
+   */
+  private Supplier<JsonArray> createNonBlockingAuthUrlSupplier() {
+    List<String> configuredUrls = new ArrayList<>();
+    for (String url : cConf.getTrimmedStrings(Constants.Security.AUTH_SERVER_ANNOUNCE_URLS)) {
+      if (!url.isEmpty()) {
+        configuredUrls.add(url + "/" + GrantAccessToken.Paths.GET_TOKEN);
+      }
+    }
+    if (!configuredUrls.isEmpty()) {
+      return () -> {
+        JsonArray result = new JsonArray();
+        for (String url : configuredUrls) {
+          result.add(new JsonPrimitive(url));
+        }
+        return result;
+      };
+    }
+
+    String protocol = cConf.getBoolean(Constants.Security.SSL.EXTERNAL_ENABLED) ? "https" : "http";
+    int port = cConf.getBoolean(Constants.Security.SSL.EXTERNAL_ENABLED)
+        ? cConf.getInt(Constants.Security.AuthenticationServer.SSL_PORT)
+        : cConf.getInt(Constants.Security.AUTH_SERVER_BIND_PORT);
+    ServiceDiscovered serviceDiscovered =
+        discoveryServiceClient.discover(Constants.Service.EXTERNAL_AUTHENTICATION);
+    return () -> {
+      JsonArray result = new JsonArray();
+      for (Discoverable discoverable : serviceDiscovered) {
+        String url = String.format("%s://%s:%d/%s", protocol,
+            discoverable.getSocketAddress().getHostString(), port,
+            GrantAccessToken.Paths.GET_TOKEN);
+        result.add(new JsonPrimitive(url));
+      }
+      return result;
+    };
   }
 }
