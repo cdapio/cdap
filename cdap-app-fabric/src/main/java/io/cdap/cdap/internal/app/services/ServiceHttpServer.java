@@ -42,7 +42,6 @@ import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.encryption.AeadCipher;
-import io.cdap.cdap.common.http.AuthenticationChannelHandler;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.internal.remote.RemoteTaskExecutorFactory;
@@ -52,6 +51,7 @@ import io.cdap.cdap.common.logging.LoggingContext;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
 import io.cdap.cdap.common.security.HttpsEnabler;
 import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
 import io.cdap.cdap.data2.dataset2.DatasetFramework;
 import io.cdap.cdap.data2.metadata.writer.FieldLineageWriter;
 import io.cdap.cdap.data2.metadata.writer.MetadataPublisher;
@@ -226,20 +226,33 @@ public class ServiceHttpServer extends AbstractServiceHttpServer<HttpServiceHand
   }
 
   /**
-   * @return a service builder preconfigured with common settings. {@link
-   *     AuthenticationChannelHandler} will be added if security is on in the configuration. Also
-   *     {@link io.cdap.cdap.common.HttpExceptionHandler} will be installed.
+   * @return a service builder preconfigured with CDAP's mandatory 3-stage security pipeline when
+   *     security is enabled, along with {@link io.cdap.cdap.common.HttpExceptionHandler}.
    */
   @Override
   protected NettyHttpService.Builder createHttpServiceBuilder(String serviceName) {
-    ChannelAuthenticationMode authMode = NamespaceId.SYSTEM.equals(program.getId().getNamespaceId())
+    boolean isSystemService = NamespaceId.SYSTEM.equals(program.getId().getNamespaceId());
+    ChannelAuthenticationMode authMode = isSystemService
         ? ChannelAuthenticationMode.STRICT
         : ChannelAuthenticationMode.USER_PROGRAM_SERVICE;
-    NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(serviceName, authMode);
+    NettyHttpService.Builder builder = isSystemService
+        ? commonNettyHttpServiceFactory.builder(serviceName, authMode, createSystemAppPolicy())
+        : commonNettyHttpServiceFactory.builder(serviceName, authMode);
     if (cConf.getBoolean(Constants.Security.SSL.INTERNAL_ENABLED)) {
       new HttpsEnabler().configureKeyStore(cConf, sConf).enable(builder);
     }
     return builder;
+  }
+
+  /**
+   * Constructs a {@link ServiceEndpointAuthPolicy} scoped strictly to this
+   * {@code NamespaceId.SYSTEM} service's {@code (system, appName, serviceName)} prefix for
+   * connection, OAuth credential read, dataprep config, and delta assessor state/offset endpoints
+   * invoked by workers and remote runtimes.
+   */
+  private ServiceEndpointAuthPolicy createSystemAppPolicy() {
+    return new SystemServiceEndpointAuthPolicyFragment(
+        program.getId().getApplication(), program.getId().getProgram()).toPolicy();
   }
 
   private BasicHttpServiceContextFactory createContextFactory(Program program,

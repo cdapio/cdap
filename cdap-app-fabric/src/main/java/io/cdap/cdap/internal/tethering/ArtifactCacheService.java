@@ -24,6 +24,7 @@ import io.cdap.cdap.common.discovery.ResolvingDiscoverable;
 import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
 import io.cdap.cdap.internal.app.worker.sidecar.ArtifactLocalizerCleaner;
 import io.cdap.cdap.security.spi.authenticator.RemoteAuthenticator;
 import io.cdap.http.NettyHttpService;
@@ -60,11 +61,13 @@ public class ArtifactCacheService extends AbstractIdleService {
       @Named(TetheringAgentService.REMOTE_TETHERING_AUTHENTICATOR)
           RemoteAuthenticator remoteAuthenticator,
       DiscoveryService discoveryService,
-      CommonNettyHttpServiceFactory commonNettyHttpServiceFactory) {
+      CommonNettyHttpServiceFactory commonNettyHttpServiceFactory,
+      InternalCallAuthorizer internalCallAuthorizer) {
     this.discoveryService = discoveryService;
     httpService = commonNettyHttpServiceFactory.builder("artifact.cache",
             ChannelAuthenticationMode.STRICT)
-        .setHttpHandlers(new ArtifactCacheHttpHandlerInternal(cache, store, remoteAuthenticator))
+        .setHttpHandlers(new ArtifactCacheHttpHandlerInternal(cache, store, remoteAuthenticator,
+            internalCallAuthorizer))
         .setHost(cConf.get(Constants.ArtifactCache.ADDRESS))
         .setPort(cConf.getInt(Constants.ArtifactCache.PORT))
         .setBossThreadPoolSize(cConf.getInt(Constants.ArtifactCache.BOSS_THREADS))

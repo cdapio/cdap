@@ -204,7 +204,7 @@ public class TaskWorkerServiceTest {
             discoveryService,
             metricsCollectionService,
             new CommonNettyHttpServiceFactory(cConf, metricsCollectionService, auditLogContexts -> {},
-            aeadCipher, Collections.emptyMap()));
+                aeadCipher, Collections.emptyMap()));
     serviceCompletionFuture = TaskWorkerTestUtil.getServiceCompletionFuture(
         taskWorkerService);
     // start the service

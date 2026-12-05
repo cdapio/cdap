@@ -41,6 +41,8 @@ import io.cdap.cdap.internal.guava.reflect.TypeToken;
 import io.cdap.cdap.proto.NamespaceMeta;
 import io.cdap.cdap.proto.security.SecureKeyCreateRequest;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
+import io.cdap.cdap.security.auth.context.AuthenticationTestContext;
+import io.cdap.cdap.security.auth.verifier.VerifiedPrincipalResolverModule;
 import io.cdap.cdap.security.authorization.AuthorizationTestModule;
 import io.cdap.cdap.security.guice.SecureStoreServerModule;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
@@ -98,6 +100,7 @@ public class SecureStoreTest {
       new ConfigModule(cConf, new Configuration(), sConf),
       new SecureStoreServerModule(),
       new AuthorizationTestModule(),
+      new VerifiedPrincipalResolverModule(),
       new AuthenticationContextModules().getNoOpModule(),
       new AbstractModule() {
         @Override
@@ -127,7 +130,9 @@ public class SecureStoreTest {
                                                    new NoOpMetricsCollectionService(), true, auditLogContexts -> {},
                                                     injector.getInstance(AeadCipher.class))
       .setHttpHandlers(Arrays.asList(new SecureStoreHandler(mockService, mockService),
-          new SecureStoreInternalHandler(mockService, mockService)))
+          new SecureStoreInternalHandler(mockService, mockService,
+              new NoOpAccessController(),
+              new AuthenticationTestContext())))
       .build();
 
     httpServer.start();

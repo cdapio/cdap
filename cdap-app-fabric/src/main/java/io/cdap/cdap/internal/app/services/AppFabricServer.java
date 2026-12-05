@@ -170,13 +170,13 @@ public class AppFabricServer extends AbstractIdleService {
       .map(name -> new AuditLogSetterHook(cConf, name))
       .collect(Collectors.toList());
 
-    // Create encryption exemption handler hooks
-    List<EncryptionExemptionHook> encryptionHandlerHooks = handlerHookNames.stream()
-        .map(name -> new EncryptionExemptionHook())
-        .collect(Collectors.toList());
-
     handlerHooks.addAll(auditHandlerHooks);
-    handlerHooks.addAll(encryptionHandlerHooks);
+    if (!cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED)) {
+      List<EncryptionExemptionHook> encryptionHandlerHooks = handlerHookNames.stream()
+          .map(name -> new EncryptionExemptionHook())
+          .collect(Collectors.toList());
+      handlerHooks.addAll(encryptionHandlerHooks);
+    }
 
     // Run http service on random port
     NettyHttpService.Builder httpServiceBuilder = commonNettyHttpServiceFactory

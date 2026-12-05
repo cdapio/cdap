@@ -30,6 +30,9 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.metadata.MetadataEntityCodec;
 import io.cdap.cdap.common.security.AuditDetail;
 import io.cdap.cdap.common.security.AuditPolicy;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
+import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
 import io.cdap.cdap.data2.metadata.MetadataCompatibility;
 import io.cdap.cdap.proto.EntityScope;
 import io.cdap.cdap.proto.ProgramType;
@@ -123,17 +126,30 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
   private final MetadataAdmin metadataAdmin;
   private final AccessEnforcer accessEnforcer;
   private final AuthenticationContext authenticationContext;
+  private final InternalCallAuthorizer internalCallAuthorizer;
 
+  /**
+   * Constructs a {@link MetadataHttpHandler}.
+   *
+   * @param metadataAdmin metadata admin service
+   * @param accessEnforcer authorization enforcer for public metadata endpoints
+   * @param authenticationContext caller authentication context
+   * @param internalCallAuthorizer authorizer enforcing {@code SYSTEM}-only internal mutations
+   */
   @Inject
   MetadataHttpHandler(MetadataAdmin metadataAdmin,
-      AccessEnforcer accessEnforcer, AuthenticationContext authenticationContext) {
+      AccessEnforcer accessEnforcer, AuthenticationContext authenticationContext,
+      InternalCallAuthorizer internalCallAuthorizer) {
     this.metadataAdmin = metadataAdmin;
     this.accessEnforcer = accessEnforcer;
     this.authenticationContext = authenticationContext;
+    this.internalCallAuthorizer = internalCallAuthorizer;
   }
 
   @GET
   @Path("/**/metadata")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void getMetadata(HttpRequest request, HttpResponder responder,
       @Nullable @QueryParam("scope") String scope,
       @Nullable @QueryParam("type") String type,
@@ -155,6 +171,8 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
 
   @GET
   @Path("/**/metadata/properties")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void getProperties(HttpRequest request, HttpResponder responder,
       @QueryParam("scope") String scope,
       @QueryParam("type") String type,
@@ -176,6 +194,8 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
 
   @GET
   @Path("/**/metadata/tags")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void getTags(HttpRequest request, HttpResponder responder,
       @QueryParam("scope") String scope,
       @QueryParam("type") String type,
@@ -198,6 +218,8 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
   @POST
   @Path("/**/metadata/properties")
   @AuditPolicy(AuditDetail.REQUEST_BODY)
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void addProperties(FullHttpRequest request, HttpResponder responder,
       @QueryParam("type") String type,
       @QueryParam("async") @DefaultValue("false") Boolean async)
@@ -213,6 +235,8 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
   @POST
   @Path("/**/metadata/tags")
   @AuditPolicy(AuditDetail.REQUEST_BODY)
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void addTags(FullHttpRequest request, HttpResponder responder,
       @QueryParam("type") String type,
       @QueryParam("async") @DefaultValue("false") Boolean async)
@@ -227,6 +251,8 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
 
   @DELETE
   @Path("/**/metadata")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void removeMetadata(HttpRequest request, HttpResponder responder,
       @QueryParam("type") String type,
       @QueryParam("async") @DefaultValue("false") Boolean async) throws Exception {
@@ -239,6 +265,8 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
 
   @DELETE
   @Path("/**/metadata/properties")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void removeProperties(HttpRequest request, HttpResponder responder,
       @QueryParam("type") String type,
       @QueryParam("async") @DefaultValue("false") Boolean async) throws Exception {
@@ -252,6 +280,8 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
 
   @DELETE
   @Path("/**/metadata/properties/{property}")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void removeProperty(HttpRequest request, HttpResponder responder,
       @PathParam("property") String property,
       @QueryParam("type") String type,
@@ -268,6 +298,8 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
 
   @DELETE
   @Path("/**/metadata/tags")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void removeTags(HttpRequest request, HttpResponder responder,
       @QueryParam("type") String type,
       @QueryParam("async") @DefaultValue("false") Boolean async) throws Exception {
@@ -281,6 +313,8 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
 
   @DELETE
   @Path("/**/metadata/tags/{tag}")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void removeTag(HttpRequest request, HttpResponder responder,
       @PathParam("tag") String tag,
       @QueryParam("type") String type,
@@ -293,9 +327,14 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
         String.format("Metadata tag %s for %s deleted successfully.", tag, metadataEntity));
   }
 
+  /**
+   * Applies an internal create metadata mutation; restricted strictly to {@code SYSTEM} callers.
+   */
   @POST
   @Path("/metadata-internals/create")
-  public void create(FullHttpRequest request, HttpResponder responder) throws IOException {
+  @EndpointAuth(tiers = {CallerTrustTier.SYSTEM})
+  public void create(FullHttpRequest request, HttpResponder responder) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     MetadataMutation.Create createMutation =
         GSON_INTERNAL.fromJson(request.content().toString(StandardCharsets.UTF_8),
             MetadataMutation.Create.class);
@@ -303,9 +342,14 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
     responder.sendString(HttpResponseStatus.OK, "Create Metadata mutation applied successfully.");
   }
 
+  /**
+   * Applies an internal update metadata mutation; restricted strictly to {@code SYSTEM} callers.
+   */
   @POST
   @Path("/metadata-internals/update")
-  public void update(FullHttpRequest request, HttpResponder responder) throws IOException {
+  @EndpointAuth(tiers = {CallerTrustTier.SYSTEM})
+  public void update(FullHttpRequest request, HttpResponder responder) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     MetadataMutation.Update updateMutation =
         GSON_INTERNAL.fromJson(request.content().toString(StandardCharsets.UTF_8),
             MetadataMutation.Update.class);
@@ -313,9 +357,14 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
     responder.sendString(HttpResponseStatus.OK, "Update Metadata mutation applied successfully.");
   }
 
+  /**
+   * Applies an internal drop metadata mutation; restricted strictly to {@code SYSTEM} callers.
+   */
   @DELETE
   @Path("/metadata-internals/drop")
-  public void drop(FullHttpRequest request, HttpResponder responder) throws IOException {
+  @EndpointAuth(tiers = {CallerTrustTier.SYSTEM})
+  public void drop(FullHttpRequest request, HttpResponder responder) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     MetadataMutation.Drop dropMutation =
         GSON_INTERNAL.fromJson(request.content().toString(StandardCharsets.UTF_8),
             MetadataMutation.Drop.class);
@@ -323,9 +372,14 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
     responder.sendString(HttpResponseStatus.OK, "Drop Metadata mutation applied successfully.");
   }
 
+  /**
+   * Applies an internal remove metadata mutation; restricted strictly to {@code SYSTEM} callers.
+   */
   @DELETE
   @Path("/metadata-internals/remove")
-  public void remove(FullHttpRequest request, HttpResponder responder) throws IOException {
+  @EndpointAuth(tiers = {CallerTrustTier.SYSTEM})
+  public void remove(FullHttpRequest request, HttpResponder responder) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     MetadataMutation.Remove removeMutation =
         GSON_INTERNAL.fromJson(request.content().toString(StandardCharsets.UTF_8),
             MetadataMutation.Remove.class);
@@ -333,9 +387,14 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
     responder.sendString(HttpResponseStatus.OK, "Remove Metadata mutation applied successfully.");
   }
 
+  /**
+   * Applies a batch of internal metadata mutations; restricted strictly to {@code SYSTEM} callers.
+   */
   @POST
   @Path("/metadata-internals/batch")
-  public void batch(FullHttpRequest request, HttpResponder responder) throws IOException {
+  @EndpointAuth(tiers = {CallerTrustTier.SYSTEM})
+  public void batch(FullHttpRequest request, HttpResponder responder) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     List<MetadataMutation> mutations =
         GSON_INTERNAL.fromJson(request.content().toString(StandardCharsets.UTF_8),
             LIST_MUTATION_TYPE);
@@ -345,6 +404,8 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
 
   @GET
   @Path("/metadata/search")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void searchMetadata(HttpRequest request, HttpResponder responder,
       @Nullable @QueryParam("namespaces") List<String> namespaces,
       @Nullable @QueryParam("scope") String scope,
@@ -373,6 +434,8 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
 
   @GET
   @Path("/namespaces/{namespace-id}/metadata/search")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void searchNamespace(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @Nullable @QueryParam("scope") String scope,
