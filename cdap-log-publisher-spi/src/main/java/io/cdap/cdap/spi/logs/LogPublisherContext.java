@@ -16,6 +16,7 @@
 
 package io.cdap.cdap.spi.logs;
 
+import java.util.Collections;
 import java.util.Map;
 
 /**
@@ -30,4 +31,14 @@ public interface LogPublisherContext {
    * @return unmodifiable properties for the log publisher.
    */
   Map<String, String> getProperties();
+
+  /**
+   * Returns HTTP authentication headers to attach to remote token-endpoint requests.
+   * Implementations may mint short-lived credentials lazily on each call.
+   *
+   * @return map of HTTP header names to values for remote token-endpoint authentication
+   */
+  default Map<String, String> getTokenEndpointAuthHeaders() {
+    return Collections.emptyMap();
+  }
 }

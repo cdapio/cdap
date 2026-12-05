@@ -38,6 +38,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -266,6 +267,52 @@ public class DataprocConfTest {
 
     for (String payload : malformedPayloads) {
       assertParseRejected(createConf(payload), Exception.class, canaryPrivateKey);
+    }
+  }
+
+  @Test
+  public void testTokenEndpointSendsAuthHeadersAndRefreshesLazily() throws Exception {
+    List<String> observedTokens = new CopyOnWriteArrayList<>();
+    HttpServer server = HttpServer.create(new InetSocketAddress(IPV4_LOOPBACK, 0), 0);
+    server.createContext("/worker-token-auth", exchange -> {
+      String tokenHeader = exchange.getRequestHeaders().getFirst("X-CDAP-Worker-Client-Token");
+      if (tokenHeader == null || !tokenHeader.startsWith("CDAP-Internal dispatch-")) {
+        byte[] forbidden = "forbidden".getBytes(StandardCharsets.UTF_8);
+        exchange.sendResponseHeaders(403, forbidden.length);
+        try (OutputStream os = exchange.getResponseBody()) {
+          os.write(forbidden);
+        }
+        return;
+      }
+      observedTokens.add(tokenHeader);
+      byte[] body = ("{\"access_token\":\"sa-token-" + observedTokens.size()
+          + "\",\"expires_in\":3600}").getBytes(StandardCharsets.UTF_8);
+      exchange.sendResponseHeaders(200, body.length);
+      try (OutputStream os = exchange.getResponseBody()) {
+        os.write(body);
+      }
+    });
+    server.start();
+    try {
+      String endpoint = "http://127.0.0.1:" + server.getAddress().getPort() + "/worker-token-auth";
+      Map<String, String> props = new HashMap<>();
+      props.put(DataprocConf.PROJECT_ID_KEY, "test-project");
+      props.put("region", "us-central1");
+      props.put(DataprocConf.TOKEN_ENDPOINT_KEY, endpoint);
+
+      AtomicInteger minted = new AtomicInteger();
+      DataprocConf conf = DataprocConf.create(props, () -> Collections.singletonMap(
+          "X-CDAP-Worker-Client-Token", "CDAP-Internal dispatch-" + minted.incrementAndGet()));
+      GoogleCredentials credentials = conf.getComputeCredential();
+
+      Assert.assertEquals("sa-token-1", credentials.getAccessToken().getTokenValue());
+      Assert.assertEquals(Collections.singletonList("CDAP-Internal dispatch-1"), observedTokens);
+
+      Assert.assertEquals("sa-token-2", credentials.refreshAccessToken().getTokenValue());
+      Assert.assertEquals(2, observedTokens.size());
+      Assert.assertEquals("CDAP-Internal dispatch-2", observedTokens.get(1));
+    } finally {
+      server.stop(0);
     }
   }
 

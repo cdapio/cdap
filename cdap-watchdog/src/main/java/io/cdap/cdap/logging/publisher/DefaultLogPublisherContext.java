@@ -21,6 +21,8 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.spi.logs.LogPublisherContext;
 import java.util.Collections;
 import java.util.Map;
+import java.util.Objects;
+import java.util.function.Supplier;
 
 /**
  * A context implementation for log publishers that provides configuration properties scoped to a
@@ -29,6 +31,7 @@ import java.util.Map;
 public class DefaultLogPublisherContext implements LogPublisherContext {
 
   private final Map<String, String> properties;
+  private final Supplier<Map<String, String>> tokenAuthHeadersSupplier;
 
   /**
    * Constructs a DefaultLogPublisherContext with configuration properties specific to the
@@ -38,12 +41,33 @@ public class DefaultLogPublisherContext implements LogPublisherContext {
    * @param providerName The name of the log publisher.
    */
   public DefaultLogPublisherContext(CConfiguration cConf, String providerName) {
+    this(cConf, providerName, Collections::emptyMap);
+  }
+
+  /**
+   * Constructs a DefaultLogPublisherContext with configuration properties and a remote
+   * token-endpoint authentication header supplier.
+   *
+   * @param cConf                    The configuration object containing the properties.
+   * @param providerName             The name of the log publisher.
+   * @param tokenAuthHeadersSupplier Supplier of HTTP authentication headers for remote
+   *                                 token-endpoint calls.
+   */
+  public DefaultLogPublisherContext(CConfiguration cConf, String providerName,
+      Supplier<Map<String, String>> tokenAuthHeadersSupplier) {
     String prefix = String.format("%s.%s.", Constants.Logging.LOG_PUBLISHER_PREFIX, providerName);
     this.properties = Collections.unmodifiableMap(cConf.getPropsWithPrefix(prefix));
+    this.tokenAuthHeadersSupplier = Objects.requireNonNull(
+        tokenAuthHeadersSupplier, "tokenAuthHeadersSupplier");
   }
 
   @Override
   public Map<String, String> getProperties() {
     return properties;
+  }
+
+  @Override
+  public Map<String, String> getTokenEndpointAuthHeaders() {
+    return tokenAuthHeadersSupplier.get();
   }
 }

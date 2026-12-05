@@ -17,6 +17,7 @@
 package io.cdap.cdap.spi.metadata;
 
 import io.cdap.cdap.api.annotation.Beta;
+import java.util.Collections;
 import java.util.Map;
 
 /**
@@ -39,4 +40,14 @@ public interface MetadataConsumerContext {
    * Returns a {@link MetadataConsumerMetrics} object configured based on {@code context}.
    */
   MetadataConsumerMetrics getMetrics(Map<String, String> context);
+
+  /**
+   * Returns HTTP authentication headers to attach to remote token-endpoint requests.
+   * Implementations may mint short-lived credentials lazily on each call.
+   *
+   * @return map of HTTP header names to values for remote token-endpoint authentication
+   */
+  default Map<String, String> getTokenEndpointAuthHeaders() {
+    return Collections.emptyMap();
+  }
 }

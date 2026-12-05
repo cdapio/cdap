@@ -1,5 +1,5 @@
 /*
- * Copyright © 2021 Cask Data, Inc.
+ * Copyright © 2021-2026 Cask Data, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you may not
  * use this file except in compliance with the License. You may obtain a copy of
@@ -16,16 +16,31 @@
 
 package io.cdap.cdap.security.auth.context;
 
+import com.google.inject.Inject;
+import io.cdap.cdap.common.security.auth.WorkerRoleTokenSupplier;
 import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.proto.security.Principal;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
+import java.io.IOException;
+import javax.annotation.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
- * Authentication context for workers.
+ * Authentication context for untrusted worker pods ({@code TaskWorker} and {@code PreviewRunner}).
+ *
+ * <p>Propagates the active request's wrapped credential from {@link SecurityRequestContext} when
+ * present; otherwise acquires a signed worker role token from the co-located sidecar via
+ * {@link WorkerRoleTokenSupplier}.
  */
 public class WorkerAuthenticationContext implements AuthenticationContext {
 
+  private static final Logger LOG = LoggerFactory.getLogger(WorkerAuthenticationContext.class);
+
+  /**
+   * Legacy placeholder retained strictly during Phase 2 dual-accept before deletion in Phase 4.
+   */
   public static final String EMPTY_WORKER_CREDENTIAL = "empty-worker-user-credential";
 
   private static final Principal EMPTY_PRINCIPAL = new Principal("empty-worker-user-id",
@@ -33,20 +48,40 @@ public class WorkerAuthenticationContext implements AuthenticationContext {
       new Credential(EMPTY_WORKER_CREDENTIAL,
           Credential.CredentialType.INTERNAL));
 
+  @Nullable
+  private volatile WorkerRoleTokenSupplier workerRoleTokenSupplier;
+
   /**
-   * Return {@link Principal} associated with current request stored in {@link
-   * SecurityRequestContext}. Typically, there is always a {@link Principal} as worker normally
-   * performs some operations on behalf of end user, thus the {@link Principal} should capture the
-   * credential of end user. But when there is none, use placeholder values to construct the {@link
-   * Principal}.
+   * Default constructor used by Guice.
    */
+  @Inject
+  WorkerAuthenticationContext() {
+  }
+
+  /**
+   * Optionally injects the pod's singleton {@link WorkerRoleTokenSupplier}.
+   *
+   * @param workerRoleTokenSupplier sidecar worker role token supplier
+   */
+  @Inject(optional = true)
+  void setWorkerRoleTokenSupplier(@Nullable WorkerRoleTokenSupplier workerRoleTokenSupplier) {
+    this.workerRoleTokenSupplier = workerRoleTokenSupplier;
+  }
+
   @Override
   public Principal getPrincipal() {
-    // By default, assume the principal comes from a user request and handle accordingly using SecurityRequestContext.
     String userId = SecurityRequestContext.getUserId();
     Credential userCredential = SecurityRequestContext.getUserCredential();
     if (userId != null && userCredential != null) {
       return new Principal(userId, Principal.PrincipalType.USER, userCredential);
+    }
+    WorkerRoleTokenSupplier supplier = workerRoleTokenSupplier;
+    if (supplier != null) {
+      try {
+        return supplier.getRolePrincipal();
+      } catch (IOException e) {
+        LOG.debug("Sidecar worker role token unavailable: {}", e.getMessage());
+      }
     }
     return EMPTY_PRINCIPAL;
   }

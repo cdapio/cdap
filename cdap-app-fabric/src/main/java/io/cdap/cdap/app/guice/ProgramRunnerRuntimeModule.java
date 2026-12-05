@@ -21,6 +21,7 @@ import com.google.inject.Scopes;
 import com.google.inject.util.Modules;
 import io.cdap.cdap.app.runtime.ProgramRunner;
 import io.cdap.cdap.app.runtime.ProgramStateWriter;
+import io.cdap.cdap.common.internal.remote.RemoteTaskExecutorModule;
 import io.cdap.cdap.common.runtime.RuntimeModule;
 import io.cdap.cdap.internal.app.program.MessagingProgramStatePublisher;
 import io.cdap.cdap.internal.app.program.MessagingProgramStateWriter;
@@ -35,6 +36,7 @@ public final class ProgramRunnerRuntimeModule extends RuntimeModule {
   public Module getInMemoryModules() {
     // No remote execution module in unit-test
     return Modules.combine(new InMemoryProgramRunnerModule(),
+        new RemoteTaskExecutorModule(),
         new ProgramStateWriterModule());
   }
 
@@ -42,6 +44,7 @@ public final class ProgramRunnerRuntimeModule extends RuntimeModule {
   public Module getStandaloneModules() {
     return Modules.combine(new InMemoryProgramRunnerModule(),
         new RemoteExecutionProgramRunnerModule(),
+        new RemoteTaskExecutorModule(),
         new ProgramStateWriterModule());
   }
 
