@@ -87,6 +87,7 @@ import io.cdap.cdap.proto.id.TopicId;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.netty.handler.codec.http.HttpRequest;
 import java.io.ByteArrayOutputStream;
@@ -177,6 +178,7 @@ public class RuntimeHandlerMessageValidationTest {
         new AuthenticationContextModules().getNoOpModule(),
         new AuthorizationEnforcementModule().getNoOpModules(),
         new CoreSecurityRuntimeModule().getInMemoryModules(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new RuntimeServerModule() {
           @Override
           protected void bindRequestValidator() {
@@ -543,6 +545,7 @@ public class RuntimeHandlerMessageValidationTest {
         new AuthenticationContextModules().getNoOpModule(),
         new AuthorizationEnforcementModule().getNoOpModules(),
         new CoreSecurityRuntimeModule().getInMemoryModules(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new RuntimeServerModule() {
           @Override
           protected void bindRequestValidator() {

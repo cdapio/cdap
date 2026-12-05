@@ -136,7 +136,9 @@ import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AccessControllerInstantiator;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
+import io.cdap.cdap.security.spi.authentication.UnauthenticatedException;
 import io.cdap.cdap.security.spi.authenticator.RemoteAuthenticator;
 import io.cdap.cdap.security.spi.authorization.AccessControllerSpi;
 import io.cdap.cdap.security.spi.authorization.NoOpAccessController;
@@ -217,7 +219,8 @@ public class RuntimeTokenEndToEndTest {
       NamespaceId.SYSTEM.getNamespace(), "pipeline", ProgramType.SERVICE, "studio");
   private static final long POLL_TIME_MS = 100L;
   private static final long REPLICATION_TIMEOUT_MS = 10_000L;
-  private static final long EXCHANGE_TOKEN_TTL_MS = TimeUnit.MINUTES.toMillis(5);
+  private static final long SYSTEM_TOKEN_TTL_MS = TimeUnit.MINUTES.toMillis(5);
+  private static final long EXCHANGE_TOKEN_TTL_MS = TimeUnit.SECONDS.toMillis(60);
   private static final String CONTAINER_USER = "container-user";
 
   @Rule
@@ -292,6 +295,7 @@ public class RuntimeTokenEndToEndTest {
         new StorageModule(),
         new MessagingServerRuntimeModule().getInMemoryModules(),
         new CoreSecurityRuntimeModule().getInMemoryModules(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new AuthenticationContextModules().getNoOpModule(),
         new AuthorizationEnforcementModule().getNoOpModules(),
         new AbstractModule() {
@@ -479,10 +483,10 @@ public class RuntimeTokenEndToEndTest {
     Services.stopAndWait(runtimeServer);
     runtimeServer = startRuntimeServer(false);
 
-    // Same client and same token now pass through in report-only mode with exchanged token
+    // Same client and same token now pass through in report-only mode with re-signed RUNTIME token
     assertCallbackStatus(client, wfRun, Constants.Service.SECURE_STORE_SERVICE,
         "v3/namespaces/ns1/securekeys/sec-bad", HttpURLConnection.HTTP_OK);
-    assertExchangedInternalToken(appFabricHandler.capture.pollLast(), runtimeToken);
+    assertExchangedRuntimeToken(appFabricHandler.capture.pollLast(), runtimeToken, wfRun);
     Assert.assertEquals(callsBefore + 1, appFabricHandler.capture.getCallCount());
     Assert.assertEquals(2L, counter("runtime.token.validation.failure.secret"));
   }
@@ -542,10 +546,10 @@ public class RuntimeTokenEndToEndTest {
 
     RemoteClient callbackClient = createCallbackClient(mintedToken);
 
-    // Allowed callback passes with exchanged INTERNAL token; out-of-scope & disallowed API fail
+    // Allowed callback passes with re-signed 60s RUNTIME token; out-of-scope & disallowed API fail
     assertCallbackStatus(callbackClient, wfRun, Constants.Service.SECURE_STORE_SERVICE,
         "v3/namespaces/ns1/securekeys/sec-ok", HttpURLConnection.HTTP_OK);
-    assertExchangedInternalToken(appFabricHandler.capture.pollLast(), mintedToken);
+    assertExchangedRuntimeToken(appFabricHandler.capture.pollLast(), mintedToken, wfRun);
     assertCallbackForbidden(callbackClient, wfRun, Constants.Service.SECURE_STORE_SERVICE,
         "v3/namespaces/ns1/securekeys/sec-bad");
     Assert.assertEquals(1L, counter("runtime.token.validation.failure.secret"));
@@ -574,21 +578,21 @@ public class RuntimeTokenEndToEndTest {
       RemoteClient legacyCallbackClient, RuntimeClient runtimeMsgClient, String runtimeToken,
       String legacyToken, ProgramRunId wfRun, ProgramRunId otherRun, TopicId logTopic,
       TopicId metricsTopic, TopicId statusTopic) throws Exception {
-    // Allowed callbacks succeed, exchange RUNTIME -> INTERNAL token, set CDAP-UserId=runtime,
+    // Allowed callbacks succeed, re-sign into a 60s run-bound RUNTIME token, set CDAP-UserId=runtime,
     // and strip outbound Authorization header
     assertCallbackStatus(runtimeCallbackClient, wfRun, Constants.Service.SECURE_STORE_SERVICE,
         "v3/namespaces/ns1/securekeys/sec-ok", HttpURLConnection.HTTP_OK);
-    assertExchangedInternalToken(appFabricHandler.capture.pollLast(), runtimeToken);
+    assertExchangedRuntimeToken(appFabricHandler.capture.pollLast(), runtimeToken, wfRun);
 
     assertCallbackStatus(runtimeCallbackClient, wfRun, STUDIO_SERVICE,
         "v3/namespaces/system/apps/pipeline/services/studio/methods/v1/contexts/ns1/connections/conn_ok",
         HttpURLConnection.HTTP_OK);
-    assertExchangedInternalToken(studioHandler.capture.pollLast(), runtimeToken);
+    assertExchangedRuntimeToken(studioHandler.capture.pollLast(), runtimeToken, wfRun);
 
     assertCallbackStatus(runtimeCallbackClient, wfRun, STUDIO_SERVICE,
         "v3/namespaces/system/apps/pipeline/services/studio/methods/v1/oauth/provider/prov/credential/cred-ok",
         HttpURLConnection.HTTP_OK);
-    assertExchangedInternalToken(studioHandler.capture.pollLast(), runtimeToken);
+    assertExchangedRuntimeToken(studioHandler.capture.pollLast(), runtimeToken, wfRun);
 
     // Out-of-scope secret and disallowed API are forwarded in report-only and counted
     assertCallbackStatus(runtimeCallbackClient, wfRun, Constants.Service.SECURE_STORE_SERVICE,
@@ -599,17 +603,11 @@ public class RuntimeTokenEndToEndTest {
         "v3/namespaces/ns1/apps", HttpURLConnection.HTTP_OK);
     Assert.assertEquals(1L, counter("runtime.token.validation.failure.api_not_allowed"));
 
-    // Legacy INTERNAL token on scoped run is forwarded un-exchanged in report-only and counted,
-    // with RuntimeIdentityHandler's CDAP-UserId=runtime and stripped Authorization header
+    // Legacy INTERNAL token on scoped run is counted in report-only and re-signed into a 60s
+    // run-bound RUNTIME token so internal services never receive legacy (INTERNAL, "runtime") tokens
     assertCallbackStatus(legacyCallbackClient, wfRun, Constants.Service.SECURE_STORE_SERVICE,
         "v3/namespaces/ns1/securekeys/sec-ok", HttpURLConnection.HTTP_OK);
-    CapturedRequest legacyCaptured = appFabricHandler.capture.pollLast();
-    Assert.assertNotNull(legacyCaptured);
-    Assert.assertEquals(Credential.CREDENTIAL_TYPE_INTERNAL + " " + legacyToken,
-        legacyCaptured.runtimeTokenHeader);
-    Assert.assertEquals(Constants.Security.Authentication.RUNTIME_IDENTITY,
-        legacyCaptured.userIdHeader);
-    Assert.assertNull(legacyCaptured.authorizationHeader);
+    assertExchangedRuntimeToken(appFabricHandler.capture.pollLast(), legacyToken, wfRun);
     Assert.assertEquals(1L, counter("runtime.token.validation.failure.legacy_token"));
 
     // RuntimeClient messages: own + foreign metric and status are both relayed in report-only
@@ -633,20 +631,20 @@ public class RuntimeTokenEndToEndTest {
   private void verifyEnforcingCallbacksAndAuth(RemoteClient runtimeCallbackClient,
       RemoteClient legacyCallbackClient, String runtimeToken, String legacyToken,
       ProgramRunId wfRun) throws Exception {
-    // Allowed GET callbacks continue to succeed with exchanged INTERNAL tokens
+    // Allowed GET callbacks continue to succeed with re-signed 60s RUNTIME tokens
     assertCallbackStatus(runtimeCallbackClient, wfRun, Constants.Service.SECURE_STORE_SERVICE,
         "v3/namespaces/ns1/securekeys/sec-ok", HttpURLConnection.HTTP_OK);
-    assertExchangedInternalToken(appFabricHandler.capture.pollLast(), runtimeToken);
+    assertExchangedRuntimeToken(appFabricHandler.capture.pollLast(), runtimeToken, wfRun);
 
     assertCallbackStatus(runtimeCallbackClient, wfRun, STUDIO_SERVICE,
         "v3/namespaces/system/apps/pipeline/services/studio/methods/v1/contexts/ns1/connections/conn_ok",
         HttpURLConnection.HTTP_OK);
-    assertExchangedInternalToken(studioHandler.capture.pollLast(), runtimeToken);
+    assertExchangedRuntimeToken(studioHandler.capture.pollLast(), runtimeToken, wfRun);
 
     assertCallbackStatus(runtimeCallbackClient, wfRun, STUDIO_SERVICE,
         "v3/namespaces/system/apps/pipeline/services/studio/methods/v1/oauth/provider/prov/credential/cred-ok",
         HttpURLConnection.HTTP_OK);
-    assertExchangedInternalToken(studioHandler.capture.pollLast(), runtimeToken);
+    assertExchangedRuntimeToken(studioHandler.capture.pollLast(), runtimeToken, wfRun);
 
     // Allowed and disallowed PUT/DELETE body-rule callbacks on dataset.service
     String localDatasetName = "localDs." + wfRun.getRun();
@@ -656,7 +654,7 @@ public class RuntimeTokenEndToEndTest {
         Constants.Service.DATASET_MANAGER, "v3/namespaces/ns1/data/datasets/" + localDatasetName,
         tableDatasetBody);
     Assert.assertEquals(HttpURLConnection.HTTP_OK, putAllowed.getResponseCode());
-    assertExchangedInternalToken(datasetHandler.capture.pollLast(), runtimeToken);
+    assertExchangedRuntimeToken(datasetHandler.capture.pollLast(), runtimeToken, wfRun);
     Assert.assertEquals(tableDatasetBody, datasetHandler.lastPutBody.getAndSet(null));
 
     String customDatasetBody = GSON.toJson(new DatasetInstanceConfiguration(
@@ -672,7 +670,7 @@ public class RuntimeTokenEndToEndTest {
         Constants.Service.DATASET_MANAGER, "v3/namespaces/ns1/data/datasets/" + localDatasetName,
         null);
     Assert.assertEquals(HttpURLConnection.HTTP_OK, deleteAllowed.getResponseCode());
-    assertExchangedInternalToken(datasetHandler.capture.pollLast(), runtimeToken);
+    assertExchangedRuntimeToken(datasetHandler.capture.pollLast(), runtimeToken, wfRun);
 
     int datasetCallsAfterAllowedDelete = datasetHandler.capture.getCallCount();
     assertCallbackForbidden(runtimeCallbackClient, HttpMethod.DELETE, wfRun,
@@ -860,6 +858,7 @@ public class RuntimeTokenEndToEndTest {
         new UserCredentialAeadEncryptionModule(),
         new AuthenticationContextModules().getNoOpModule(),
         new AuthorizationEnforcementModule().getNoOpModules(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.PREVIEW_RUNNER),
         new MessagingServerRuntimeModule().getInMemoryModules(),
         new AbstractModule() {
           @Override
@@ -951,9 +950,8 @@ public class RuntimeTokenEndToEndTest {
   private void verifyTamperedRuntimeToken(String runtimeToken, ProgramRunId wfRun,
       TopicId logTopic) throws Exception {
     String tamperedRuntimeToken = tamperToken(runtimeToken);
-    assertCallbackStatus(createCallbackClient(tamperedRuntimeToken), wfRun,
-        Constants.Service.SECURE_STORE_SERVICE, "v3/namespaces/ns1/securekeys/sec-ok",
-        HttpURLConnection.HTTP_UNAUTHORIZED);
+    assertCallbackInternalAuthError(createCallbackClient(tamperedRuntimeToken), wfRun,
+        Constants.Service.SECURE_STORE_SERVICE, "v3/namespaces/ns1/securekeys/sec-ok");
     try {
       createRuntimeClient(tamperedRuntimeToken).sendMessages(wfRun, logTopic,
           Collections.singletonList(encodeLogMessage(wfRun, "tampered")).iterator());
@@ -1045,6 +1043,7 @@ public class RuntimeTokenEndToEndTest {
         RemoteAuthenticatorModules.getNoOpModule(),
         new AuthenticationContextModules().getMasterModule(),
         new AuthorizationEnforcementModule().getMasterModule(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new RuntimeServerModule() {
           @Override
           protected void bindLogProcessor() {
@@ -1235,22 +1234,36 @@ public class RuntimeTokenEndToEndTest {
           client.requestBuilder(HttpMethod.GET,
               callbackPath(urlRunId, targetService, targetPath)).build(),
           Idempotency.NONE);
-      Assert.fail("Expected ServiceException from InternalAccessEnforcer, got HTTP "
+      Assert.fail("Expected UnauthenticatedException (401) from StrictCredentialVerifier, got HTTP "
           + response.getResponseCode());
-    } catch (ServiceException expected) {
-      Assert.assertEquals(HttpURLConnection.HTTP_INTERNAL_ERROR, expected.getStatusCode());
+    } catch (UnauthenticatedException expected) {
+      // expected HTTP 401 at channel boundary
     }
   }
 
-  private void assertExchangedInternalToken(@Nullable CapturedRequest captured,
-      String incomingRuntimeToken) throws Exception {
+  private void assertExchangedRuntimeToken(@Nullable CapturedRequest captured,
+      String incomingRuntimeToken, ProgramRunId expectedRunId) throws Exception {
     Assert.assertNotNull("Expected downstream request to be captured", captured);
     Assert.assertEquals(Constants.Security.Authentication.RUNTIME_IDENTITY, captured.userIdHeader);
     Assert.assertNull("Authorization header must be stripped on forwarded request",
         captured.authorizationHeader);
-    UserIdentity identity = assertSystemInternalToken(
-        captured.runtimeTokenHeader, incomingRuntimeToken);
-    Assert.assertEquals(Constants.Security.Authentication.RUNTIME_IDENTITY, identity.getUsername());
+    Assert.assertNotNull("Expected forwarded X-CDAP-Runtime-Token header",
+        captured.runtimeTokenHeader);
+    String prefix = Credential.CREDENTIAL_TYPE_INTERNAL + " ";
+    Assert.assertTrue("Expected CDAP-Internal prefix: " + captured.runtimeTokenHeader,
+        captured.runtimeTokenHeader.startsWith(prefix));
+    String forwardedBase64 = captured.runtimeTokenHeader.substring(prefix.length()).trim();
+    Assert.assertNotEquals(
+        "Forwarded token must be freshly re-signed, not the incoming token",
+        incomingRuntimeToken, forwardedBase64);
+
+    AccessToken decoded = accessTokenCodec.decode(Base64.getDecoder().decode(forwardedBase64));
+    tokenManager.validateSecret(decoded);
+    UserIdentity identity = decoded.getIdentifier();
+    Assert.assertEquals(UserIdentity.IdentifierType.RUNTIME, identity.getIdentifierType());
+    Assert.assertEquals(GSON.toJson(expectedRunId), identity.getUsername());
+    long ttlMs = identity.getExpireTimestamp() - identity.getIssueTimestamp();
+    Assert.assertEquals(EXCHANGE_TOKEN_TTL_MS, ttlMs);
   }
 
   private UserIdentity assertSystemInternalToken(@Nullable String tokenHeaderValue,
@@ -1269,7 +1282,7 @@ public class RuntimeTokenEndToEndTest {
     UserIdentity identity = decoded.getIdentifier();
     Assert.assertEquals(UserIdentity.IdentifierType.INTERNAL, identity.getIdentifierType());
     long ttlMs = identity.getExpireTimestamp() - identity.getIssueTimestamp();
-    Assert.assertEquals(EXCHANGE_TOKEN_TTL_MS, ttlMs);
+    Assert.assertEquals(SYSTEM_TOKEN_TTL_MS, ttlMs);
     return identity;
   }
 

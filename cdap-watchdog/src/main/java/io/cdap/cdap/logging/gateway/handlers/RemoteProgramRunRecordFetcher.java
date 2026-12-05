@@ -18,9 +18,11 @@ package io.cdap.cdap.logging.gateway.handlers;
 
 import com.google.gson.Gson;
 import com.google.inject.Inject;
+import com.google.inject.name.Named;
 import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
+import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.internal.app.store.RunRecordDetail;
@@ -43,7 +45,29 @@ public class RemoteProgramRunRecordFetcher implements ProgramRunRecordFetcher {
 
   private final RemoteClient remoteClient;
 
+  /**
+   * Constructs a {@link RemoteProgramRunRecordFetcher} authenticating outbound calls with the
+   * service-scoped internal authenticator so lookups succeed on non-{@code SYSTEM} request threads.
+   *
+   * @param remoteClientFactory factory constructing remote clients
+   * @param serviceInternalAuthenticator service-scoped internal authenticator
+   */
   @Inject
+  public RemoteProgramRunRecordFetcher(RemoteClientFactory remoteClientFactory,
+      @Named(Constants.Security.Authentication.SERVICE_INTERNAL_AUTHENTICATOR)
+      InternalAuthenticator serviceInternalAuthenticator) {
+    this.remoteClient = remoteClientFactory.createRemoteClient(
+        Constants.Service.APP_FABRIC_HTTP,
+        new DefaultHttpRequestConfig(false),
+        Constants.Gateway.INTERNAL_API_VERSION_3,
+        serviceInternalAuthenticator);
+  }
+
+  /**
+   * Constructs a {@link RemoteProgramRunRecordFetcher} using the factory's default authenticator.
+   *
+   * @param remoteClientFactory factory constructing remote clients
+   */
   public RemoteProgramRunRecordFetcher(RemoteClientFactory remoteClientFactory) {
     // TODO (CDAP-21112): Move HTTP handler from Appfabric processor to server after fixing
     //  ProgramRuntimeService and RunRecordMonitorService.
