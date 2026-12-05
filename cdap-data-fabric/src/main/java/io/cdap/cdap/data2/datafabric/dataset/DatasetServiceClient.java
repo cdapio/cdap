@@ -27,8 +27,11 @@ import io.cdap.cdap.api.service.ServiceUnavailableException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
+import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
+import io.cdap.cdap.common.security.auth.CallerIdentityAccessor;
+import io.cdap.cdap.common.security.auth.VerifiedCaller;
 import io.cdap.cdap.data2.dataset2.ModuleConflictException;
 import io.cdap.cdap.proto.DatasetInstanceConfiguration;
 import io.cdap.cdap.proto.DatasetMeta;
@@ -39,6 +42,7 @@ import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.security.authorization.AuthorizationUtil;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
+import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.common.http.HttpMethod;
 import io.cdap.common.http.HttpRequest;
@@ -72,6 +76,10 @@ public class DatasetServiceClient {
   }.getType();
 
   private final RemoteClient remoteClient;
+  @Nullable
+  private final RemoteClient serviceInternalRemoteClient;
+  @Nullable
+  private final CallerIdentityAccessor callerIdentityAccessor;
   private final NamespaceId namespaceId;
   private final boolean securityEnabled;
   private final boolean kerberosEnabled;
@@ -79,20 +87,42 @@ public class DatasetServiceClient {
   private final AuthenticationContext authenticationContext;
   private final String masterShortUserName;
 
+  /**
+   * Creates a {@link DatasetServiceClient} with an optional service-internal authenticator for
+   * system-namespace and impersonation hops.
+   */
   DatasetServiceClient(NamespaceId namespaceId,
       CConfiguration cConf,
       AuthenticationContext authenticationContext,
-      RemoteClientFactory remoteClientFactory) {
+      RemoteClientFactory remoteClientFactory,
+      @Nullable InternalAuthenticator serviceInternalAuthenticator,
+      @Nullable CallerIdentityAccessor callerIdentityAccessor) {
+    String basePath = String.format("%s/namespaces/%s/data", Constants.Gateway.API_VERSION_3,
+        namespaceId.getNamespace());
     this.remoteClient = remoteClientFactory.createRemoteClient(
-        Constants.Service.DATASET_MANAGER, new DefaultHttpRequestConfig(false),
-        String.format("%s/namespaces/%s/data", Constants.Gateway.API_VERSION_3,
-            namespaceId.getNamespace()));
+        Constants.Service.DATASET_MANAGER, new DefaultHttpRequestConfig(false), basePath);
+    this.serviceInternalRemoteClient = serviceInternalAuthenticator == null
+        ? null
+        : remoteClientFactory.createRemoteClient(Constants.Service.DATASET_MANAGER,
+            new DefaultHttpRequestConfig(false), basePath, serviceInternalAuthenticator);
+    this.callerIdentityAccessor = callerIdentityAccessor;
     this.namespaceId = namespaceId;
     this.securityEnabled = cConf.getBoolean(Constants.Security.ENABLED);
     this.kerberosEnabled = SecurityUtil.isKerberosEnabled(cConf);
     this.authorizationEnabled = cConf.getBoolean(Constants.Security.Authorization.ENABLED);
     this.authenticationContext = authenticationContext;
     this.masterShortUserName = AuthorizationUtil.getEffectiveMasterUser(cConf);
+  }
+
+  /**
+   * Creates a {@link DatasetServiceClient} using only the default authenticator configured on
+   * {@code remoteClientFactory}.
+   */
+  DatasetServiceClient(NamespaceId namespaceId,
+      CConfiguration cConf,
+      AuthenticationContext authenticationContext,
+      RemoteClientFactory remoteClientFactory) {
+    this(namespaceId, cConf, authenticationContext, remoteClientFactory, null, null);
   }
 
   @Nullable
@@ -306,10 +336,11 @@ public class DatasetServiceClient {
 
   private HttpResponse doRequest(HttpRequest.Builder requestBuilder)
       throws DatasetManagementException, UnauthorizedException {
-    HttpRequest request = addUserIdHeader(requestBuilder).build();
+    RemoteClient clientToUse = selectClientAndHeaders(requestBuilder);
+    HttpRequest request = requestBuilder.build();
     try {
       LOG.trace("Executing {} {}", request.getMethod(), request.getURL().getPath());
-      HttpResponse response = remoteClient.execute(request, Idempotency.AUTO);
+      HttpResponse response = clientToUse.execute(request, Idempotency.AUTO);
       LOG.trace("Executed {} {}", request.getMethod(), request.getURL().getPath());
       return response;
     } catch (ServiceUnavailableException e) { // thrown by RemoteClient in case of ConnectException
@@ -319,10 +350,10 @@ public class DatasetServiceClient {
     } catch (SocketTimeoutException e) { // passed through by RemoteClient
       logThreadDump();
       LOG.trace("Caught exception for {} {}", request.getMethod(), request.getURL().getPath(), e);
-      throw new DatasetManagementException(remoteClient.createErrorMessage(request, null), e);
+      throw new DatasetManagementException(clientToUse.createErrorMessage(request, null), e);
     } catch (IOException e) { // other network exceptions
       LOG.trace("Caught exception for {} {}", request.getMethod(), request.getURL().getPath(), e);
-      throw new DatasetManagementException(remoteClient.createErrorMessage(request, null), e);
+      throw new DatasetManagementException(clientToUse.createErrorMessage(request, null), e);
     } catch (Throwable e) { // anything unexpected
       LOG.trace("Caught exception for {} {}", request.getMethod(), request.getURL().getPath(), e);
       throw e;
@@ -334,13 +365,19 @@ public class DatasetServiceClient {
     return callerId != null ? callerId : "unknown http client";
   }
 
-  private HttpRequest.Builder addUserIdHeader(HttpRequest.Builder builder)
+  /**
+   * Selects the {@link RemoteClient} to authenticate this hop without emitting duplicate
+   * {@code CDAP-UserId} headers. System-namespace accesses by the master user and
+   * {@link AuthorizationUtil#authorizeAs} hops use the service-internal authenticator (passing
+   * the impersonated principal in {@code X-CDAP-Impersonation-User}).
+   */
+  private RemoteClient selectClientAndHeaders(HttpRequest.Builder builder)
       throws DatasetManagementException {
     if (LOG.isTraceEnabled()) {
-      builder = builder.addHeader("callerId", Thread.currentThread().getName());
+      builder.addHeader("callerId", Thread.currentThread().getName());
     }
     if (!securityEnabled || !authorizationEnabled) {
-      return builder;
+      return remoteClient;
     }
 
     String currUserShortName;
@@ -350,32 +387,31 @@ public class DatasetServiceClient {
       throw new DatasetManagementException("Unable to get the current user", e);
     }
 
-    // If the request originated from the router and was forwarded to any service other than dataset service, before
-    // going to dataset service via dataset service client, the userId could be set in the SecurityRequestContext.
-    // e.g. deploying an app that contains a dataset.
-    // For user datasets, if a dataset call originates from a program runtime, then find the userId from
-    // UserGroupInformation#getCurrentUser()
-    String userId = authenticationContext.getPrincipal().getName();
-    if (NamespaceId.SYSTEM.equals(namespaceId)) {
-      // For getting a system dataset like MDS, use the system principal, if the current user is the same as the
-      // CDAP kerberos principal. If a user tries to access a system dataset from an app, either:
-      // 1. The request will go through if the user is impersonating as the cdap principal - which means that
-      // impersonation has specifically been configured in this namespace to use the cdap principal; or
-      // 2. The request will fail, if kerberos is enabled and the user is impersonating as a non-cdap user; or
-      // 3. The request will go through, if kerberos is disabled, since the impersonating user will be cdap
+    if (NamespaceId.SYSTEM.equals(namespaceId)
+        && (!kerberosEnabled || currUserShortName.equals(masterShortUserName))
+        && serviceInternalRemoteClient != null) {
+      LOG.trace(
+          "Accessing dataset in system namespace using the service-internal authenticator "
+              + "because current user {} matches CDAP master user {}.",
+          currUserShortName, masterShortUserName);
+      return serviceInternalRemoteClient;
+    }
 
-      // we compare short name, because in some YARN containers launched by CDAP, the current username isn't the full
-      // configured principal
-      if (!kerberosEnabled || currUserShortName.equals(masterShortUserName)) {
-        LOG.trace(
-            "Accessing dataset in system namespace using the system principal because the current user "
-
-                + "{} is the same as the CDAP master user {}.",
-            currUserShortName, masterShortUserName);
-        userId = currUserShortName;
+    if (serviceInternalRemoteClient != null && callerIdentityAccessor != null) {
+      VerifiedCaller verifiedCaller = callerIdentityAccessor.getVerifiedCaller().orElse(null);
+      String requestedUserId = SecurityRequestContext.getUserId();
+      if (verifiedCaller != null && requestedUserId != null
+          && !requestedUserId.equals(verifiedCaller.getPrincipalName())) {
+        // Inside AuthorizationUtil.authorizeAs(impersonatedUser, ...): authenticate this hop as
+        // SYSTEM and pass the impersonated target user explicitly instead of forging CDAP-UserId.
+        builder.addHeader(Constants.Security.Headers.IMPERSONATION_USER, requestedUserId);
+        return serviceInternalRemoteClient;
       }
     }
-    return builder.addHeader(Constants.Security.Headers.USER_ID, userId);
+
+    // Normal hop: RemoteClient's configured InternalAuthenticator attaches the single verified
+    // CDAP-UserId and X-CDAP-Runtime-Token headers from AuthenticationContext.
+    return remoteClient;
   }
 
   private static void logThreadDump() {

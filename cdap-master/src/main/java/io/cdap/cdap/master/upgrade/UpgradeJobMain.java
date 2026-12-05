@@ -82,14 +82,13 @@ public class UpgradeJobMain {
             .setConnectionConfig(connectionConfig)
             .setAppListPageSize(APP_LIST_PAGE_SIZE);
 
-    // If used in proxy mode, attach a user ID header to upgrade jobs.
+    // If used in proxy mode, attach verified internal token (when internal auth is enabled)
+    // and optional proxy user ID header to upgrade jobs.
     CConfiguration cConf = CConfiguration.create();
-    if (SecurityUtil.isProxySecurity(cConf)) {
-      String proxyUserID = cConf.get(Constants.Security.Authentication.PROXY_USER_ID_HEADER);
-      if (proxyUserID == null) {
-        throw new RuntimeException("Invalid proxy user ID header");
-      }
-      clientConfigBuilder.addAdditionalHeader(proxyUserID, UpgradeUserIDProvider.getUserID());
+    try {
+      new UpgradeClientAuthenticator(cConf).configureAuthentication(clientConfigBuilder);
+    } catch (IOException e) {
+      throw new RuntimeException("Failed to configure upgrade client authentication.", e);
     }
 
     ClientConfig clientConfig = clientConfigBuilder.build();

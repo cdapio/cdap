@@ -17,9 +17,11 @@
 package io.cdap.cdap.messaging.client;
 
 import com.google.inject.Inject;
+import com.google.inject.name.Named;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.Constants.Service;
+import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -32,11 +34,17 @@ public class PreviewRunnerClientMessagingService extends AbstractClientMessaging
   private static final Logger LOG = LoggerFactory.getLogger(
       PreviewRunnerClientMessagingService.class);
 
+  /**
+   * Creates a {@link PreviewRunnerClientMessagingService} authenticated with the pod's worker-role
+   * credential.
+   */
   @Inject
   public PreviewRunnerClientMessagingService(CConfiguration cConf,
-      RemoteClientFactory remoteClientFactory) {
+      RemoteClientFactory remoteClientFactory,
+      @Named(Constants.Security.Authentication.WORKER_ROLE_INTERNAL_AUTHENTICATOR)
+      InternalAuthenticator workerRoleAuthenticator) {
     super(remoteClientFactory.createRemoteClient(Service.PREVIEW_HTTP, HTTP_REQUEST_CONFIG,
-            "/v1/namespaces/"),
+            "/v1/namespaces/", workerRoleAuthenticator),
         cConf.getBoolean(Constants.Preview.HTTP_COMPRESS_PAYLOAD));
     LOG.info("PreviewRunnerClientMessagingService initialised");
   }

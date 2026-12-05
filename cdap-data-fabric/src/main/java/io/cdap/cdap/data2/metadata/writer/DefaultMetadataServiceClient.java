@@ -18,8 +18,11 @@ package io.cdap.cdap.data2.metadata.writer;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.inject.Inject;
+import com.google.inject.name.Named;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
+import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.proto.codec.NamespacedEntityIdCodec;
@@ -37,7 +40,6 @@ import io.cdap.common.http.HttpRequest;
 import io.cdap.common.http.HttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.util.List;
-import javax.inject.Inject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -56,7 +58,24 @@ public class DefaultMetadataServiceClient implements MetadataServiceClient {
       .create();
   private final RemoteClient remoteClient;
 
+  /**
+   * Creates a {@link DefaultMetadataServiceClient} authenticated with the master-service system
+   * authenticator so metadata writes succeed even when invoked on an end-user HTTP request thread.
+   */
   @Inject
+  public DefaultMetadataServiceClient(RemoteClientFactory remoteClientFactory,
+      @Named(Constants.Security.Authentication.SYSTEM_INTERNAL_AUTHENTICATOR)
+      InternalAuthenticator systemInternalAuthenticator) {
+    this.remoteClient = remoteClientFactory.createRemoteClient(Constants.Service.METADATA_SERVICE,
+        new DefaultHttpRequestConfig(false),
+        Constants.Gateway.API_VERSION_3,
+        systemInternalAuthenticator);
+  }
+
+  /**
+   * Creates a {@link DefaultMetadataServiceClient} using the default authenticator on the provided
+   * {@link RemoteClientFactory}.
+   */
   public DefaultMetadataServiceClient(RemoteClientFactory remoteClientFactory) {
     this.remoteClient = remoteClientFactory.createRemoteClient(Constants.Service.METADATA_SERVICE,
         new DefaultHttpRequestConfig(false),

@@ -30,6 +30,8 @@ import io.cdap.cdap.app.runtime.ProgramStateWriter;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.encryption.AeadCipher;
+import io.cdap.cdap.common.encryption.CredentialCipherService;
+import io.cdap.cdap.common.encryption.DisabledCredentialCipherService;
 import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
@@ -42,6 +44,7 @@ import io.cdap.cdap.common.guice.ZkClientModule;
 import io.cdap.cdap.common.guice.ZkDiscoveryModule;
 import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
+import io.cdap.cdap.common.internal.remote.RemoteTaskExecutorModule;
 import io.cdap.cdap.common.namespace.guice.NamespaceQueryAdminModule;
 import io.cdap.cdap.data.runtime.ConstantTransactionSystemClient;
 import io.cdap.cdap.data.runtime.DataFabricModules;
@@ -52,6 +55,8 @@ import io.cdap.cdap.data2.audit.AuditModule;
 import io.cdap.cdap.data2.metadata.writer.FieldLineageWriter;
 import io.cdap.cdap.data2.metadata.writer.LineageWriter;
 import io.cdap.cdap.data2.metadata.writer.MessagingLineageWriter;
+import io.cdap.cdap.data2.metadata.writer.MetadataServiceClient;
+import io.cdap.cdap.data2.metadata.writer.NoOpMetadataServiceClient;
 import io.cdap.cdap.data2.registry.MessagingUsageWriter;
 import io.cdap.cdap.data2.registry.UsageWriter;
 import io.cdap.cdap.internal.app.program.MessagingProgramStatePublisher;
@@ -152,6 +157,13 @@ public class DistributedProgramContainerModule extends AbstractModule {
         bind(UsageWriter.class).to(MessagingUsageWriter.class);
         // Overrides the metadata store to be no-op (programs never access it directly)
         bind(MetadataStorage.class).to(NoopMetadataStorage.class);
+        // Only on-premise system-namespace programs install getMasterModule() and hold system
+        // internal credentials; isolated and user-namespace program containers emit metadata
+        // through TMS and never write directly to metadata-internals over HTTP.
+        if (clusterMode != ClusterMode.ON_PREMISE
+            || !NamespaceId.SYSTEM.equals(programRunId.getNamespaceId())) {
+          bind(MetadataServiceClient.class).to(NoOpMetadataServiceClient.class);
+        }
       }
     }));
   }
@@ -238,9 +250,21 @@ public class DistributedProgramContainerModule extends AbstractModule {
   }
 
   private void addOnPremiseModules(List<Module> modules) {
-    CoreSecurityModule coreSecurityModule = CoreSecurityRuntimeModule.getDistributedModule(cConf);
-    modules.add(new AuthenticationContextModules().getMasterModule());
-    modules.add(coreSecurityModule);
+    boolean isSystemNamespace = NamespaceId.SYSTEM.equals(programRunId.getNamespaceId());
+    CoreSecurityModule coreSecurityModule = null;
+    if (isSystemNamespace) {
+      coreSecurityModule = CoreSecurityRuntimeModule.getDistributedModule(cConf);
+      modules.add(new AuthenticationContextModules().getMasterModule());
+      modules.add(coreSecurityModule);
+    } else {
+      AuthenticationContextModules authModules = new AuthenticationContextModules();
+      String principal = programOpts.getArguments().getOption(ProgramOptionConstants.PRINCIPAL);
+      if (principal == null) {
+        modules.add(authModules.getProgramContainerModule(cConf));
+      } else {
+        modules.add(authModules.getProgramContainerModule(cConf, principal));
+      }
+    }
 
     // If MasterEnvironment is not available, assuming it is the old hadoop stack with ZK, Kafka
     MasterEnvironment masterEnv = MasterEnvironments.getMasterEnvironment();
@@ -253,7 +277,7 @@ public class DistributedProgramContainerModule extends AbstractModule {
       return;
     }
 
-    if (coreSecurityModule.requiresZKClient()) {
+    if (coreSecurityModule != null && coreSecurityModule.requiresZKClient()) {
       modules.add(new ZkClientModule());
     }
 
@@ -309,6 +333,7 @@ public class DistributedProgramContainerModule extends AbstractModule {
    * else return NoOp Modules
    */
   private void addServiceProgramModules(List<Module> modules, ClusterMode clusterMode) {
+    modules.add(new RemoteTaskExecutorModule());
     if (programRunId.getNamespaceId().equals(NamespaceId.SYSTEM)
         && programRunId.getType().equals(ProgramType.SERVICE)) {
       modules.add(new AuditLogWriterModule(cConf).getDistributedModules());
@@ -323,6 +348,8 @@ public class DistributedProgramContainerModule extends AbstractModule {
           bind(AeadCipher.class)
               .annotatedWith(Names.named(UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION))
               .to(NoOpAeadCipher.class);
+          bind(CredentialCipherService.class)
+              .to(DisabledCredentialCipherService.class);
         }
       });
     }

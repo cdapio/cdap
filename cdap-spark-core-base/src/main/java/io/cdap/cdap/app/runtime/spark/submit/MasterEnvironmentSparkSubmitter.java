@@ -33,6 +33,7 @@ import io.cdap.cdap.internal.app.runtime.SystemArguments;
 import io.cdap.cdap.internal.app.runtime.distributed.LocalizeResource;
 import io.cdap.cdap.internal.app.runtime.workflow.BasicWorkflowToken;
 import io.cdap.cdap.internal.app.runtime.workflow.WorkflowProgramInfo;
+import io.cdap.cdap.master.spi.MasterOptionConstants;
 import io.cdap.cdap.master.spi.environment.MasterEnvironment;
 import io.cdap.cdap.master.spi.environment.spark.SparkConfig;
 import io.cdap.cdap.master.spi.environment.spark.SparkDriverWatcher;
@@ -84,7 +85,11 @@ public class MasterEnvironmentSparkSubmitter extends AbstractSparkSubmitter {
     this.runtimeContext = runtimeContext;
     this.masterEnv = masterEnv;
     this.cConf = cConf;
-    this.namespaceConfig = SystemArguments.getNamespaceConfigs(options.getArguments().asMap());
+    Map<String, String> nsConfig = new HashMap<>(
+        SystemArguments.getNamespaceConfigs(options.getArguments().asMap()));
+    nsConfig.put(MasterOptionConstants.RUNTIME_NAMESPACE,
+        runtimeContext.getProgram().getNamespaceId());
+    this.namespaceConfig = Collections.unmodifiableMap(nsConfig);
   }
 
   @Override
