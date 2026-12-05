@@ -30,8 +30,10 @@ import io.cdap.cdap.common.discovery.RandomEndpointStrategy;
 import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.http.HttpCodes;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.common.service.ServiceDiscoverable;
+import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.security.Credential;
-import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
+import io.cdap.cdap.security.spi.authentication.UnauthenticatedException;
 import io.cdap.cdap.security.spi.authenticator.RemoteAuthenticator;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.common.http.HttpContentConsumer;
@@ -47,7 +49,9 @@ import java.net.HttpURLConnection;
 import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URL;
+import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import javax.annotation.Nullable;
@@ -66,14 +70,47 @@ public class RemoteClient {
   private final EndpointStrategy endpointStrategy;
   private final HttpRequestConfig httpRequestConfig;
   private final String discoverableServiceName;
+  private final String targetServiceName;
   private final String basePath;
   private final RemoteAuthenticator remoteAuthenticator;
 
+  /**
+   * Package-private constructor where the discoverable service name equals the logical target
+   * service name.
+   *
+   * @param internalAuthenticator authenticator attaching internal identity headers
+   * @param discoveryClient service discovery client
+   * @param discoverableServiceName discoverable name to pick endpoints from
+   * @param httpRequestConfig HTTP timeout and TLS settings
+   * @param basePath base URL path prefix
+   * @param remoteAuthenticator optional external remote authenticator
+   */
   RemoteClient(InternalAuthenticator internalAuthenticator, DiscoveryServiceClient discoveryClient,
       String discoverableServiceName, HttpRequestConfig httpRequestConfig, String basePath,
       RemoteAuthenticator remoteAuthenticator) {
+    this(internalAuthenticator, discoveryClient, discoverableServiceName, discoverableServiceName,
+        httpRequestConfig, basePath, remoteAuthenticator);
+  }
+
+  /**
+   * Package-private constructor allowing a distinct logical {@code targetServiceName} when traffic
+   * is routed through a relay (such as the internal router).
+   *
+   * @param internalAuthenticator authenticator attaching internal identity headers
+   * @param discoveryClient service discovery client
+   * @param discoverableServiceName discoverable name to pick endpoints from
+   * @param targetServiceName logical destination service name
+   * @param httpRequestConfig HTTP timeout and TLS settings
+   * @param basePath base URL path prefix
+   * @param remoteAuthenticator optional external remote authenticator
+   */
+  RemoteClient(InternalAuthenticator internalAuthenticator, DiscoveryServiceClient discoveryClient,
+      String discoverableServiceName, String targetServiceName,
+      HttpRequestConfig httpRequestConfig, String basePath,
+      RemoteAuthenticator remoteAuthenticator) {
     this.internalAuthenticator = internalAuthenticator;
     this.discoverableServiceName = discoverableServiceName;
+    this.targetServiceName = targetServiceName;
     this.httpRequestConfig = httpRequestConfig;
     this.endpointStrategy = new RandomEndpointStrategy(
         () -> discoveryClient.discover(discoverableServiceName));
@@ -99,29 +136,6 @@ public class RemoteClient {
       String credentialType,
       String credentialValue) {
     headerSetter.accept(header, String.format("%s %s", credentialType, credentialValue));
-  }
-
-  /**
-   * Sets {@code header} to the internal credential of this process, not of the user that the
-   * current thread acts for.
-   */
-  void setSystemCredentialHeader(BiConsumer<String, String> headerSetter, String header) {
-    String userId = SecurityRequestContext.getUserId();
-    Credential userCredential = SecurityRequestContext.getUserCredential();
-    String userIp = SecurityRequestContext.getUserIp();
-    // Without user details, the internal authenticator signs a token for this process.
-    SecurityRequestContext.resetUserDetails();
-    try {
-      internalAuthenticator.applyInternalAuthenticationHeaders((name, value) -> {
-        if (Constants.Security.Headers.RUNTIME_TOKEN.equals(name)) {
-          headerSetter.accept(header, value);
-        }
-      });
-    } finally {
-      SecurityRequestContext.setUserId(userId);
-      SecurityRequestContext.setUserCredential(userCredential);
-      SecurityRequestContext.setUserIp(userIp);
-    }
   }
 
   /**
@@ -169,17 +183,41 @@ public class RemoteClient {
     }
   }
 
+  /**
+   * Package-private execution hook allowing {@link RemoteTaskExecutor} to supply a per-request
+   * {@link InternalAuthenticator} (for worker-wrapped or {@code TASK_DELEGATION} credentials)
+   * without mutating {@code SecurityRequestContext}.
+   *
+   * @param request outbound HTTP request
+   * @param authenticatorOverride per-request internal authenticator
+   * @return HTTP response
+   * @throws IOException on I/O failure
+   */
+  HttpResponse executeWithAuthenticator(HttpRequest request,
+      InternalAuthenticator authenticatorOverride) throws IOException {
+    return executeNonIdempotent(request, authenticatorOverride);
+  }
+
   private HttpResponse executeIdempotent(HttpRequest request) {
     try {
-      return executeNonIdempotent(request);
+      return executeNonIdempotent(request, internalAuthenticator);
     } catch (IOException | ServiceException e) {
       throw new RetryableException(e);
     }
   }
 
   private HttpResponse executeNonIdempotent(HttpRequest request) throws IOException, UnauthorizedException {
+    return executeNonIdempotent(request, internalAuthenticator);
+  }
+
+  /**
+   * Executes a single HTTP request attempt using the supplied {@link InternalAuthenticator},
+   * mapping HTTP 401/503 responses to typed exceptions.
+   */
+  private HttpResponse executeNonIdempotent(HttpRequest request,
+      InternalAuthenticator authenticator) throws IOException, UnauthorizedException {
     URL rewrittenUrl = rewriteUrl(request.getURL());
-    Multimap<String, String> headers = setHeader(request);
+    Multimap<String, String> headers = setHeader(request, authenticator);
 
     HttpRequest httpRequest = new HttpRequest(request.getMethod(), rewrittenUrl,
         headers, request.getBody(), request.getBodyLength());
@@ -209,6 +247,9 @@ public class RemoteClient {
         throw new ServiceException(message, null,
             jsonDetails, HttpResponseStatus.valueOf(responseCode));
       }
+      if (responseCode == HttpURLConnection.HTTP_UNAUTHORIZED) {
+        throw new UnauthenticatedException(response.getResponseBodyAsString());
+      }
       if (responseCode == HttpURLConnection.HTTP_FORBIDDEN) {
         throw new UnauthorizedException(response.getResponseBodyAsString());
       }
@@ -225,12 +266,18 @@ public class RemoteClient {
   public void executeStreamingRequest(HttpRequest request)
       throws IOException, UnauthorizedException {
     URL rewrittenUrl = rewriteUrl(request.getURL());
-    Multimap<String, String> headers = setHeader(request);
+    Multimap<String, String> headers = setHeader(request, internalAuthenticator);
 
     HttpRequest httpRequest = new HttpRequest(request.getMethod(), rewrittenUrl, headers,
         request.getBody(), request.getBodyLength(), request.getConsumer());
     HttpResponse httpResponse = HttpRequests.execute(httpRequest, httpRequestConfig);
 
+    if (httpResponse.getResponseCode() == HttpURLConnection.HTTP_UNAUTHORIZED) {
+      throw new UnauthenticatedException(httpResponse.getResponseBodyAsString());
+    }
+    if (httpResponse.getResponseCode() == HttpURLConnection.HTTP_FORBIDDEN) {
+      throw new UnauthorizedException(httpResponse.getResponseBodyAsString());
+    }
     if (httpResponse.getResponseCode() != HttpURLConnection.HTTP_OK) {
       throw new IOException(
           String.format("Request failed %s with code %d ", httpResponse.getResponseBodyAsString(),
@@ -251,7 +298,8 @@ public class RemoteClient {
     urlConn.setConnectTimeout(httpRequestConfig.getConnectTimeout());
     urlConn.setReadTimeout(httpRequestConfig.getReadTimeout());
     urlConn.setDoInput(true);
-    if (remoteAuthenticator != null) {
+    boolean stripUserServiceCredentials = isUserProgramService(targetServiceName);
+    if (!stripUserServiceCredentials && remoteAuthenticator != null) {
       Credential credential = remoteAuthenticator.getCredentials();
       if (credential != null) {
         setAuthHeader(urlConn::setRequestProperty, HttpHeaders.AUTHORIZATION,
@@ -260,7 +308,12 @@ public class RemoteClient {
       }
     }
 
-    internalAuthenticator.applyInternalAuthenticationHeaders(urlConn::setRequestProperty);
+    internalAuthenticator.applyInternalAuthenticationHeaders((name, value) -> {
+      if (stripUserServiceCredentials && isSensitiveCredentialHeader(name)) {
+        return;
+      }
+      urlConn.setRequestProperty(name, value);
+    });
 
     return urlConn;
   }
@@ -290,7 +343,8 @@ public class RemoteClient {
       throw new ServiceUnavailableException(discoverableServiceName);
     }
 
-    URI uri = URIScheme.createURI(discoverable, "%s%s", basePath, resource);
+    String cleanResource = resource.startsWith("/") ? resource.substring(1) : resource;
+    URI uri = URIScheme.createURI(discoverable, "%s%s", basePath, cleanResource);
     try {
       return rewriteUrl(uri.toURL());
     } catch (MalformedURLException e) {
@@ -342,13 +396,26 @@ public class RemoteClient {
     }
   }
 
-  private Multimap<String, String> setHeader(HttpRequest request) throws IOException {
+  /**
+   * Builds outbound request headers, rejecting caller-supplied identity headers, enforcing
+   * single-valued replacement for authentication headers, and stripping
+   * {@code X-CDAP-Runtime-Token} when targeting non-system user program services.
+   */
+  private Multimap<String, String> setHeader(HttpRequest request,
+      InternalAuthenticator authenticator) throws IOException {
     Multimap<String, String> headers = request.getHeaders();
     headers = headers == null ? HashMultimap.create() : HashMultimap.create(headers);
 
-    // Add Authorization header and use a rewritten URL if needed
-    if (remoteAuthenticator != null && headers.keySet().stream()
-        .noneMatch(HttpHeaders.AUTHORIZATION::equalsIgnoreCase)) {
+    if (containsHeaderCaseInsensitive(headers, Constants.Security.Headers.USER_ID)
+        || containsHeaderCaseInsensitive(headers, Constants.Security.Headers.RUNTIME_TOKEN)) {
+      throw new IllegalArgumentException(
+          "Callers must not manually attach CDAP identity headers; configure InternalAuthenticator");
+    }
+
+    boolean stripUserServiceCredentials = isUserProgramService(targetServiceName);
+    // Add Authorization header only for non-user-program services
+    if (!stripUserServiceCredentials && remoteAuthenticator != null
+        && !containsHeaderCaseInsensitive(headers, HttpHeaders.AUTHORIZATION)) {
       Credential credential = remoteAuthenticator.getCredentials();
       if (credential != null) {
         setAuthHeader(headers::put, HttpHeaders.AUTHORIZATION,
@@ -357,7 +424,73 @@ public class RemoteClient {
       }
     }
 
-    internalAuthenticator.applyInternalAuthenticationHeaders(headers::put);
-    return headers;
+    Multimap<String, String> finalHeaders = headers;
+    authenticator.applyInternalAuthenticationHeaders((name, value) -> {
+      if (stripUserServiceCredentials && isSensitiveCredentialHeader(name)) {
+        return;
+      }
+      removeHeaderCaseInsensitive(finalHeaders, name);
+      finalHeaders.put(name, value);
+    });
+    if (stripUserServiceCredentials) {
+      removeHeaderCaseInsensitive(finalHeaders, Constants.Security.Headers.RUNTIME_TOKEN);
+      removeHeaderCaseInsensitive(finalHeaders, HttpHeaders.AUTHORIZATION);
+    }
+    return finalHeaders;
+  }
+
+  /**
+   * Returns {@code true} if {@code headerName} carries credentials that must never be forwarded
+   * to user-written program services.
+   */
+  private boolean isSensitiveCredentialHeader(String headerName) {
+    return Constants.Security.Headers.RUNTIME_TOKEN.equalsIgnoreCase(headerName)
+        || HttpHeaders.AUTHORIZATION.equalsIgnoreCase(headerName);
+  }
+
+  /**
+   * Returns {@code true} if the target discoverable service is a user-written program service
+   * (either {@code svc.*} or {@code spk.*} per {@link io.cdap.cdap.common.service.ServiceDiscoverable})
+   * outside {@link NamespaceId#SYSTEM}. Fails closed (returns {@code true}) if a user-service name
+   * cannot be parsed.
+   */
+  private boolean isUserProgramService(String serviceName) {
+    if (serviceName == null || !ServiceDiscoverable.isUserService(serviceName)) {
+      return false;
+    }
+    try {
+      return !NamespaceId.SYSTEM.equals(
+          ServiceDiscoverable.getId(serviceName).getNamespaceId());
+    } catch (RuntimeException e) {
+      return true;
+    }
+  }
+
+  /**
+   * Case-insensitive check for header presence in a Guava {@link Multimap}.
+   */
+  private boolean containsHeaderCaseInsensitive(Multimap<String, String> headers,
+      String headerName) {
+    for (String key : headers.keySet()) {
+      if (headerName.equalsIgnoreCase(key)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Removes all case-insensitive variants of {@code headerName} before setting a single value.
+   */
+  private void removeHeaderCaseInsensitive(Multimap<String, String> headers, String headerName) {
+    List<String> toRemove = new ArrayList<>();
+    for (String key : headers.keySet()) {
+      if (headerName.equalsIgnoreCase(key)) {
+        toRemove.add(key);
+      }
+    }
+    for (String key : toRemove) {
+      headers.removeAll(key);
+    }
   }
 }

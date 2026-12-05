@@ -33,6 +33,7 @@ import io.cdap.cdap.common.conf.Constants.InternalRouter;
 import io.cdap.cdap.common.conf.Constants.Preview;
 import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.encryption.AeadCipher;
+import io.cdap.cdap.common.encryption.CredentialCipherService;
 import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.feature.DefaultFeatureFlagsProvider;
 import io.cdap.cdap.common.utils.DirUtils;
@@ -53,6 +54,7 @@ import io.cdap.cdap.messaging.spi.MessagingService;
 import io.cdap.cdap.proto.BasicThrowable;
 import io.cdap.cdap.proto.id.ApplicationId;
 import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.authorization.AccessControllerInstantiator;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
@@ -117,13 +119,14 @@ public class DistributedPreviewManager extends DefaultPreviewManager implements 
       MetricsCollectionService metricsCollectionService,
       PreviewDataCleanupService previewDataCleanupService,
       TwillRunner twillRunner,
-      @Named(UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION) AeadCipher userEncryptionAeadCipher) {
+      CredentialCipherService credentialCipherService) {
     super(discoveryServiceClient, datasetFramework, transactionSystemClient,
         accessControllerInstantiator, accessEnforcer, authenticationContext,
         previewLevelDbTableService,
         previewCconf, previewHconf, previewSconf, previewRequestQueue, previewStore,
         previewRunStopper,
-        messagingService, previewDataCleanupService, metricsCollectionService, userEncryptionAeadCipher);
+        messagingService, previewDataCleanupService, metricsCollectionService,
+        credentialCipherService);
 
     this.cConf = cConf;
     this.hConf = hConf;
@@ -192,6 +195,8 @@ public class DistributedPreviewManager extends DefaultPreviewManager implements 
           // required.
           cConfCopy.setBoolean(InternalRouter.CLIENT_ENABLED,
               cConf.getBoolean(Preview.INTERNAL_ROUTER_ENABLED));
+          cConfCopy.set(Constants.Security.Authentication.SIDECAR_WORKER_ROLE,
+              UserIdentity.IdentifierType.PREVIEW_RUNNER.name());
 
           Path cConfPath = runDir.resolve("cConf.xml");
           try (Writer writer = Files.newBufferedWriter(cConfPath, StandardCharsets.UTF_8)) {

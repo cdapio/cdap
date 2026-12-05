@@ -19,20 +19,16 @@ package io.cdap.cdap.internal.app.worker.sidecar;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.AbstractIdleService;
 import com.google.inject.Inject;
-import com.google.inject.Injector;
-import com.google.inject.Key;
-import com.google.inject.TypeLiteral;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
-<<<<<<< HEAD
 import io.cdap.cdap.common.io.Codec;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.TokenClaimsCodec;
 import io.cdap.cdap.security.auth.AccessToken;
 import io.cdap.cdap.security.auth.TokenManager;
-=======
-import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
->>>>>>> cb0a5997846 (Wire 3-stage Netty security pipeline, mandatory ChannelAuthenticationMode, and Spark per-run tokens)
+import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.spi.authenticator.RemoteAuthenticator;
 import io.cdap.http.HttpHandler;
 import io.cdap.http.NettyHttpService;
@@ -44,6 +40,7 @@ import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
 import org.apache.twill.common.Threads;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -63,34 +60,60 @@ public class ArtifactLocalizerService extends AbstractIdleService {
   private ScheduledExecutorService scheduledExecutorService;
 
   /**
-   * Constructs an {@link ArtifactLocalizerService}.
-   *
-   * @param cConf the CDAP configuration
-   * @param artifactLocalizer the artifact localizer
-   * @param commonNettyHttpServiceFactory factory for creating the HTTP service
-   * @param remoteClientFactory factory for creating remote clients
-   * @param remoteAuthenticator authenticator for remote requests
-   * @param injector Guice injector used to resolve security bindings when internal auth is enabled
+   * Creates an {@link ArtifactLocalizerService} with optional worker role token issuance (when
+   * {@code security.authentication.sidecar.worker.role} is {@code TASK_WORKER} or
+   * {@code PREVIEW_RUNNER}) and task worker client token validation (when internal auth is
+   * enabled).
    */
   @Inject
   public ArtifactLocalizerService(CConfiguration cConf,
       ArtifactLocalizer artifactLocalizer,
       CommonNettyHttpServiceFactory commonNettyHttpServiceFactory,
-      RemoteClientFactory remoteClientFactory, RemoteAuthenticator remoteAuthenticator,
-      Injector injector) {
+      RemoteClientFactory remoteClientFactory,
+      RemoteAuthenticator remoteAuthenticator,
+      TokenManager tokenManager,
+      Codec<AccessToken> accessTokenCodec,
+      TokenClaimsCodec claimsCodec) {
+    this(cConf, artifactLocalizer, commonNettyHttpServiceFactory, remoteClientFactory,
+        remoteAuthenticator,
+        createWorkerTokenIssuerIfEnabled(cConf, tokenManager, accessTokenCodec, claimsCodec),
+        createClientAuthHandlerIfEnabled(cConf, tokenManager, accessTokenCodec));
+  }
+
+  /**
+   * Creates an {@link ArtifactLocalizerService} without worker role token issuance or client token
+   * validation (for non-worker callers and tests with internal auth disabled).
+   */
+  public ArtifactLocalizerService(CConfiguration cConf,
+      ArtifactLocalizer artifactLocalizer,
+      CommonNettyHttpServiceFactory commonNettyHttpServiceFactory,
+      RemoteClientFactory remoteClientFactory, RemoteAuthenticator remoteAuthenticator) {
+    this(cConf, artifactLocalizer, commonNettyHttpServiceFactory, remoteClientFactory,
+        remoteAuthenticator, null, null);
+  }
+
+  private ArtifactLocalizerService(CConfiguration cConf,
+      ArtifactLocalizer artifactLocalizer,
+      CommonNettyHttpServiceFactory commonNettyHttpServiceFactory,
+      RemoteClientFactory remoteClientFactory,
+      RemoteAuthenticator remoteAuthenticator,
+      @Nullable WorkerTokenIssuer workerTokenIssuer,
+      @Nullable TaskWorkerClientAuthHttpHandler clientAuthHttpHandler) {
     this.cConf = cConf;
     this.artifactLocalizer = artifactLocalizer;
-    List<HttpHandler> handlers = new ArrayList<>();
+    List<HttpHandler> handlers = new ArrayList<>(4);
     handlers.add(new ArtifactLocalizerHttpHandlerInternal(artifactLocalizer));
-    handlers.add(new GcpMetadataHttpHandlerInternal(cConf, remoteClientFactory,
-        remoteAuthenticator));
-    if (cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED)) {
-      TokenManager tokenManager = injector.getInstance(TokenManager.class);
-      Codec<AccessToken> accessTokenCodec =
-          injector.getInstance(Key.get(new TypeLiteral<Codec<AccessToken>>() { }));
-      handlers.add(new TaskWorkerClientAuthHttpHandler(cConf, tokenManager, accessTokenCodec));
+    handlers.add(
+        new GcpMetadataHttpHandlerInternal(cConf, remoteClientFactory, remoteAuthenticator));
+    if (workerTokenIssuer != null) {
+      handlers.add(new WorkerRoleTokenHttpHandlerInternal(workerTokenIssuer));
+      LOG.info("Enabled loopback worker role token endpoint for role {}",
+          workerTokenIssuer.getWorkerRole());
     }
-    this.httpService = commonNettyHttpServiceFactory.builder(Constants.Service.TASK_WORKER,
+    if (clientAuthHttpHandler != null) {
+      handlers.add(clientAuthHttpHandler);
+    }
+    this.httpService = commonNettyHttpServiceFactory.builder(Constants.Service.ARTIFACT_LOCALIZER,
             ChannelAuthenticationMode.LOOPBACK_LOCAL)
         .setHost(InetAddress.getLoopbackAddress().getHostName())
         .setPort(cConf.getInt(Constants.ArtifactLocalizer.PORT))
@@ -104,6 +127,47 @@ public class ArtifactLocalizerService extends AbstractIdleService {
     String cacheDir = cConf.get(Constants.CFG_LOCAL_DATA_DIR);
     this.cleaner = new ArtifactLocalizerCleaner(Paths.get(cacheDir).resolve("artifacts"),
         cacheCleanupInterval);
+  }
+
+  /**
+   * Instantiates {@link WorkerTokenIssuer} strictly when this sidecar is configured as a
+   * {@code TASK_WORKER} or {@code PREVIEW_RUNNER} sidecar.
+   */
+  @Nullable
+  private static WorkerTokenIssuer createWorkerTokenIssuerIfEnabled(CConfiguration cConf,
+      @Nullable TokenManager tokenManager,
+      @Nullable Codec<AccessToken> accessTokenCodec,
+      @Nullable TokenClaimsCodec claimsCodec) {
+    UserIdentity.IdentifierType role = WorkerTokenIssuer.resolveWorkerSidecarRole(cConf);
+    if (role == null) {
+      return null;
+    }
+    if (tokenManager == null || accessTokenCodec == null || claimsCodec == null) {
+      throw new IllegalStateException(
+          "Worker sidecar role " + role + " requires TokenManager, Codec<AccessToken>, and "
+              + "TokenClaimsCodec");
+    }
+    return new WorkerTokenIssuer(cConf, tokenManager, accessTokenCodec, claimsCodec);
+  }
+
+  /**
+   * Instantiates {@link TaskWorkerClientAuthHttpHandler} when internal authentication is enabled
+   * so the sidecar validates incoming {@code X-CDAP-Worker-Client-Token} headers over loopback.
+   */
+  @Nullable
+  private static TaskWorkerClientAuthHttpHandler createClientAuthHandlerIfEnabled(
+      CConfiguration cConf,
+      @Nullable TokenManager tokenManager,
+      @Nullable Codec<AccessToken> accessTokenCodec) {
+    if (!cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED)) {
+      return null;
+    }
+    if (tokenManager == null || accessTokenCodec == null) {
+      throw new IllegalStateException(
+          "Internal authentication requires TokenManager and Codec<AccessToken> on "
+              + "ArtifactLocalizerService");
+    }
+    return new TaskWorkerClientAuthHttpHandler(cConf, tokenManager, accessTokenCodec);
   }
 
   @VisibleForTesting

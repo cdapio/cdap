@@ -28,6 +28,9 @@ import io.cdap.cdap.common.NotImplementedException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.Constants.TaskWorker;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
+import io.cdap.cdap.common.security.auth.WorkerRoleTokenSupplier;
+import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.common.utils.GcpMetadataTaskContextUtil;
 import io.cdap.cdap.proto.BasicThrowable;
 import io.cdap.cdap.proto.codec.BasicThrowableCodec;
@@ -116,12 +119,35 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       DiscoveryServiceClient discoveryServiceClient, Consumer<String> stopper,
       MetricsCollectionService metricsCollectionService,
       ClientValidator clientValidator) {
+    this(cConf, discoveryService, discoveryServiceClient, stopper, metricsCollectionService,
+        clientValidator, null);
+  }
+
+  /**
+   * Constructs the {@link TaskWorkerHttpHandlerInternal} sharing the pod's singleton
+   * {@link WorkerRoleTokenSupplier}.
+   *
+   * @param cConf cluster configuration
+   * @param discoveryService discovery service
+   * @param discoveryServiceClient discovery service client
+   * @param stopper shutdown callback
+   * @param metricsCollectionService metrics collection service
+   * @param clientValidator validator verifying caller client tokens before admitting tasks
+   * @param workerRoleTokenSupplier optional singleton worker role token supplier
+   */
+  public TaskWorkerHttpHandlerInternal(CConfiguration cConf,
+      DiscoveryService discoveryService,
+      DiscoveryServiceClient discoveryServiceClient, Consumer<String> stopper,
+      MetricsCollectionService metricsCollectionService,
+      ClientValidator clientValidator,
+      @Nullable WorkerRoleTokenSupplier workerRoleTokenSupplier) {
     this.cConf = cConf;
     this.clientValidator = clientValidator;
     final int killAfterRequestCount = cConf.getInt(
         Constants.TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 0);
     this.runnableTaskLauncher = new RunnableTaskLauncher(cConf,
-        discoveryService, discoveryServiceClient, metricsCollectionService);
+        discoveryService, discoveryServiceClient, metricsCollectionService,
+        workerRoleTokenSupplier);
     this.metricsCollectionService = metricsCollectionService;
     this.metadataServiceEndpoint = cConf.get(
         Constants.TaskWorker.METADATA_SERVICE_END_POINT);
@@ -220,16 +246,12 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
    */
   @POST
   @Path("/run")
+  @EndpointAuth(
+      workerExternal = {WorkerScope.TASK_WORKER},
+      workerDelegation = {WorkerScope.TASK_WORKER})
   public void run(FullHttpRequest request, HttpResponder responder) {
-    HttpResponseStatus clientStatus = clientValidator.checkClient(request);
-    if (!HttpResponseStatus.OK.equals(clientStatus)) {
-      if (HttpResponseStatus.SERVICE_UNAVAILABLE.equals(clientStatus)) {
-        responder.sendString(HttpResponseStatus.SERVICE_UNAVAILABLE,
-            "Task worker client validation is unavailable");
-      } else {
-        responder.sendString(HttpResponseStatus.FORBIDDEN,
-            "Only CDAP system services can run tasks on task workers");
-      }
+    if (!validateClient(request, responder,
+        "Only CDAP system services can run tasks on task workers")) {
       return;
     }
     if (mustRestart.get()) {
@@ -243,15 +265,20 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
     }
 
     long startTime = System.currentTimeMillis();
+    String taskId = request.headers().get(Constants.Security.Headers.TASK_ID);
     try {
       RunnableTaskRequest runnableTaskRequest = GSON.fromJson(
           request.content().toString(StandardCharsets.UTF_8),
           RunnableTaskRequest.class);
+      if (runnableTaskRequest == null) {
+        throw new IllegalArgumentException("Missing RunnableTaskRequest payload");
+      }
       RunnableTaskContext runnableTaskContext = new RunnableTaskContext(
           runnableTaskRequest);
       try {
         NamespaceId namespaceId;
-        if (runnableTaskRequest.getParam().getEmbeddedTaskRequest() != null) {
+        if (runnableTaskRequest.getParam() != null
+            && runnableTaskRequest.getParam().getEmbeddedTaskRequest() != null) {
           // For system app tasks
           namespaceId = new NamespaceId(
               runnableTaskRequest.getParam().getEmbeddedTaskRequest()
@@ -260,8 +287,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
           namespaceId = new NamespaceId(runnableTaskRequest.getNamespace());
         }
         // set the GcpMetadataTaskContext before running the task.
-        GcpMetadataTaskContextUtil.setGcpMetadataTaskContext(namespaceId,
-            cConf);
+        GcpMetadataTaskContextUtil.setGcpMetadataTaskContext(namespaceId, cConf, taskId);
         runnableTaskLauncher.launchRunnableTask(runnableTaskContext);
         TaskDetails taskDetails = new TaskDetails(metricsCollectionService,
             startTime, runnableTaskContext.isTerminateOnComplete(),
@@ -285,7 +311,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
             new NotImplementedException(ex.getMessage()), startTime, runnableTaskRequest, true);
       } finally {
         // clear the GcpMetadataTaskContext after the task is completed.
-        GcpMetadataTaskContextUtil.clearGcpMetadataTaskContext(cConf);
+        GcpMetadataTaskContextUtil.clearGcpMetadataTaskContext(cConf, taskId);
       }
     } catch (Exception ex) {
       LOG.error("Failed to run task {}",
@@ -304,8 +330,16 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
    */
   @GET
   @Path("/token")
+  // Verified below via clientValidator (X-CDAP-Worker-Client-Token TASK_DISPATCH token checked by
+  // the ArtifactLocalizer sidecar), because TaskWorker has no TokenManager signing key and token
+  // callers do not present w1: task-delegation X-CDAP-Runtime-Token headers.
+  @EndpointAuth(allowAnonymous = true)
   public void token(io.netty.handler.codec.http.HttpRequest request,
       HttpResponder responder) {
+    if (!validateClient(request, responder,
+        "Only CDAP system services can request tokens from task workers")) {
+      return;
+    }
     if (metadataServiceEndpoint == null) {
       responder.sendString(HttpResponseStatus.NOT_IMPLEMENTED,
           String.format("%s has not been set",
@@ -325,6 +359,30 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       responder.sendJson(HttpResponseStatus.INTERNAL_SERVER_ERROR,
           exceptionToJson(ex));
     }
+  }
+
+  /**
+   * Verifies that the inbound request carries a valid {@code X-CDAP-Worker-Client-Token}
+   * caller-attestation token via {@link ClientValidator}, sending 503 or 403 on failure.
+   *
+   * @param request inbound Netty HTTP request
+   * @param responder responder used to write error responses
+   * @param forbiddenMessage error message sent on 403 Forbidden
+   * @return {@code true} if the client check succeeded, {@code false} if an error response was sent
+   */
+  private boolean validateClient(io.netty.handler.codec.http.HttpRequest request,
+      HttpResponder responder, String forbiddenMessage) {
+    HttpResponseStatus clientStatus = clientValidator.checkClient(request);
+    if (HttpResponseStatus.OK.equals(clientStatus)) {
+      return true;
+    }
+    if (HttpResponseStatus.SERVICE_UNAVAILABLE.equals(clientStatus)) {
+      responder.sendString(HttpResponseStatus.SERVICE_UNAVAILABLE,
+          "Task worker client validation is unavailable");
+    } else {
+      responder.sendString(HttpResponseStatus.FORBIDDEN, forbiddenMessage);
+    }
+    return false;
   }
 
   private void sendTaskErrorResponse(HttpResponder responder, HttpResponseStatus status,

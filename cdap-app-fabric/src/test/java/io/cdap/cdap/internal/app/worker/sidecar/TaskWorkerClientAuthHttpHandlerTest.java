@@ -93,10 +93,16 @@ public class TaskWorkerClientAuthHttpHandlerTest {
   public void testAcceptsExpectedSystemIdentity() throws Exception {
     TaskWorkerClientAuthHttpHandler handler =
         new TaskWorkerClientAuthHttpHandler(cConf, tokenManager, accessTokenCodec);
+    String expectedIdentity = UserGroupInformation.getCurrentUser().getShortUserName();
     withHttpService(handler, validateUrl -> {
-      String systemToken = getSystemToken(injector.getInstance(AuthenticationContext.class));
+      String dispatchToken = internalToken(tokenManager, expectedIdentity,
+          UserIdentity.IdentifierType.TASK_DISPATCH, ONE_MINUTE);
       Assert.assertEquals(HttpURLConnection.HTTP_OK,
-          post(validateUrl, systemToken).getResponseCode());
+          post(validateUrl, dispatchToken).getResponseCode());
+      // Raw SYSTEM INTERNAL tokens must NEVER be accepted as TaskWorker client tokens.
+      String rawSystemToken = getSystemToken(injector.getInstance(AuthenticationContext.class));
+      Assert.assertEquals(HttpURLConnection.HTTP_FORBIDDEN,
+          post(validateUrl, rawSystemToken).getResponseCode());
     });
   }
 
@@ -112,12 +118,13 @@ public class TaskWorkerClientAuthHttpHandlerTest {
     TaskWorkerClientAuthHttpHandler handler =
         new TaskWorkerClientAuthHttpHandler(cConf, tokenManager, accessTokenCodec);
     withHttpService(handler, validateUrl -> {
-      String systemToken = getSystemToken(injector.getInstance(AuthenticationContext.class));
+      String dispatchToken = internalToken(tokenManager, currentUser,
+          UserIdentity.IdentifierType.TASK_DISPATCH, ONE_MINUTE);
       Assert.assertEquals(HttpURLConnection.HTTP_OK,
-          post(validateUrl, systemToken).getResponseCode());
+          post(validateUrl, dispatchToken).getResponseCode());
       if (!"master-principal".equals(currentUser)) {
         String principalToken = internalToken(tokenManager, "master-principal",
-            UserIdentity.IdentifierType.INTERNAL, ONE_MINUTE);
+            UserIdentity.IdentifierType.TASK_DISPATCH, ONE_MINUTE);
         Assert.assertEquals(HttpURLConnection.HTTP_FORBIDDEN,
             post(validateUrl, principalToken).getResponseCode());
       }
@@ -132,13 +139,19 @@ public class TaskWorkerClientAuthHttpHandlerTest {
     withHttpService(handler, validateUrl -> {
       Assert.assertEquals(HttpURLConnection.HTTP_OK,
           post(validateUrl, internalToken(tokenManager, "cdap",
-              UserIdentity.IdentifierType.INTERNAL, ONE_MINUTE)).getResponseCode());
+              UserIdentity.IdentifierType.TASK_DISPATCH, ONE_MINUTE)).getResponseCode());
 
       List<String> rejectedTokens = Arrays.asList(
           internalToken(tokenManager, "other-service",
-              UserIdentity.IdentifierType.INTERNAL, ONE_MINUTE),
+              UserIdentity.IdentifierType.TASK_DISPATCH, ONE_MINUTE),
           internalToken(tokenManager, Constants.Security.Authentication.RUNTIME_IDENTITY,
+              UserIdentity.IdentifierType.TASK_DISPATCH, ONE_MINUTE),
+          internalToken(tokenManager, "cdap",
               UserIdentity.IdentifierType.INTERNAL, ONE_MINUTE),
+          internalToken(tokenManager, "cdap",
+              UserIdentity.IdentifierType.TASK_DELEGATION, ONE_MINUTE),
+          internalToken(tokenManager, "cdap",
+              UserIdentity.IdentifierType.TASK_WORKER, ONE_MINUTE),
           internalToken(tokenManager, "cdap",
               UserIdentity.IdentifierType.EXTERNAL, ONE_MINUTE),
           internalToken(tokenManager, "cdap",
@@ -156,7 +169,7 @@ public class TaskWorkerClientAuthHttpHandlerTest {
     withHttpService(runtimeIdentityHandler, validateUrl -> {
       String runtimeToken = internalToken(tokenManager,
           Constants.Security.Authentication.RUNTIME_IDENTITY,
-          UserIdentity.IdentifierType.INTERNAL, ONE_MINUTE);
+          UserIdentity.IdentifierType.TASK_DISPATCH, ONE_MINUTE);
       Assert.assertEquals(HttpURLConnection.HTTP_FORBIDDEN,
           post(validateUrl, runtimeToken).getResponseCode());
     });
@@ -172,7 +185,7 @@ public class TaskWorkerClientAuthHttpHandlerTest {
       TaskWorkerClientAuthHttpHandler handler =
           new TaskWorkerClientAuthHttpHandler(cConf, tokenManager, accessTokenCodec);
       String validToken = internalToken(tokenManager, expectedIdentity,
-          UserIdentity.IdentifierType.INTERNAL, ONE_MINUTE);
+          UserIdentity.IdentifierType.TASK_DISPATCH, ONE_MINUTE);
       List<String> invalidTokens = Arrays.asList(
           null,
           "",
@@ -185,9 +198,11 @@ public class TaskWorkerClientAuthHttpHandlerTest {
           "CDAP-Internal BP////8P",
           validToken.replace("CDAP-Internal", "CDAP-External"),
           internalToken(tokenManager, expectedIdentity,
-              UserIdentity.IdentifierType.INTERNAL, -ONE_MINUTE),
+              UserIdentity.IdentifierType.INTERNAL, ONE_MINUTE),
+          internalToken(tokenManager, expectedIdentity,
+              UserIdentity.IdentifierType.TASK_DISPATCH, -ONE_MINUTE),
           internalToken(otherTokenManager, expectedIdentity,
-              UserIdentity.IdentifierType.INTERNAL, ONE_MINUTE));
+              UserIdentity.IdentifierType.TASK_DISPATCH, ONE_MINUTE));
       withHttpService(handler, validateUrl -> {
         for (String token : invalidTokens) {
           Assert.assertEquals(String.valueOf(token), HttpURLConnection.HTTP_FORBIDDEN,

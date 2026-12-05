@@ -17,6 +17,9 @@
 package io.cdap.cdap.common.internal.remote;
 
 import com.google.common.util.concurrent.Service;
+import com.google.inject.AbstractModule;
+import com.google.inject.Guice;
+import com.google.inject.name.Names;
 import io.cdap.cdap.api.metrics.MetricsCollectionService;
 import io.cdap.cdap.api.metrics.MetricsContext;
 import io.cdap.cdap.api.service.worker.RemoteExecutionException;
@@ -25,14 +28,20 @@ import io.cdap.cdap.api.service.worker.RunnableTaskContext;
 import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.encryption.AeadCipher;
+import io.cdap.cdap.common.encryption.AeadCredentialCipherService;
+import io.cdap.cdap.common.encryption.CredentialCipherService;
 import io.cdap.cdap.common.encryption.FakeAeadCipher;
+import io.cdap.cdap.common.encryption.UnwrappedWorkerCredential;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
+import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
-import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.security.auth.TaskDelegationTokenIssuer;
+import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.proto.security.Credential;
-import io.cdap.cdap.proto.security.Principal;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.cdap.security.spi.encryption.CipherException;
@@ -53,6 +62,7 @@ import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import org.apache.hadoop.conf.Configuration;
 import org.apache.twill.common.Cancellable;
 import org.apache.twill.discovery.InMemoryDiscoveryService;
 import org.junit.After;
@@ -73,6 +83,7 @@ public class RemoteTaskExecutorTest {
   private static InMemoryDiscoveryService discoveryService;
   private static AeadCipher mockAeadCipher;
   private static volatile HttpHeaders lastRequestHeaders;
+  private static CredentialCipherService cipherService;
   Map<Map<String, String>, Map<String, Long>> metricCollectors;
   private MetricsCollectionService mockMetricsCollector;
   private Cancellable registered;
@@ -82,6 +93,10 @@ public class RemoteTaskExecutorTest {
     cConf = CConfiguration.create();
     discoveryService = new InMemoryDiscoveryService();
     mockAeadCipher = createMockAeadCipher();
+    cipherService = Guice.createInjector(
+        new ConfigModule(cConf, new Configuration(), SConfiguration.create()),
+        new UserCredentialAeadEncryptionModule())
+        .getInstance(CredentialCipherService.class);
     remoteClientFactory = new RemoteClientFactory(discoveryService, new NoOpInternalAuthenticator());
     InMemoryDiscoveryService discoveryService = new InMemoryDiscoveryService();
     httpService = new CommonNettyHttpServiceBuilder(cConf, "test", new NoOpMetricsCollectionService(), false,
@@ -225,8 +240,9 @@ public class RemoteTaskExecutorTest {
 
   @Test
   public void testFailedMetrics() throws Exception {
-    RemoteTaskExecutor remoteTaskExecutor = new RemoteTaskExecutor(cConf, mockMetricsCollector, remoteClientFactory,
-                                                                   RemoteTaskExecutor.Type.TASK_WORKER, mockAeadCipher);
+    RemoteTaskExecutor remoteTaskExecutor = new DefaultRemoteTaskExecutorFactory(
+        cConf, mockMetricsCollector, remoteClientFactory, cipherService)
+        .create(RemoteTaskExecutor.Type.TASK_WORKER);
     RunnableTaskRequest runnableTaskRequest = RunnableTaskRequest.getBuilder(InValidRunnableClass.class.getName()).
       withParam("param").withNamespace("testNamespace").build();
     try {
@@ -249,8 +265,9 @@ public class RemoteTaskExecutorTest {
 
   @Test
   public void testSuccessMetrics() throws Exception {
-    RemoteTaskExecutor remoteTaskExecutor = new RemoteTaskExecutor(cConf, mockMetricsCollector, remoteClientFactory,
-        RemoteTaskExecutor.Type.TASK_WORKER, mockAeadCipher);
+    RemoteTaskExecutor remoteTaskExecutor = new DefaultRemoteTaskExecutorFactory(
+        cConf, mockMetricsCollector, remoteClientFactory, cipherService)
+        .create(RemoteTaskExecutor.Type.TASK_WORKER);
     RunnableTaskRequest runnableTaskRequest = RunnableTaskRequest.getBuilder(ValidRunnableClass.class.getName()).
       withParam("param").withNamespace("testNamespace").build();
     remoteTaskExecutor.runTask(runnableTaskRequest);
@@ -270,8 +287,9 @@ public class RemoteTaskExecutorTest {
   public void testRetryMetrics() throws Exception {
     // Remove the service registration
     registered.cancel();
-    RemoteTaskExecutor remoteTaskExecutor = new RemoteTaskExecutor(cConf, mockMetricsCollector, remoteClientFactory,
-        RemoteTaskExecutor.Type.TASK_WORKER, mockAeadCipher);
+    RemoteTaskExecutor remoteTaskExecutor = new DefaultRemoteTaskExecutorFactory(
+        cConf, mockMetricsCollector, remoteClientFactory, cipherService)
+        .create(RemoteTaskExecutor.Type.TASK_WORKER);
     RunnableTaskRequest runnableTaskRequest = RunnableTaskRequest.getBuilder(ValidRunnableClass.class.getName()).
       withParam("param").withNamespace("testNamespace").build();
     try {
@@ -293,26 +311,26 @@ public class RemoteTaskExecutorTest {
   }
 
   @Test
-  public void testClientTokenIsSystemToken() throws Exception {
-    FakeAeadCipher cipher = new FakeAeadCipher();
-    cipher.initialize();
+  public void testClientTokenIsDispatchToken() throws Exception {
+    CredentialCipherService encryptingCipherService = createEncryptingCipherService();
     Credential userCredential = new Credential("user-token", Credential.CredentialType.EXTERNAL);
     SecurityRequestContext.setUserId("user");
     SecurityRequestContext.setUserCredential(userCredential);
     SecurityRequestContext.setUserIp("127.0.0.1");
     try {
-      runTaskWithClientAuth(true, cipher);
+      runTaskWithClientAuth(true, encryptingCipherService);
 
-      Assert.assertEquals(Collections.singletonList("CDAP-Internal system-token"),
+      Assert.assertEquals(Collections.singletonList("CDAP-Internal dispatch-token"),
           lastRequestHeaders.getAll(Constants.Security.Headers.WORKER_CLIENT_TOKEN));
-      // The task still gets the user's credential and ID.
+      // The task still gets the user's worker-wrapped credential and ID.
       String runtimeToken = lastRequestHeaders.get(Constants.Security.Headers.RUNTIME_TOKEN);
       Assert.assertNotNull(runtimeToken);
-      Assert.assertTrue(runtimeToken.startsWith("CDAP-External "));
-      Assert.assertEquals("user-token", cipher.decryptStringFromBase64(
-          runtimeToken.substring("CDAP-External ".length()),
-          Constants.Security.Encryption.TASK_WORKER_ENCRYPTION_ASSOCIATED_DATA.getBytes(
-              StandardCharsets.UTF_8)));
+      Assert.assertTrue(runtimeToken.startsWith("CDAP-External-Encrypted w1:TW:"));
+      UnwrappedWorkerCredential unwrapped = encryptingCipherService.unwrapForWorker(
+          "user", runtimeToken.substring("CDAP-External-Encrypted ".length()));
+      Assert.assertEquals(WorkerScope.TASK_WORKER, unwrapped.getWorkerScope());
+      Assert.assertEquals("testNamespace", unwrapped.getNamespace());
+      Assert.assertEquals("user-token", unwrapped.getInnerCredential().getValue());
       Assert.assertEquals("user", lastRequestHeaders.get(Constants.Security.Headers.USER_ID));
       Assert.assertEquals("user", SecurityRequestContext.getUserId());
       Assert.assertSame(userCredential, SecurityRequestContext.getUserCredential());
@@ -324,17 +342,15 @@ public class RemoteTaskExecutorTest {
 
   @Test
   public void testNoClientTokenWithoutInternalAuth() throws Exception {
-    FakeAeadCipher cipher = new FakeAeadCipher();
-    cipher.initialize();
-    runTaskWithClientAuth(false, cipher);
+    CredentialCipherService encryptingCipherService = createEncryptingCipherService();
+    runTaskWithClientAuth(false, encryptingCipherService);
 
     Assert.assertNull(lastRequestHeaders.get(Constants.Security.Headers.WORKER_CLIENT_TOKEN));
   }
 
   @Test
   public void testRestoresUserCredentialOnRetryAndFailure() throws Exception {
-    FakeAeadCipher cipher = new FakeAeadCipher();
-    cipher.initialize();
+    CredentialCipherService encryptingCipherService = createEncryptingCipherService();
     InMemoryDiscoveryService retryDiscovery = new InMemoryDiscoveryService();
     Queue<HttpResponseStatus> statuses = new ConcurrentLinkedQueue<>(Arrays.asList(
         HttpResponseStatus.SERVICE_UNAVAILABLE, HttpResponseStatus.OK,
@@ -365,26 +381,27 @@ public class RemoteTaskExecutorTest {
     try {
       CConfiguration authConf = CConfiguration.copy(cConf);
       authConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
-      RemoteTaskExecutor remoteTaskExecutor = new RemoteTaskExecutor(authConf,
-          mockMetricsCollector,
-          new RemoteClientFactory(retryDiscovery, systemAuthenticator()),
-          RemoteTaskExecutor.Type.TASK_WORKER, cipher);
+      DefaultRemoteTaskExecutorFactory factory = new DefaultRemoteTaskExecutorFactory(
+          authConf, mockMetricsCollector,
+          new RemoteClientFactory(retryDiscovery, new NoOpInternalAuthenticator()),
+          encryptingCipherService);
+      factory.setTaskDelegationTokenIssuer(stubTokenIssuer());
+      RemoteTaskExecutor remoteTaskExecutor = factory.create(RemoteTaskExecutor.Type.TASK_WORKER);
       RunnableTaskRequest taskRequest = RunnableTaskRequest.getBuilder(
           ValidRunnableClass.class.getName()).withNamespace("testNamespace").build();
 
       byte[] result = remoteTaskExecutor.runTask(taskRequest);
       Assert.assertEquals("success", new String(result, StandardCharsets.UTF_8));
       Assert.assertEquals(2, capturedHeaders.size());
-      byte[] associatedData = Constants.Security.Encryption
-          .TASK_WORKER_ENCRYPTION_ASSOCIATED_DATA.getBytes(StandardCharsets.UTF_8);
       for (HttpHeaders headers : capturedHeaders) {
-        Assert.assertEquals(Collections.singletonList("CDAP-Internal system-token"),
+        Assert.assertEquals(Collections.singletonList("CDAP-Internal dispatch-token"),
             headers.getAll(Constants.Security.Headers.WORKER_CLIENT_TOKEN));
         String runtimeToken = headers.get(Constants.Security.Headers.RUNTIME_TOKEN);
         Assert.assertNotNull(runtimeToken);
-        Assert.assertTrue(runtimeToken.startsWith("CDAP-External "));
-        Assert.assertEquals("user-token", cipher.decryptStringFromBase64(
-            runtimeToken.substring("CDAP-External ".length()), associatedData));
+        Assert.assertTrue(runtimeToken.startsWith("CDAP-External-Encrypted w1:TW:"));
+        UnwrappedWorkerCredential unwrapped = encryptingCipherService.unwrapForWorker(
+            "user", runtimeToken.substring("CDAP-External-Encrypted ".length()));
+        Assert.assertEquals("user-token", unwrapped.getInnerCredential().getValue());
       }
       Assert.assertEquals("user", SecurityRequestContext.getUserId());
       Assert.assertSame(userCredential, SecurityRequestContext.getUserCredential());
@@ -407,72 +424,86 @@ public class RemoteTaskExecutorTest {
   }
 
   @Test
-  public void testSystemCredentialHeaderHasOnlyTheToken() {
-    RemoteClient remoteClient = new RemoteClientFactory(discoveryService, systemAuthenticator())
-        .createRemoteClient(Constants.Service.TASK_WORKER, new DefaultHttpRequestConfig(false), "/");
-    List<String> headers = new ArrayList<>();
-
-    remoteClient.setSystemCredentialHeader((name, value) -> headers.add(name + ": " + value),
-        Constants.Security.Headers.WORKER_CLIENT_TOKEN);
-
-    Assert.assertEquals(Collections.singletonList(
-        Constants.Security.Headers.WORKER_CLIENT_TOKEN + ": CDAP-Internal system-token"), headers);
-  }
-
-  @Test
-  public void testSystemCredentialHeaderRestoresContextOnFailure() {
+  public void testTaskWorkerDispatchFailsClosedWithoutTokenIssuerWhenInternalAuthEnabled()
+      throws Exception {
+    CredentialCipherService encryptingCipherService = createEncryptingCipherService();
+    CConfiguration authConf = CConfiguration.copy(cConf);
+    authConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
     Credential userCredential = new Credential("user-token", Credential.CredentialType.EXTERNAL);
     SecurityRequestContext.setUserId("user");
     SecurityRequestContext.setUserCredential(userCredential);
-    SecurityRequestContext.setUserIp("127.0.0.1");
     try {
-      InternalAuthenticator throwingAuthenticator = headerSetter -> {
-        throw new IllegalStateException("authenticator failed");
-      };
-      RemoteClient remoteClient = new RemoteClientFactory(discoveryService, throwingAuthenticator)
-          .createRemoteClient(Constants.Service.TASK_WORKER, new DefaultHttpRequestConfig(false),
-              "/");
-
+      RemoteTaskExecutor executor = new DefaultRemoteTaskExecutorFactory(
+          authConf, mockMetricsCollector, remoteClientFactory, encryptingCipherService)
+          .create(RemoteTaskExecutor.Type.TASK_WORKER);
       try {
-        remoteClient.setSystemCredentialHeader((name, value) -> { },
-            Constants.Security.Headers.WORKER_CLIENT_TOKEN);
-        Assert.fail("Expected IllegalStateException");
+        executor.runTask(RunnableTaskRequest.getBuilder(ValidRunnableClass.class.getName())
+            .withNamespace("testNamespace").build());
+        Assert.fail("Expected IllegalStateException without TaskDelegationTokenIssuer");
       } catch (IllegalStateException expected) {
-        Assert.assertEquals("authenticator failed", expected.getMessage());
+        Assert.assertTrue(expected.getMessage().contains("TaskDelegationTokenIssuer"));
       }
-
       Assert.assertEquals("user", SecurityRequestContext.getUserId());
       Assert.assertSame(userCredential, SecurityRequestContext.getUserCredential());
-      Assert.assertEquals("127.0.0.1", SecurityRequestContext.getUserIp());
     } finally {
       SecurityRequestContext.reset();
     }
   }
 
-  private void runTaskWithClientAuth(boolean internalAuthEnabled, AeadCipher aeadCipher)
-      throws Exception {
+  private void runTaskWithClientAuth(boolean internalAuthEnabled,
+      CredentialCipherService taskCipherService) throws Exception {
     CConfiguration authConf = CConfiguration.copy(cConf);
     authConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, internalAuthEnabled);
-    RemoteTaskExecutor remoteTaskExecutor = new RemoteTaskExecutor(authConf, mockMetricsCollector,
-        new RemoteClientFactory(discoveryService, systemAuthenticator()),
-        RemoteTaskExecutor.Type.TASK_WORKER, aeadCipher);
+    DefaultRemoteTaskExecutorFactory factory = new DefaultRemoteTaskExecutorFactory(
+        authConf, mockMetricsCollector, remoteClientFactory, taskCipherService);
+    factory.setTaskDelegationTokenIssuer(stubTokenIssuer());
+    RemoteTaskExecutor remoteTaskExecutor = factory.create(RemoteTaskExecutor.Type.TASK_WORKER);
     remoteTaskExecutor.runTask(RunnableTaskRequest.getBuilder(ValidRunnableClass.class.getName())
         .withNamespace("testNamespace").build());
   }
 
   /**
-   * Returns an authenticator that, like the one in CDAP system services, sends the user's
-   * credential, or a system token when no user is set.
+   * Creates a {@link CredentialCipherService} backed by {@link FakeAeadCipher} with encryption
+   * enabled for testing worker envelope wrapping.
    */
-  private static InternalAuthenticator systemAuthenticator() {
-    return new DefaultInternalAuthenticator(() -> {
-      String userId = SecurityRequestContext.getUserId();
-      Credential credential = SecurityRequestContext.getUserCredential();
-      return userId != null && credential != null
-          ? new Principal(userId, Principal.PrincipalType.USER, credential)
-          : new Principal("cdap", Principal.PrincipalType.USER,
-              new Credential("system-token", Credential.CredentialType.INTERNAL));
-    });
+  private CredentialCipherService createEncryptingCipherService() throws Exception {
+    FakeAeadCipher cipher = new FakeAeadCipher();
+    cipher.initialize();
+    CConfiguration encConf = CConfiguration.copy(cConf);
+    encConf.set(Constants.Security.Encryption.USER_CREDENTIAL_ENCRYPTION_CIPHER_NAME, "fake");
+    SConfiguration sConf = SConfiguration.create();
+    sConf.setBoolean(Constants.Security.Authentication.USER_CREDENTIAL_ENCRYPTION_ENABLED, true);
+    return Guice.createInjector(
+        new ConfigModule(encConf, new Configuration(), sConf),
+        new AbstractModule() {
+          @Override
+          protected void configure() {
+            bind(AeadCipher.class)
+                .annotatedWith(Names.named(
+                    UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION))
+                .toInstance(cipher);
+            bind(CredentialCipherService.class).to(AeadCredentialCipherService.class);
+          }
+        }).getInstance(CredentialCipherService.class);
+  }
+
+  /**
+   * Returns a stub {@link TaskDelegationTokenIssuer} returning deterministic delegation and
+   * dispatch credentials for unit tests.
+   */
+  private static TaskDelegationTokenIssuer stubTokenIssuer() {
+    return new TaskDelegationTokenIssuer() {
+      @Override
+      public Credential mintTaskDelegationToken(String taskId, String namespace,
+          String onBehalfOfUser, String allowedSecureKey, long ttlMs) {
+        return new Credential("delegation-token", Credential.CredentialType.INTERNAL);
+      }
+
+      @Override
+      public Credential mintTaskDispatchToken(String taskId, long ttlMs) {
+        return new Credential("dispatch-token", Credential.CredentialType.INTERNAL);
+      }
+    };
   }
 
   private boolean hasMetric(Map<String, Long> metricValues, String metricName) {

@@ -45,6 +45,7 @@ import io.cdap.cdap.common.encryption.AeadCipher;
 import io.cdap.cdap.common.http.AuthenticationChannelHandler;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
+import io.cdap.cdap.common.internal.remote.RemoteTaskExecutorFactory;
 import io.cdap.cdap.common.lang.InstantiatorFactory;
 import io.cdap.cdap.common.lang.PropertyFieldSetter;
 import io.cdap.cdap.common.logging.LoggingContext;
@@ -117,7 +118,8 @@ public class ServiceHttpServer extends AbstractServiceHttpServer<HttpServiceHand
       TransactionRunner transactionRunner, PreferencesFetcher preferencesFetcher,
       RemoteClientFactory remoteClientFactory, ContextAccessEnforcer contextAccessEnforcer,
       CommonNettyHttpServiceFactory commonNettyHttpServiceFactory,
-      AppStateStoreProvider appStateStoreProvider, SConfiguration sConf, AeadCipher userEncryptionAeadCipher) {
+      AppStateStoreProvider appStateStoreProvider, SConfiguration sConf,
+      RemoteTaskExecutorFactory remoteTaskExecutorFactory) {
     super(host, program, programOptions, instanceId, serviceAnnouncer, TransactionControl.IMPLICIT);
 
     this.cConf = cConf;
@@ -132,7 +134,7 @@ public class ServiceHttpServer extends AbstractServiceHttpServer<HttpServiceHand
         messagingService, artifactManager, metadataReader, metadataPublisher,
         pluginFinder, fieldLineageWriter, transactionRunner,
         preferencesFetcher, remoteClientFactory, contextAccessEnforcer,
-        appStateStoreProvider, userEncryptionAeadCipher);
+        appStateStoreProvider, remoteTaskExecutorFactory);
 
     Class<?> serviceClass = null;
     try {
@@ -261,7 +263,7 @@ public class ServiceHttpServer extends AbstractServiceHttpServer<HttpServiceHand
       RemoteClientFactory remoteClientFactory,
       ContextAccessEnforcer contextAccessEnforcer,
       AppStateStoreProvider appStateStoreProvider,
-      AeadCipher userEncryptionAeadCipher) {
+      RemoteTaskExecutorFactory remoteTaskExecutorFactory) {
     return (spec, handlerClass) -> {
       if (handlerClass != null && AbstractSystemHttpServiceHandler.class.isAssignableFrom(
           handlerClass)) {
@@ -272,7 +274,7 @@ public class ServiceHttpServer extends AbstractServiceHttpServer<HttpServiceHand
             messagingService, artifactManager, metadataReader, metadataPublisher,
             namespaceQueryAdmin, pluginFinder, fieldLineageWriter,
             transactionRunner, preferencesFetcher, remoteClientFactory,
-            contextAccessEnforcer, appStateStoreProvider, userEncryptionAeadCipher);
+            contextAccessEnforcer, appStateStoreProvider, remoteTaskExecutorFactory);
       }
       return new BasicHttpServiceContext(program, programOptions, cConf, spec, instanceId,
           instanceCount,

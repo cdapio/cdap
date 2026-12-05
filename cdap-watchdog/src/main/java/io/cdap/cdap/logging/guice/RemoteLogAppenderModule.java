@@ -17,11 +17,12 @@
 package io.cdap.cdap.logging.guice;
 
 import com.google.inject.AbstractModule;
-import com.google.inject.Provides;
+import com.google.inject.Inject;
+import com.google.inject.Provider;
 import com.google.inject.Scopes;
-import com.google.inject.Singleton;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.security.auth.TaskWorkerClientAuthHeaders;
 import io.cdap.cdap.logging.appender.CompositeLogAppender;
 import io.cdap.cdap.logging.appender.ExtensionLogAppender;
 import io.cdap.cdap.logging.appender.LogAppender;
@@ -40,18 +41,40 @@ public class RemoteLogAppenderModule extends AbstractModule {
   protected void configure() {
     bind(RemoteLogAppender.class).in(Scopes.SINGLETON);
     bind(ExtensionLogAppender.class).in(Scopes.SINGLETON);
+    bind(LogAppender.class).toProvider(CompositeLogAppenderProvider.class).in(Scopes.SINGLETON);
   }
 
-  @Provides
-  @Singleton
-  @SuppressWarnings("unused")
-  protected LogAppender provideCompositeLogAppender(RemoteLogAppender remoteLogAppender,
-      ExtensionLogAppender extensionLogAppender, CConfiguration cConf) {
-    if (!cConf.getBoolean(Constants.Logging.LOG_PUBLISHER_ENABLED)) {
-      return remoteLogAppender;
+  /**
+   * Provides {@link CompositeLogAppender} when the log publisher extension is enabled and this
+   * process can authenticate remote token-endpoint requests; otherwise returns
+   * {@link RemoteLogAppender} alone (for example in secret-less worker containers).
+   */
+  private static final class CompositeLogAppenderProvider implements Provider<LogAppender> {
+
+    private final RemoteLogAppender remoteLogAppender;
+    private final ExtensionLogAppender extensionLogAppender;
+    private final CConfiguration cConf;
+    private final TaskWorkerClientAuthHeaders authHeaders;
+
+    @Inject
+    CompositeLogAppenderProvider(RemoteLogAppender remoteLogAppender,
+        ExtensionLogAppender extensionLogAppender, CConfiguration cConf,
+        TaskWorkerClientAuthHeaders authHeaders) {
+      this.remoteLogAppender = remoteLogAppender;
+      this.extensionLogAppender = extensionLogAppender;
+      this.cConf = cConf;
+      this.authHeaders = authHeaders;
     }
 
-    List<LogAppender> appenders = Arrays.asList(remoteLogAppender, extensionLogAppender);
-    return new CompositeLogAppender(appenders);
+    @Override
+    public LogAppender get() {
+      if (!cConf.getBoolean(Constants.Logging.LOG_PUBLISHER_ENABLED)
+          || !authHeaders.isAvailable()) {
+        return remoteLogAppender;
+      }
+
+      List<LogAppender> appenders = Arrays.asList(remoteLogAppender, extensionLogAppender);
+      return new CompositeLogAppender(appenders);
+    }
   }
 }

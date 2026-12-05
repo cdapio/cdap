@@ -16,6 +16,7 @@
 
 package io.cdap.cdap.spi.events;
 
+import java.util.Collections;
 import java.util.Map;
 
 /**
@@ -30,4 +31,13 @@ public interface EventWriterContext {
    */
   Map<String, String> getProperties();
 
+  /**
+   * Returns HTTP authentication headers to attach to remote token-endpoint requests.
+   * Implementations may mint short-lived credentials lazily on each call.
+   *
+   * @return map of HTTP header names to values for remote token-endpoint authentication
+   */
+  default Map<String, String> getTokenEndpointAuthHeaders() {
+    return Collections.emptyMap();
+  }
 }

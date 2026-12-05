@@ -124,10 +124,10 @@ public class TaskWorkerClientAuthHttpHandler extends AbstractHttpHandler {
     }
     tokenManager.validateSecret(accessToken);
     UserIdentity identity = accessToken.getIdentifier();
-    if (!UserIdentity.IdentifierType.INTERNAL.equals(identity.getIdentifierType())
+    if (!UserIdentity.IdentifierType.TASK_DISPATCH.equals(identity.getIdentifierType())
         || Constants.Security.Authentication.RUNTIME_IDENTITY.equals(identity.getUsername())
         || !expectedSystemIdentity.equals(identity.getUsername())) {
-      throw new UnauthorizedException("Client token is not a system service internal token");
+      throw new UnauthorizedException("Client token is not a system service task dispatch token");
     }
   }
 

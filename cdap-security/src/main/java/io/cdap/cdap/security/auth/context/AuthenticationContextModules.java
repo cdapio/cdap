@@ -1,5 +1,5 @@
 /*
- * Copyright © 2016 Cask Data, Inc.
+ * Copyright © 2016-2026 Cask Data, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you may not
  * use this file except in compliance with the License. You may obtain a copy of
@@ -20,15 +20,21 @@ import com.google.common.base.Throwables;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Injector;
+import com.google.inject.Key;
 import com.google.inject.Module;
 import com.google.inject.PrivateModule;
 import com.google.inject.Provider;
+import com.google.inject.Scopes;
 import com.google.inject.TypeLiteral;
+import com.google.inject.name.Names;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.internal.remote.DefaultInternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.NoOpInternalAuthenticator;
+import io.cdap.cdap.common.internal.remote.WorkerRoleInternalAuthenticator;
+import io.cdap.cdap.common.security.auth.SidecarWorkerRoleTokenSupplier;
+import io.cdap.cdap.common.security.auth.WorkerRoleTokenSupplier;
 import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.proto.security.Principal;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
@@ -39,84 +45,133 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Objects;
+import javax.annotation.Nullable;
 import org.apache.hadoop.security.UserGroupInformation;
 
 /**
- * Exposes the right {@link AuthenticationContext} via an {@link AbstractModule} based on the
- * context in which it is being invoked.
+ * Exposes the right {@link AuthenticationContext} and scoped {@link InternalAuthenticator} bindings
+ * via Guice modules based on the service or container role in which the process is running.
  */
 public class AuthenticationContextModules {
 
+  private static final Key<InternalAuthenticator> SYSTEM_AUTHENTICATOR_KEY = Key.get(
+      InternalAuthenticator.class,
+      Names.named(Constants.Security.Authentication.SYSTEM_INTERNAL_AUTHENTICATOR));
+  private static final Key<InternalAuthenticator> WORKER_ROLE_AUTHENTICATOR_KEY = Key.get(
+      InternalAuthenticator.class,
+      Names.named(Constants.Security.Authentication.WORKER_ROLE_INTERNAL_AUTHENTICATOR));
+  private static final Key<InternalAuthenticator> SERVICE_INTERNAL_AUTHENTICATOR_KEY = Key.get(
+      InternalAuthenticator.class,
+      Names.named(Constants.Security.Authentication.SERVICE_INTERNAL_AUTHENTICATOR));
+
   /**
-   * An {@link AuthenticationContext} for HTTP requests in Master. The authentication details in
-   * this context are derived from a combination of {@link SecurityRequestContext} and the {@link
-   * SystemAuthenticationContext}.
+   * An {@link AuthenticationContext} for HTTP requests in CDAP master/system services.
+   * Binds and exposes {@code @Named("system") InternalAuthenticator} exclusively in master
+   * injectors so untrusted worker pods can never resolve a {@code SYSTEM} authenticator.
    *
-   * @see SecurityRequestContext
-   * @see SystemAuthenticationContext
+   * @return master authentication context module
    */
   public Module getMasterModule() {
     return new PrivateModule() {
       @Override
       protected void configure() {
         bind(new TypeLiteral<Class<? extends AuthenticationContext>>() {
-        })
-            .toInstance(SystemAuthenticationContext.class);
+        }).toInstance(SystemAuthenticationContext.class);
         bind(AuthenticationContext.class).toProvider(MasterAuthenticationContextProvider.class);
         bind(InternalAuthenticator.class).toProvider(InternalAuthenticatorProvider.class);
+        bind(SYSTEM_AUTHENTICATOR_KEY).toProvider(SystemInternalAuthenticatorProvider.class);
+        bind(SERVICE_INTERNAL_AUTHENTICATOR_KEY)
+            .toProvider(SystemInternalAuthenticatorProvider.class);
         expose(AuthenticationContext.class);
         expose(InternalAuthenticator.class);
+        expose(SYSTEM_AUTHENTICATOR_KEY);
+        expose(SERVICE_INTERNAL_AUTHENTICATOR_KEY);
       }
     };
   }
 
   /**
-   * Returns a Guice module that provides {@link AuthenticationContext} for workers such as preview
-   * and task workers. The authentication details in this context are derived from the {@link
-   * WorkerAuthenticationContext}.
+   * Returns a Guice module that provides {@link AuthenticationContext},
+   * {@link WorkerRoleTokenSupplier}, and {@code @Named("worker-role") InternalAuthenticator} for
+   * untrusted worker pods ({@code TaskWorker} and {@code PreviewRunner}).
    *
-   * @see WorkerAuthenticationContext
+   * @return worker authentication context module
    */
   public Module getMasterWorkerModule() {
+    return getMasterWorkerModule(null);
+  }
+
+  /**
+   * Returns a Guice module for untrusted worker pods or child task injectors sharing an existing
+   * pod-level singleton {@link WorkerRoleTokenSupplier}.
+   *
+   * @param sharedRoleTokenSupplier optional parent-pod singleton supplier, or {@code null} to bind
+   *     a fresh singleton {@link SidecarWorkerRoleTokenSupplier}
+   * @return worker authentication context module
+   */
+  public Module getMasterWorkerModule(@Nullable WorkerRoleTokenSupplier sharedRoleTokenSupplier) {
     return new PrivateModule() {
       @Override
       protected void configure() {
+        if (sharedRoleTokenSupplier != null) {
+          bind(WorkerRoleTokenSupplier.class).toInstance(sharedRoleTokenSupplier);
+        } else {
+          bind(WorkerRoleTokenSupplier.class)
+              .to(SidecarWorkerRoleTokenSupplier.class)
+              .in(Scopes.SINGLETON);
+        }
         bind(new TypeLiteral<Class<? extends AuthenticationContext>>() {
-        })
-            .toInstance(WorkerAuthenticationContext.class);
+        }).toInstance(WorkerAuthenticationContext.class);
         bind(AuthenticationContext.class).toProvider(MasterAuthenticationContextProvider.class);
         bind(InternalAuthenticator.class).toProvider(InternalAuthenticatorProvider.class);
+        bind(WORKER_ROLE_AUTHENTICATOR_KEY)
+            .toProvider(WorkerRoleInternalAuthenticatorProvider.class);
+        bind(SERVICE_INTERNAL_AUTHENTICATOR_KEY)
+            .toProvider(WorkerRoleInternalAuthenticatorProvider.class);
+        expose(WorkerRoleTokenSupplier.class);
         expose(AuthenticationContext.class);
         expose(InternalAuthenticator.class);
-
+        expose(WORKER_ROLE_AUTHENTICATOR_KEY);
+        expose(SERVICE_INTERNAL_AUTHENTICATOR_KEY);
       }
     };
   }
 
   /**
-   * An {@link AuthenticationContext} for use in program containers. The authentication details in
-   * this context are determined based on the {@link UserGroupInformation} of the user running the
-   * program. The provided kerberos principal information is also included in the {@link
-   * Principal}.
+   * An {@link AuthenticationContext} for use in program containers with a Kerberos principal.
+   * When a run-bound runtime token is localized, the principal username is normalized to
+   * {@link Constants.Security.Authentication#RUNTIME_IDENTITY}.
+   *
+   * @param cConf cluster configuration
+   * @param principal optional Kerberos principal
+   * @return program container authentication module
    */
   public Module getProgramContainerModule(CConfiguration cConf, final String principal) {
     return new AbstractModule() {
       @Override
       protected void configure() {
-        String username = getUsername();
+        Credential remoteCredentials = loadRemoteCredentials(cConf);
+        String username = remoteCredentials != null
+            ? Constants.Security.Authentication.RUNTIME_IDENTITY
+            : getUsername();
         bind(AuthenticationContext.class)
             .toInstance(new ProgramContainerAuthenticationContext(
                 new Principal(username, Principal.PrincipalType.USER, principal,
-                    loadRemoteCredentials(cConf))));
+                    remoteCredentials)));
         bind(InternalAuthenticator.class).toProvider(InternalAuthenticatorProvider.class);
+        bind(SERVICE_INTERNAL_AUTHENTICATOR_KEY).toProvider(InternalAuthenticatorProvider.class);
       }
     };
   }
 
   /**
-   * An {@link AuthenticationContext} for use in program containers. The authentication details in
-   * this context are determined based on the {@link UserGroupInformation} of the user running the
-   * program.
+   * An {@link AuthenticationContext} for use in program containers. When a run-bound runtime token
+   * is localized, binds {@link Constants.Security.Authentication#RUNTIME_IDENTITY} as the principal
+   * name so it matches the signed {@code RUNTIME} token claim.
+   *
+   * @param cConf cluster configuration
+   * @return program container authentication module
    */
   public Module getProgramContainerModule(CConfiguration cConf) {
     return new AbstractModule() {
@@ -124,18 +179,18 @@ public class AuthenticationContextModules {
       protected void configure() {
         Credential remoteCredentials = loadRemoteCredentials(cConf);
         if (remoteCredentials != null) {
-          String username = getUsername();
           bind(AuthenticationContext.class)
-              .toInstance(new ProgramContainerAuthenticationContext(new Principal(username,
+              .toInstance(new ProgramContainerAuthenticationContext(new Principal(
+                  Constants.Security.Authentication.RUNTIME_IDENTITY,
                   Principal.PrincipalType.USER,
-                  loadRemoteCredentials(cConf))));
+                  remoteCredentials)));
         } else {
           bind(new TypeLiteral<Class<? extends AuthenticationContext>>() {
-          })
-              .toInstance(WorkerAuthenticationContext.class);
+          }).toInstance(WorkerAuthenticationContext.class);
           bind(AuthenticationContext.class).toProvider(MasterAuthenticationContextProvider.class);
         }
         bind(InternalAuthenticator.class).toProvider(InternalAuthenticatorProvider.class);
+        bind(SERVICE_INTERNAL_AUTHENTICATOR_KEY).toProvider(InternalAuthenticatorProvider.class);
       }
     };
   }
@@ -163,11 +218,10 @@ public class AuthenticationContextModules {
   }
 
   /**
-   * An {@link AuthenticationContext} for use in tests that do not need
-   * authentication/authorization. The authentication details in this context are determined based
-   * on the {@code user.name} from the {@link System#getProperties()}.
+   * An {@link AuthenticationContext} for use in tests that do not need authentication or
+   * authorization.
    *
-   * @return A module with internal authentication bindings for testing.
+   * @return no-op authentication context module
    */
   public Module getNoOpModule() {
     return new AbstractModule() {
@@ -175,13 +229,16 @@ public class AuthenticationContextModules {
       protected void configure() {
         bind(AuthenticationContext.class).to(AuthenticationTestContext.class);
         bind(InternalAuthenticator.class).toProvider(InternalAuthenticatorProvider.class);
+        bind(SYSTEM_AUTHENTICATOR_KEY).toProvider(InternalAuthenticatorProvider.class);
+        bind(WORKER_ROLE_AUTHENTICATOR_KEY).toProvider(InternalAuthenticatorProvider.class);
+        bind(SERVICE_INTERNAL_AUTHENTICATOR_KEY).toProvider(InternalAuthenticatorProvider.class);
       }
     };
   }
 
   /**
-   * A {@link Provider} for {@link InternalAuthenticator} for use in the {@link
-   * io.cdap.cdap.common.internal.remote.RemoteClient}.
+   * {@link Provider} for {@link InternalAuthenticator} delegating to the active
+   * {@link AuthenticationContext}.
    */
   private static final class InternalAuthenticatorProvider implements
       Provider<InternalAuthenticator> {
@@ -197,7 +254,9 @@ public class AuthenticationContextModules {
 
     @Override
     public InternalAuthenticator get() {
-      if (SecurityUtil.isInternalAuthEnabled(cConf)) {
+      if (SecurityUtil.isInternalAuthEnabled(cConf)
+          || (cConf.getBoolean(Constants.Security.ENABLED)
+              && cConf.getBoolean(Constants.Security.Authorization.ENABLED))) {
         return new DefaultInternalAuthenticator(injector.getInstance(AuthenticationContext.class));
       }
       return new NoOpInternalAuthenticator();
@@ -205,8 +264,57 @@ public class AuthenticationContextModules {
   }
 
   /**
-   * A {@link Provider} for {@link AuthenticationContext} based on CDAP configuration for the master
-   * service processes and the runtime processes to use.
+   * {@link Provider} for master-service {@code @Named("system")} {@link InternalAuthenticator}.
+   */
+  private static final class SystemInternalAuthenticatorProvider implements
+      Provider<InternalAuthenticator> {
+
+    private final CConfiguration cConf;
+    private final Injector injector;
+
+    @Inject
+    SystemInternalAuthenticatorProvider(CConfiguration cConf, Injector injector) {
+      this.cConf = cConf;
+      this.injector = injector;
+    }
+
+    @Override
+    public InternalAuthenticator get() {
+      if (SecurityUtil.isInternalAuthEnabled(cConf)) {
+        return injector.getInstance(SystemInternalAuthenticator.class);
+      }
+      return new NoOpInternalAuthenticator();
+    }
+  }
+
+  /**
+   * {@link Provider} for worker-pod {@code @Named("worker-role")} {@link InternalAuthenticator}.
+   */
+  private static final class WorkerRoleInternalAuthenticatorProvider implements
+      Provider<InternalAuthenticator> {
+
+    private final CConfiguration cConf;
+    private final WorkerRoleTokenSupplier roleTokenSupplier;
+
+    @Inject
+    WorkerRoleInternalAuthenticatorProvider(CConfiguration cConf,
+        WorkerRoleTokenSupplier roleTokenSupplier) {
+      this.cConf = Objects.requireNonNull(cConf, "cConf");
+      this.roleTokenSupplier = Objects.requireNonNull(roleTokenSupplier, "roleTokenSupplier");
+    }
+
+    @Override
+    public InternalAuthenticator get() {
+      if (SecurityUtil.isInternalAuthEnabled(cConf)) {
+        return new WorkerRoleInternalAuthenticator(cConf, roleTokenSupplier);
+      }
+      return new NoOpInternalAuthenticator();
+    }
+  }
+
+  /**
+   * {@link Provider} for {@link AuthenticationContext} based on CDAP configuration for master
+   * service and worker processes.
    */
   private static final class MasterAuthenticationContextProvider implements
       Provider<AuthenticationContext> {

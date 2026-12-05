@@ -17,6 +17,7 @@
 
 package io.cdap.cdap.runtime.spi.provisioner;
 
+import java.util.Collections;
 import java.util.Map;
 import java.util.concurrent.locks.Lock;
 
@@ -57,4 +58,14 @@ public interface ProvisionerSystemContext {
    *     same provisioner
    */
   Lock getLock(String name);
+
+  /**
+   * Returns HTTP authentication headers to attach to remote token-endpoint requests.
+   * Implementations may mint short-lived credentials lazily on each call.
+   *
+   * @return map of HTTP header names to values for remote token-endpoint authentication
+   */
+  default Map<String, String> getTokenEndpointAuthHeaders() {
+    return Collections.emptyMap();
+  }
 }

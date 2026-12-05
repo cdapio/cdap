@@ -18,6 +18,7 @@ package io.cdap.cdap.sourcecontrol.guice;
 
 import com.google.inject.AbstractModule;
 import com.google.inject.Scopes;
+import io.cdap.cdap.common.internal.remote.RemoteTaskExecutorModule;
 import io.cdap.cdap.sourcecontrol.RepositoryCleanupService;
 import io.cdap.cdap.sourcecontrol.operationrunner.SourceControlOperationRunner;
 
@@ -25,9 +26,10 @@ import io.cdap.cdap.sourcecontrol.operationrunner.SourceControlOperationRunner;
  *  Guice module for source control management classes.
  */
 public class SourceControlModule extends AbstractModule {
-  
+
   @Override
   protected void configure() {
+    install(new RemoteTaskExecutorModule());
     bind(SourceControlOperationRunner.class).toProvider(SourceControlOperationRunnerProvider.class);
     bind(RepositoryCleanupService.class).in(Scopes.SINGLETON);
   }
