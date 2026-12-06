@@ -16,10 +16,10 @@
 
 package io.cdap.cdap.common.security.auth;
 
-import io.cdap.cdap.proto.ProgramType;
-import io.cdap.cdap.proto.id.ApplicationId;
+import com.google.gson.Gson;
+import io.cdap.cdap.proto.element.EntityType;
+import io.cdap.cdap.proto.id.EntityId;
 import io.cdap.cdap.proto.id.ProgramRunId;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -28,55 +28,58 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import javax.annotation.Nullable;
 
 /**
- * Deterministic, length-prefixed encoder and decoder for structured security claims carried inside
- * {@code UserIdentity.groups} (schema v2 compatible without introducing delimiter ambiguity).
+ * Deterministic encoder and decoder for structured security claims carried inside
+ * {@code UserIdentity.groups} (schema v2 compatible without introducing delimiter ambiguity) and
+ * canonical JSON {@link ProgramRunId} usernames carried on {@code RUNTIME} tokens.
  */
 public final class TokenClaimsCodec {
 
-  private static final String RUN_PREFIX = "run:";
+  private static final Gson GSON = new Gson();
+  // Number of 100-ns intervals from UUID epoch (1582-10-15) to Unix epoch (1970-01-01).
+  private static final long UUID_EPOCH_OFFSET_100NS = 0x01b21dd213814000L;
+
   private static final String POD_PREFIX = "pod:";
   private static final String NS_PREFIX = "ns:";
   private static final String TASK_PREFIX = "task:";
   private static final String OBO_PREFIX = "obo:";
   private static final String KEY_PREFIX = "key:";
+  private static final String OAUTH_PREFIX = "oauth:";
   private static final String SCOPE_RO = "scope:RO";
 
   /**
-   * Encodes a {@link ProgramRunId} claim for {@code RUNTIME} tokens using length-prefixed UTF-8
-   * segments so colons or other special characters in identifiers cannot cause delimiter injection.
+   * Encodes a {@link ProgramRunId} into the canonical JSON username format carried on
+   * {@code UserIdentity.IdentifierType#RUNTIME} tokens.
    *
    * @param runId program run identifier
-   * @return single claim string suitable for {@code UserIdentity.groups}
+   * @return JSON-serialized {@link ProgramRunId}
    */
-  public String encodeRunClaim(ProgramRunId runId) {
-    Objects.requireNonNull(runId, "runId");
-    String[] parts = {
-        runId.getNamespace(),
-        runId.getApplication(),
-        runId.getVersion(),
-        runId.getType().name(),
-        runId.getProgram(),
-        runId.getRun()
-    };
-    StringBuilder sb = new StringBuilder(RUN_PREFIX);
-    for (String part : parts) {
-      byte[] utf8 = part.getBytes(StandardCharsets.UTF_8);
-      sb.append(utf8.length).append(':').append(part).append('|');
-    }
-    return sb.toString();
+  public String encodeRuntimeUsername(ProgramRunId runId) {
+    return GSON.toJson(Objects.requireNonNull(runId, "runId"));
   }
 
   /**
-   * Builds the full group-claim list for a run-bound {@code RUNTIME} token.
+   * Parses and validates a JSON-serialized {@link ProgramRunId} from a {@code RUNTIME} token's
+   * {@code UserIdentity.username}, enforcing symmetric {@link EntityType#fromIdParts(Iterable)}
+   * round-tripping, safe version and program identifiers, and a canonical non-negative time-based
+   * UUID.
    *
-   * @param runId bound program run identifier
-   * @return immutable list of claims
+   * @param username raw {@code UserIdentity.username} from a signed {@code RUNTIME} token
+   * @return validated {@link ProgramRunId}, or {@link Optional#empty()} if malformed
    */
-  public List<String> encodeRuntimeClaims(ProgramRunId runId) {
-    return Collections.singletonList(encodeRunClaim(runId));
+  public Optional<ProgramRunId> parseRuntimeRunId(@Nullable String username) {
+    if (username == null || username.isEmpty()) {
+      return Optional.empty();
+    }
+    try {
+      ProgramRunId runId = GSON.fromJson(username, ProgramRunId.class);
+      return isWellFormedProgramRunId(runId) ? Optional.of(runId) : Optional.empty();
+    } catch (Exception e) {
+      return Optional.empty();
+    }
   }
 
   /**
@@ -127,6 +130,23 @@ public final class TokenClaimsCodec {
   }
 
   /**
+   * Builds the group-claim list granting a short-lived exchanged {@code RUNTIME} token single-hop
+   * read access to one allowlisted OAuth {@code (provider, credential)} pair.
+   *
+   * @param provider non-empty OAuth provider name without {@code '/'}
+   * @param credential non-empty OAuth credential ID without {@code '/'}
+   * @return immutable singleton claim list
+   */
+  public List<String> encodeRuntimeOAuthClaims(String provider, String credential) {
+    validateNonEmptyClaimValue(provider, "oauthProvider");
+    validateNonEmptyClaimValue(credential, "oauthCredential");
+    if (provider.indexOf('/') >= 0 || credential.indexOf('/') >= 0) {
+      throw new IllegalArgumentException("OAuth claim components must not contain '/'");
+    }
+    return Collections.singletonList(OAUTH_PREFIX + provider + "/" + credential);
+  }
+
+  /**
    * Parses structured claims from a verified token's {@code UserIdentity.groups} collection.
    *
    * @param groups group strings carried on {@code UserIdentity}
@@ -134,7 +154,6 @@ public final class TokenClaimsCodec {
    * @throws IllegalArgumentException if any recognized claim is malformed or duplicated
    */
   public ParsedClaims parseClaims(Collection<String> groups) {
-    ProgramRunId runId = null;
     Map<String, String> uniqueClaims = new HashMap<>();
     boolean readOnlyScope = false;
 
@@ -142,12 +161,7 @@ public final class TokenClaimsCodec {
       if (entry == null) {
         continue;
       }
-      if (entry.startsWith(RUN_PREFIX)) {
-        if (runId != null) {
-          throw new IllegalArgumentException("Duplicate run claim in token");
-        }
-        runId = decodeRunClaim(entry);
-      } else if (entry.startsWith(POD_PREFIX)) {
+      if (entry.startsWith(POD_PREFIX)) {
         recordUniqueClaim(uniqueClaims, "pod", entry, POD_PREFIX);
       } else if (entry.startsWith(NS_PREFIX)) {
         recordUniqueClaim(uniqueClaims, "namespace", entry, NS_PREFIX);
@@ -157,71 +171,100 @@ public final class TokenClaimsCodec {
         recordUniqueClaim(uniqueClaims, "obo", entry, OBO_PREFIX);
       } else if (entry.startsWith(KEY_PREFIX)) {
         recordUniqueClaim(uniqueClaims, "key", entry, KEY_PREFIX);
+      } else if (entry.startsWith(OAUTH_PREFIX)) {
+        validateOAuthClaimPair(recordUniqueClaim(uniqueClaims, "oauth", entry, OAUTH_PREFIX));
       } else if (SCOPE_RO.equals(entry)) {
         readOnlyScope = true;
       }
     }
 
-    return new ParsedClaims(runId, uniqueClaims.get("pod"), uniqueClaims.get("namespace"),
-        uniqueClaims.get("task"), uniqueClaims.get("obo"), uniqueClaims.get("key"), readOnlyScope);
+    return new ParsedClaims(uniqueClaims.get("pod"), uniqueClaims.get("namespace"),
+        uniqueClaims.get("task"), uniqueClaims.get("obo"), uniqueClaims.get("key"),
+        uniqueClaims.get("oauth"), readOnlyScope);
   }
 
   /**
    * Extracts the non-empty suffix for a single-valued claim and rejects duplicates.
    */
-  private void recordUniqueClaim(Map<String, String> uniqueClaims, String claimName, String entry,
+  private String recordUniqueClaim(Map<String, String> uniqueClaims, String claimName, String entry,
       String prefix) {
     String value = extractNonEmptySuffix(entry, prefix);
     if (uniqueClaims.put(claimName, value) != null) {
       throw new IllegalArgumentException("Duplicate " + claimName + " claim in token");
     }
+    return value;
   }
 
   /**
-   * Decodes a length-prefixed {@code run:...} claim back into a {@link ProgramRunId}.
+   * Validates that {@code runId} round-trips symmetrically through {@link EntityType#fromIdParts}
+   * and carries safe version, program name, and canonical non-negative time-based UUID fields.
    */
-  private ProgramRunId decodeRunClaim(String claim) {
-    byte[] raw = claim.substring(RUN_PREFIX.length()).getBytes(StandardCharsets.UTF_8);
-    String[] parts = new String[6];
-    int offset = 0;
-    for (int i = 0; i < 6; i++) {
-      int colonIdx = indexOfByte(raw, (byte) ':', offset);
-      if (colonIdx <= offset) {
-        throw new IllegalArgumentException("Malformed run claim length prefix");
-      }
-      int byteLen;
-      try {
-        byteLen = Integer.parseInt(
-            new String(raw, offset, colonIdx - offset, StandardCharsets.UTF_8));
-      } catch (NumberFormatException e) {
-        throw new IllegalArgumentException("Invalid run claim segment length", e);
-      }
-      int start = colonIdx + 1;
-      int end = start + byteLen;
-      if (byteLen < 0 || end >= raw.length || raw[end] != (byte) '|') {
-        throw new IllegalArgumentException("Malformed run claim segment boundary");
-      }
-      parts[i] = new String(raw, start, byteLen, StandardCharsets.UTF_8);
-      offset = end + 1;
+  private boolean isWellFormedProgramRunId(@Nullable ProgramRunId runId) {
+    if (runId == null || runId.getEntityType() != EntityType.PROGRAM_RUN) {
+      return false;
     }
-    if (offset != raw.length) {
-      throw new IllegalArgumentException("Trailing bytes in run claim");
+    try {
+      EntityId rebuilt = EntityType.PROGRAM_RUN.fromIdParts(runId.toIdParts());
+      if (!runId.equals(rebuilt) || !rebuilt.equals(runId)) {
+        return false;
+      }
+      return isValidAppVersion(runId.getVersion())
+          && isValidProgramName(runId.getProgram())
+          && isCanonicalTimeBasedUuid(runId.getRun());
+    } catch (Exception e) {
+      return false;
     }
-    ProgramType programType = ProgramType.valueOf(parts[3]);
-    return new ProgramRunId(new ApplicationId(parts[0], parts[1], parts[2]),
-        programType, parts[4], parts[5]);
   }
 
   /**
-   * Finds the first occurrence of {@code target} in {@code bytes} at or after {@code fromIndex}.
+   * Checks that {@code version} is a valid CDAP application version and not a path traversal
+   * segment ({@code "."} or {@code ".."}).
    */
-  private int indexOfByte(byte[] bytes, byte target, int fromIndex) {
-    for (int i = fromIndex; i < bytes.length; i++) {
-      if (bytes[i] == target) {
-        return i;
+  private boolean isValidAppVersion(@Nullable String version) {
+    return version != null
+        && !".".equals(version)
+        && !"..".equals(version)
+        && EntityId.isValidVersionId(version);
+  }
+
+  /**
+   * Checks that {@code program} uses only safe ASCII RFC 3986 pchar characters (excluding
+   * {@code ':'} and {@code '%'}) and is not a path traversal segment.
+   */
+  private boolean isValidProgramName(@Nullable String program) {
+    if (program == null || program.isEmpty() || ".".equals(program) || "..".equals(program)) {
+      return false;
+    }
+    for (int i = 0; i < program.length(); i++) {
+      char c = program.charAt(i);
+      boolean allowed = (c >= 'A' && c <= 'Z')
+          || (c >= 'a' && c <= 'z')
+          || (c >= '0' && c <= '9')
+          || c == '.' || c == '_' || c == '-' || c == '$' || c == '~'
+          || c == '!' || c == '&' || c == '\'' || c == '(' || c == ')'
+          || c == '*' || c == '+' || c == ',' || c == ';' || c == '=' || c == '@';
+      if (!allowed) {
+        return false;
       }
     }
-    return -1;
+    return true;
+  }
+
+  /**
+   * Checks that {@code run} is a canonical lowercase RFC 4122 version-1 time-based UUID with a
+   * non-negative Unix timestamp.
+   */
+  private boolean isCanonicalTimeBasedUuid(@Nullable String run) {
+    if (run == null) {
+      return false;
+    }
+    UUID uuid = UUID.fromString(run);
+    if (!uuid.toString().equals(run)) {
+      return false;
+    }
+    return uuid.version() == 1
+        && uuid.variant() == 2
+        && uuid.timestamp() >= UUID_EPOCH_OFFSET_100NS;
   }
 
   /**
@@ -249,12 +292,22 @@ public final class TokenClaimsCodec {
   }
 
   /**
+   * Validates that an {@code oauth:} claim contains exactly one {@code '/'} separating non-empty
+   * provider and credential segments.
+   */
+  private void validateOAuthClaimPair(String oauthValue) {
+    int slash = oauthValue.indexOf('/');
+    if (slash <= 0 || slash == oauthValue.length() - 1
+        || oauthValue.indexOf('/', slash + 1) >= 0) {
+      throw new IllegalArgumentException("Malformed oauth claim in token");
+    }
+  }
+
+  /**
    * Immutable holder for structured claims decoded from {@code UserIdentity.groups}.
    */
   public static final class ParsedClaims {
 
-    @Nullable
-    private final ProgramRunId boundRunId;
     @Nullable
     private final String podId;
     @Nullable
@@ -265,27 +318,20 @@ public final class TokenClaimsCodec {
     private final String onBehalfOfUser;
     @Nullable
     private final String allowedSecureKey;
+    @Nullable
+    private final String allowedOAuthCredential;
     private final boolean readOnlyScope;
 
-    ParsedClaims(@Nullable ProgramRunId boundRunId, @Nullable String podId,
-        @Nullable String namespace, @Nullable String taskId, @Nullable String onBehalfOfUser,
-        @Nullable String allowedSecureKey, boolean readOnlyScope) {
-      this.boundRunId = boundRunId;
+    ParsedClaims(@Nullable String podId, @Nullable String namespace, @Nullable String taskId,
+        @Nullable String onBehalfOfUser, @Nullable String allowedSecureKey,
+        @Nullable String allowedOAuthCredential, boolean readOnlyScope) {
       this.podId = podId;
       this.namespace = namespace;
       this.taskId = taskId;
       this.onBehalfOfUser = onBehalfOfUser;
       this.allowedSecureKey = allowedSecureKey;
+      this.allowedOAuthCredential = allowedOAuthCredential;
       this.readOnlyScope = readOnlyScope;
-    }
-
-    /**
-     * Returns the bound {@link ProgramRunId}, if present.
-     *
-     * @return optional program run ID
-     */
-    public Optional<ProgramRunId> getBoundRunId() {
-      return Optional.ofNullable(boundRunId);
     }
 
     /**
@@ -331,6 +377,16 @@ public final class TokenClaimsCodec {
      */
     public Optional<String> getAllowedSecureKey() {
       return Optional.ofNullable(allowedSecureKey);
+    }
+
+    /**
+     * Returns the single permitted OAuth {@code provider/credential} claim granted on an exchanged
+     * {@code RUNTIME} token, if present.
+     *
+     * @return optional {@code provider/credential} pair
+     */
+    public Optional<String> getAllowedOAuthCredential() {
+      return Optional.ofNullable(allowedOAuthCredential);
     }
 
     /**

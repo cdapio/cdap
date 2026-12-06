@@ -20,15 +20,17 @@ import com.google.inject.AbstractModule;
 import com.google.inject.Guice;
 import com.google.inject.Injector;
 import com.google.inject.Key;
+import com.google.inject.Provider;
 import com.google.inject.TypeLiteral;
 import com.google.inject.name.Names;
+import io.cdap.cdap.common.app.RunIds;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.encryption.AeadCipher;
 import io.cdap.cdap.common.encryption.AeadCredentialCipherService;
 import io.cdap.cdap.common.encryption.CredentialCipherService;
-import io.cdap.cdap.common.encryption.FakeAeadCipher;
+import io.cdap.cdap.common.encryption.DisabledCredentialCipherService;
 import io.cdap.cdap.common.encryption.WorkerWrapContext;
 import io.cdap.cdap.common.encryption.WrappedWorkerCredential;
 import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
@@ -38,10 +40,13 @@ import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.security.auth.AuthenticationRequest;
 import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.CredentialVerifier;
 import io.cdap.cdap.common.security.auth.EndpointAuthRule;
 import io.cdap.cdap.common.security.auth.LoopbackLocalVerifier;
 import io.cdap.cdap.common.security.auth.PerRunTokenVerifier;
 import io.cdap.cdap.common.security.auth.TokenClaimsCodec;
+import io.cdap.cdap.common.security.auth.UntrustedWorkerDispatchVerifier;
 import io.cdap.cdap.common.security.auth.VerifiedCaller;
 import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.common.service.Services;
@@ -58,10 +63,19 @@ import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.spi.authentication.UnauthenticatedException;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
+import io.cdap.cdap.security.spi.encryption.CipherOperationException;
 import java.net.InetSocketAddress;
+import java.net.SocketAddress;
+import java.security.SecureRandom;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 import org.apache.hadoop.conf.Configuration;
 import org.junit.After;
 import org.junit.Assert;
@@ -69,8 +83,10 @@ import org.junit.Before;
 import org.junit.Test;
 
 /**
- * Unit tests for {@link StrictCredentialVerifier}, {@link DefaultVerifiedPrincipalResolver},
- * {@link SecurityStartupValidator}, {@link PerRunTokenVerifier}, and {@link LoopbackLocalVerifier}.
+ * Unit tests for {@link StrictCredentialVerifier}, {@link PassthroughCredentialVerifier},
+ * {@link DefaultVerifiedPrincipalResolver}, {@link SecurityStartupValidator},
+ * {@link PerRunTokenVerifier}, {@link LoopbackLocalVerifier}, and
+ * {@link UntrustedWorkerDispatchVerifier}.
  */
 public class StrictCredentialVerifierTest {
 
@@ -84,8 +100,7 @@ public class StrictCredentialVerifierTest {
 
   @Before
   public void setUp() throws Exception {
-    FakeAeadCipher fakeCipher = new FakeAeadCipher();
-    fakeCipher.initialize();
+    AeadCipher aesGcmCipher = new AesGcmTestCipher();
 
     CConfiguration cConf = CConfiguration.create();
     cConf.setBoolean(Constants.Security.ENABLED, true);
@@ -108,7 +123,7 @@ public class StrictCredentialVerifierTest {
             bind(AeadCipher.class)
                 .annotatedWith(Names.named(
                     UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION))
-                .toInstance(fakeCipher);
+                .toInstance(aesGcmCipher);
             bind(CredentialCipherService.class)
                 .to(AeadCredentialCipherService.class);
           }
@@ -159,15 +174,23 @@ public class StrictCredentialVerifierTest {
     assertUnauthenticated(() -> verifier.verify(
         buildReq("runtime", "CDAP-Internal " + legacyRuntime), systemOnly));
 
-    // Legacy v2 runtime token accepted ONLY on explicit opt-in rule as RUNTIME (not SYSTEM).
+    // Legacy v2 runtime token accepted ONLY on explicit opt-in rule as RUNTIME (not SYSTEM),
+    // and userIp MUST be derived from the peer socket address (ignoring any spoofed CDAP-UserIP).
     EndpointAuthRule legacyRuntimeOptIn = new EndpointAuthRule.Builder()
         .allowDirectTiers(CallerTrustTier.RUNTIME)
         .enableRuntimeTokenIdentityDerivation(true)
         .build();
-    VerifiedCaller legacyCaller = verifier.verify(
-        buildReq(null, "CDAP-Internal " + legacyRuntime), legacyRuntimeOptIn);
+    AuthenticationRequest runtimeReqWithSpoofedIp = new AuthenticationRequest.Builder(
+        "POST", "/v1/runtime/topics/t", "/v1/runtime/topics/t")
+        .setRuntimeTokenHeader("CDAP-Internal " + legacyRuntime)
+        .setUserIp("198.51.100.99")
+        .setRemoteAddress(new InetSocketAddress("127.0.0.1", 54321))
+        .build();
+    VerifiedCaller legacyCaller = verifier.verify(runtimeReqWithSpoofedIp, legacyRuntimeOptIn);
     Assert.assertEquals(CallerTrustTier.RUNTIME, legacyCaller.getTrustTier());
     Assert.assertTrue(legacyCaller.isLegacyRuntimeToken());
+    Assert.assertEquals("Peer IP must be derived on runtime-token endpoints, ignoring CDAP-UserIP",
+        "127.0.0.1", legacyCaller.getUserIp().orElse(null));
 
     // VerifiedPrincipalResolver must also reject (INTERNAL, "runtime") as SYSTEM.
     Principal legacyPrincipal = new Principal("runtime", Principal.PrincipalType.USER,
@@ -178,6 +201,23 @@ public class StrictCredentialVerifierTest {
     } catch (UnauthorizedException expected) {
       // expected
     }
+    // Direct Layer-1 EXTERNAL_ENCRYPTED must populate a stable credentialDigest for identical
+    // bearer secrets across distinct ciphertexts and a distinct digest for different bearer secrets.
+    EndpointAuthRule externalRule = new EndpointAuthRule.Builder()
+        .allowDirectTiers(CallerTrustTier.EXTERNAL_USER)
+        .build();
+    Credential encA1 = cipherService.wrapExternalCredential("alice", "bearer-secret-A");
+    Credential encA2 = cipherService.wrapExternalCredential("alice", "bearer-secret-A");
+    Credential encB = cipherService.wrapExternalCredential("alice", "bearer-secret-B");
+    VerifiedCaller cA1 = verifier.verify(
+        buildReq("alice", "CDAP-External-Encrypted " + encA1.getValue()), externalRule);
+    VerifiedCaller cA2 = verifier.verify(
+        buildReq("alice", "CDAP-External-Encrypted " + encA2.getValue()), externalRule);
+    VerifiedCaller cB = verifier.verify(
+        buildReq("alice", "CDAP-External-Encrypted " + encB.getValue()), externalRule);
+    Assert.assertTrue(cA1.getCredentialDigest().isPresent());
+    Assert.assertEquals(cA1.getCredentialDigest(), cA2.getCredentialDigest());
+    Assert.assertNotEquals(cA1.getCredentialDigest(), cB.getCredentialDigest());
   }
 
   /**
@@ -189,9 +229,10 @@ public class StrictCredentialVerifierTest {
   public void testAllTrustTiersAndWorkerEnvelopeRules() throws Exception {
     // 1. Run-bound RUNTIME token
     ProgramRunId runId = new ProgramRunId(
-        new ApplicationId("ns1", "app1", "1.0"), ProgramType.SPARK, "prog1", "run-123");
-    String rtToken = signAndEncode("runtime", UserIdentity.IdentifierType.RUNTIME,
-        claimsCodec.encodeRuntimeClaims(runId));
+        new ApplicationId("ns1", "app1", "1.0"), ProgramType.SPARK, "prog1",
+        RunIds.generate().getId());
+    String rtToken = signAndEncode(claimsCodec.encodeRuntimeUsername(runId),
+        UserIdentity.IdentifierType.RUNTIME, Collections.emptyList());
     EndpointAuthRule runtimeRule = new EndpointAuthRule.Builder()
         .allowDirectTiers(CallerTrustTier.RUNTIME)
         .build();
@@ -333,10 +374,161 @@ public class StrictCredentialVerifierTest {
   }
 
   /**
-   * Verifies {@link PerRunTokenVerifier} and {@link LoopbackLocalVerifier}.
+   * Verifies {@link StrictCredentialVerifier} inspects EVERY {@code /namespaces/} and
+   * {@code /contexts/} segment in the URI (blocking system-app proxy prefix smuggling into another
+   * tenant's namespace/context) for {@code RUNTIME}, {@code TASK_DELEGATION}, and worker-wrapped
+   * credentials.
    */
   @Test
-  public void testPerRunAndLoopbackVerifiers() throws Exception {
+  public void testMultiNamespaceAndMultiContextSegmentsEnforced() throws Exception {
+    ProgramRunId runId = new ProgramRunId(
+        new ApplicationId("ns1", "app1", "1.0"), ProgramType.SPARK, "prog1",
+        RunIds.generate().getId());
+    String rtToken = signAndEncode(claimsCodec.encodeRuntimeUsername(runId),
+        UserIdentity.IdentifierType.RUNTIME, Collections.emptyList());
+    EndpointAuthRule allowAllRule = new EndpointAuthRule.Builder()
+        .allowDirectTiers(CallerTrustTier.RUNTIME, CallerTrustTier.TASK_WORKER)
+        .allowWorkerWrappedExternal(WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER)
+        .allowWorkerWrappedTaskDelegation(WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER)
+        .build();
+
+    String smuggledNsPath =
+        "/v3/namespaces/system/apps/pipeline/services/studio/methods/v1/namespaces/victim/connections/c1";
+    String smuggledCtxPath =
+        "/v3/namespaces/system/apps/pipeline/services/studio/methods/v1/contexts/victim/connections/c1";
+    String validCtxPath =
+        "/v3/namespaces/system/apps/pipeline/services/studio/methods/v1/contexts/ns1/connections/c1";
+
+    // RUNTIME bound to ns1: smuggled /namespaces/victim and /contexts/victim rejected, valid ns1 ok
+    assertUnauthorized(() -> verifier.verify(
+        buildReqForPath(smuggledNsPath, "runtime", "CDAP-Internal " + rtToken), allowAllRule));
+    assertUnauthorized(() -> verifier.verify(
+        buildReqForPath(smuggledCtxPath, "runtime", "CDAP-Internal " + rtToken), allowAllRule));
+    Assert.assertEquals(CallerTrustTier.RUNTIME, verifier.verify(
+        buildReqForPath(validCtxPath, "runtime", "CDAP-Internal " + rtToken), allowAllRule)
+        .getTrustTier());
+
+    // Worker-wrapped EXTERNAL_ENCRYPTED bound to ns1: smuggled victim segments rejected
+    Credential layer1 = cipherService.wrapExternalCredential("alice", "oauth-alice");
+    WrappedWorkerCredential wrappedExt = cipherService.wrapForWorker(
+        WorkerScope.TASK_WORKER, "alice", layer1,
+        new WorkerWrapContext("ns1", "task-1", System.currentTimeMillis() + 60_000L));
+    String wrappedHdr = "CDAP-External-Encrypted " + wrappedExt.getWireValue();
+    assertUnauthorized(() -> verifier.verify(
+        buildReqForPath(smuggledNsPath, "alice", wrappedHdr), allowAllRule));
+    assertUnauthorized(() -> verifier.verify(
+        buildReqForPath(smuggledCtxPath, "alice", wrappedHdr), allowAllRule));
+    Assert.assertEquals(CallerTrustTier.EXTERNAL_USER, verifier.verify(
+        buildReqForPath(validCtxPath, "alice", wrappedHdr), allowAllRule).getTrustTier());
+
+    // Worker-wrapped TASK_DELEGATION bound to ns1: smuggled victim segments rejected
+    String tdToken = signAndEncode("task-delegation", UserIdentity.IdentifierType.TASK_DELEGATION,
+        claimsCodec.encodeTaskDelegationClaims("task-9", "ns1", "alice", null));
+    WrappedWorkerCredential wrappedTd = cipherService.wrapForWorker(
+        WorkerScope.PREVIEW_RUNNER, "task-delegation",
+        new Credential(tdToken, Credential.CredentialType.INTERNAL),
+        new WorkerWrapContext("ns1", "task-9", System.currentTimeMillis() + 60_000L));
+    String wrappedTdHdr = "CDAP-Internal " + wrappedTd.getWireValue();
+    assertUnauthorized(() -> verifier.verify(
+        buildReqForPath(smuggledNsPath, "task-delegation", wrappedTdHdr), allowAllRule));
+    assertUnauthorized(() -> verifier.verify(
+        buildReqForPath(smuggledCtxPath, "task-delegation", wrappedTdHdr), allowAllRule));
+    Assert.assertEquals(CallerTrustTier.TASK_DELEGATION, verifier.verify(
+        buildReqForPath(validCtxPath, "task-delegation", wrappedTdHdr), allowAllRule)
+        .getTrustTier());
+
+    // Direct TASK_WORKER token carrying an ns: claim must also enforce bound-namespace containment
+    String scopedWorkerToken = signAndEncode(
+        Constants.Security.Authentication.TASK_WORKER_IDENTITY,
+        UserIdentity.IdentifierType.TASK_WORKER,
+        claimsCodec.encodeWorkerRoleClaims("pod-1", "ns1"));
+    String scopedWorkerHdr = "CDAP-Internal " + scopedWorkerToken;
+    assertUnauthorized(() -> verifier.verify(
+        buildReqForPath(smuggledNsPath, Constants.Security.Authentication.TASK_WORKER_IDENTITY,
+            scopedWorkerHdr), allowAllRule));
+    assertUnauthorized(() -> verifier.verify(
+        buildReqForPath(smuggledCtxPath, Constants.Security.Authentication.TASK_WORKER_IDENTITY,
+            scopedWorkerHdr), allowAllRule));
+    Assert.assertEquals(CallerTrustTier.TASK_WORKER, verifier.verify(
+        buildReqForPath(validCtxPath, Constants.Security.Authentication.TASK_WORKER_IDENTITY,
+            scopedWorkerHdr), allowAllRule).getTrustTier());
+  }
+
+  /**
+   * Verifies {@link PassthroughCredentialVerifier} honors the resolved {@link EndpointAuthRule},
+   * allowing {@code PREVIEW_RUNNER}-wrapped {@code TASK_DELEGATION} while denying direct
+   * {@code EXTERNAL_USER} when the rule forbids direct external callers.
+   */
+  @Test
+  public void testPassthroughVerifierHonorsResolvedRule() throws Exception {
+    PassthroughCredentialVerifier passthrough =
+        injector.getInstance(PassthroughCredentialVerifier.class);
+    EndpointAuthRule internalRouterRule = new EndpointAuthRule.Builder()
+        .allowDirectTiers(CallerTrustTier.SYSTEM, CallerTrustTier.TASK_WORKER,
+            CallerTrustTier.PREVIEW_RUNNER)
+        .allowWorkerWrappedExternal(WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER)
+        .allowWorkerWrappedTaskDelegation(WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER)
+        .build();
+
+    // Direct EXTERNAL_USER is DENIED when rule excludes direct EXTERNAL_USER
+    Credential layer1 = cipherService.wrapExternalCredential("alice", "oauth-alice");
+    assertUnauthorized(() -> passthrough.verify(
+        buildReq("alice", "CDAP-External-Encrypted " + layer1.getValue()), internalRouterRule));
+
+    // PREVIEW_RUNNER-wrapped TASK_DELEGATION (w1:PR:) is ALLOWED and preserves wire credential
+    String tdToken = signAndEncode("task-delegation", UserIdentity.IdentifierType.TASK_DELEGATION,
+        claimsCodec.encodeTaskDelegationClaims("prev-1", "ns1", "alice", null));
+    WrappedWorkerCredential wrappedTd = cipherService.wrapForWorker(
+        WorkerScope.PREVIEW_RUNNER, "task-delegation",
+        new Credential(tdToken, Credential.CredentialType.INTERNAL),
+        new WorkerWrapContext("ns1", "prev-1", System.currentTimeMillis() + 60_000L));
+    VerifiedCaller verified = passthrough.verify(
+        buildReq("task-delegation", "CDAP-Internal " + wrappedTd.getWireValue()),
+        internalRouterRule);
+    Assert.assertEquals(CallerTrustTier.TASK_DELEGATION, verified.getTrustTier());
+    Assert.assertEquals(wrappedTd.getWireValue(), verified.getCredential().get().getValue());
+  }
+
+  /**
+   * Verifies {@link DefaultVerifiedPrincipalResolver} in {@code PROXY} mode with
+   * {@code proxy.require.credential=false} and {@code internal.auth.enabled=true} STILL verifies
+   * HMAC signatures on {@code EXTERNAL} tokens (rejecting forged tokens, accepting signed ones).
+   */
+  @Test
+  public void testProxyModeWithoutRequireCredentialStillVerifiesSignedExternalToken()
+      throws Exception {
+    CConfiguration conf = CConfiguration.create();
+    conf.setBoolean(Constants.Security.ENABLED, true);
+    conf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
+    conf.set(Constants.Security.Authentication.MODE, AuthenticationMode.PROXY.name());
+    conf.setBoolean(Constants.Security.Authentication.PROXY_REQUIRE_CREDENTIAL, false);
+
+    DefaultVerifiedPrincipalResolver resolver = new DefaultVerifiedPrincipalResolver(
+        conf, tokenManager, tokenCodec,
+        new DisabledCredentialCipherService(), claimsCodec);
+
+    // Forged EXTERNAL token must fail
+    Principal forged = new Principal("alice", Principal.PrincipalType.USER,
+        new Credential("forged-not-a-signed-token", Credential.CredentialType.EXTERNAL));
+    assertUnauthorized(() -> resolver.resolve(forged));
+
+    // Router-signed EXTERNAL token succeeds
+    String signedExt = signAndEncode("alice", UserIdentity.IdentifierType.EXTERNAL,
+        Collections.emptyList());
+    Principal valid = new Principal("alice", Principal.PrincipalType.USER,
+        new Credential(signedExt, Credential.CredentialType.EXTERNAL));
+    ResolvedPrincipal resolved = resolver.resolve(valid);
+    Assert.assertEquals(CallerTrustTier.EXTERNAL_USER, resolved.getVerifiedCaller().getTrustTier());
+    Assert.assertEquals("alice", resolved.getVerifiedCaller().getPrincipalName());
+  }
+
+  /**
+   * Verifies {@link PerRunTokenVerifier}, {@link LoopbackLocalVerifier} (including null and
+   * non-InetSocketAddress fail-closed), {@link UntrustedWorkerDispatchVerifier}, and fail-fast
+   * rejection of {@code EXTERNAL_BEARER} in {@code wrapForWorker}.
+   */
+  @Test
+  public void testPerRunLoopbackUntrustedDispatchAndBearerWrapRejection() throws Exception {
     PerRunTokenVerifier perRun = new PerRunTokenVerifier("super-secret-256-bit-token");
     EndpointAuthRule sysRule = new EndpointAuthRule.Builder()
         .allowDirectTiers(CallerTrustTier.SYSTEM)
@@ -358,13 +550,124 @@ public class StrictCredentialVerifierTest {
         .setRemoteAddress(new InetSocketAddress("10.20.30.40", 54321))
         .build();
     assertUnauthenticated(() -> loopback.verify(remoteReq, sysRule));
+
+    // Null or non-InetSocketAddress MUST fail closed (never allow!).
+    AuthenticationRequest nullRemote = new AuthenticationRequest.Builder("GET", "/ping", "/ping")
+        .build();
+    assertUnauthenticated(() -> loopback.verify(nullRemote, sysRule));
+    AuthenticationRequest nonInetRemote = new AuthenticationRequest.Builder("GET", "/ping", "/ping")
+        .setRemoteAddress(new SocketAddress() { })
+        .build();
+    assertUnauthenticated(() -> loopback.verify(nonInetRemote, sysRule));
+
+    // UntrustedWorkerDispatchVerifier enforces rule.isAllowed(caller) AND propagates X-CDAP-Task-Id
+    CredentialVerifier dispatchVerifier = injector.getInstance(
+        Key.get(new TypeLiteral<Map<ChannelAuthenticationMode,
+            Provider<CredentialVerifier>>>() {
+        })).get(ChannelAuthenticationMode.UNTRUSTED_WORKER_DISPATCH)
+        .get();
+    EndpointAuthRule workerRunRule = new EndpointAuthRule.Builder()
+        .allowDirectTiers(CallerTrustTier.SYSTEM)
+        .allowWorkerWrappedExternal(WorkerScope.TASK_WORKER)
+        .build();
+    AuthenticationRequest dispatchReq = new AuthenticationRequest.Builder(
+        "POST", "/v3Internal/worker/run", "/v3Internal/worker/run")
+        .setUserId("alice")
+        .setRuntimeTokenHeader("CDAP-External-Encrypted w1:TW:opaque")
+        .setHeaders(Collections.singletonMap(
+            Constants.Security.Headers.TASK_ID, Collections.singletonList("task-42")))
+        .build();
+    VerifiedCaller dispatched = dispatchVerifier.verify(dispatchReq, workerRunRule);
+    Assert.assertEquals("task-42", dispatched.getTaskId().orElse(null));
+    Assert.assertEquals(WorkerScope.TASK_WORKER, dispatched.getDelegatedViaWorker().orElse(null));
+    // SYSTEM-only rule rejects worker-wrapped caller on UntrustedWorkerDispatchVerifier too
+    assertUnauthorized(() -> dispatchVerifier.verify(dispatchReq, sysRule));
+    // Unwrapped CDAP-Internal must be rejected (never granted SYSTEM tier on untrusted workers)
+    AuthenticationRequest unwrappedInternalReq = new AuthenticationRequest.Builder(
+        "POST", "/v3Internal/worker/run", "/v3Internal/worker/run")
+        .setUserId("cdap")
+        .setRuntimeTokenHeader("CDAP-Internal fake-unwrapped-token")
+        .build();
+    assertUnauthenticated(() -> dispatchVerifier.verify(unwrappedInternalReq, workerRunRule));
+
+    // wrapForWorker must reject EXTERNAL_BEARER fail-fast
+    try {
+      cipherService.wrapForWorker(WorkerScope.TASK_WORKER, "alice",
+          new Credential("raw-bearer", Credential.CredentialType.EXTERNAL_BEARER),
+          new WorkerWrapContext("ns1", "task-1", System.currentTimeMillis() + 60_000L));
+      Assert.fail("Expected CipherOperationException for EXTERNAL_BEARER in wrapForWorker");
+    } catch (CipherOperationException expected) {
+      // expected
+    }
   }
 
   private AuthenticationRequest buildReq(String userId, String runtimeTokenHeader) {
-    return new AuthenticationRequest.Builder("GET", "/v3/test", "/v3/test")
+    return buildReqForPath("/v3/test", userId, runtimeTokenHeader);
+  }
+
+  private AuthenticationRequest buildReqForPath(String path, String userId,
+      String runtimeTokenHeader) {
+    return new AuthenticationRequest.Builder("GET", path, path)
         .setUserId(userId)
         .setRuntimeTokenHeader(runtimeTokenHeader)
         .build();
+  }
+
+  /**
+   * Compact real AES-256-GCM {@link AeadCipher} enforcing cryptographic AAD binding.
+   */
+  private static final class AesGcmTestCipher implements AeadCipher {
+
+    private final SecretKey key;
+    private final SecureRandom random = new SecureRandom();
+
+    AesGcmTestCipher() throws Exception {
+      KeyGenerator generator = KeyGenerator.getInstance("AES");
+      generator.init(256);
+      this.key = generator.generateKey();
+    }
+
+    @Override
+    public byte[] encrypt(byte[] plainData, byte[] associatedData) throws CipherOperationException {
+      try {
+        byte[] iv = new byte[12];
+        random.nextBytes(iv);
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, key, new GCMParameterSpec(128, iv));
+        if (associatedData != null) {
+          cipher.updateAAD(associatedData);
+        }
+        byte[] ct = cipher.doFinal(plainData);
+        byte[] out = new byte[iv.length + ct.length];
+        System.arraycopy(iv, 0, out, 0, iv.length);
+        System.arraycopy(ct, 0, out, iv.length, ct.length);
+        return out;
+      } catch (Exception e) {
+        throw new CipherOperationException("AES-GCM encrypt failed", e);
+      }
+    }
+
+    @Override
+    public byte[] decrypt(byte[] cipherData, byte[] associatedData)
+        throws CipherOperationException {
+      try {
+        if (cipherData == null || cipherData.length <= 12) {
+          throw new CipherOperationException("Ciphertext too short");
+        }
+        byte[] iv = Arrays.copyOfRange(cipherData, 0, 12);
+        byte[] ct = Arrays.copyOfRange(cipherData, 12, cipherData.length);
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, iv));
+        if (associatedData != null) {
+          cipher.updateAAD(associatedData);
+        }
+        return cipher.doFinal(ct);
+      } catch (CipherOperationException e) {
+        throw e;
+      } catch (Exception e) {
+        throw new CipherOperationException("AES-GCM decrypt failed", e);
+      }
+    }
   }
 
   private String signAndEncode(String username, UserIdentity.IdentifierType type,

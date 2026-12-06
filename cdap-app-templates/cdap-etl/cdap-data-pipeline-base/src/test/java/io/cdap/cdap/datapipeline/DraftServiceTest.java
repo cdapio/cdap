@@ -24,7 +24,6 @@ import com.google.gson.JsonParseException;
 import io.cdap.cdap.api.NamespaceSummary;
 import io.cdap.cdap.api.artifact.ArtifactSummary;
 import io.cdap.cdap.api.data.schema.Schema;
-import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
 import io.cdap.cdap.datapipeline.draft.Draft;
 import io.cdap.cdap.datapipeline.draft.DraftId;
 import io.cdap.cdap.datapipeline.draft.DraftNotFoundException;
@@ -50,7 +49,6 @@ import io.cdap.cdap.proto.security.StandardPermission;
 import io.cdap.cdap.test.TestConfiguration;
 import io.cdap.common.http.HttpMethod;
 import io.cdap.common.http.HttpRequest;
-import io.cdap.common.http.HttpRequests;
 import io.cdap.common.http.HttpResponse;
 import org.junit.Assert;
 import org.junit.Before;
@@ -482,10 +480,7 @@ public class DraftServiceTest extends DataPipelineServiceTest {
   }
 
   private HttpResponse executeRequest(HttpRequest.Builder builder) throws IOException {
-    if (user != null) {
-      builder.addHeader(io.cdap.cdap.common.conf.Constants.Security.Headers.USER_ID, user);
-    }
-    return HttpRequests.execute(builder.build(), new DefaultHttpRequestConfig(false));
+    return executeAuthenticatedHttp(builder, user);
   }
 
   private void assertResponseCode(HttpResponse response) {

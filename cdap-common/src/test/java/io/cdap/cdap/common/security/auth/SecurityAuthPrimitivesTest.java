@@ -16,6 +16,7 @@
 
 package io.cdap.cdap.common.security.auth;
 
+import io.cdap.cdap.common.app.RunIds;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
@@ -43,22 +44,25 @@ import org.junit.Test;
 public class SecurityAuthPrimitivesTest {
 
   private static final ProgramRunId SAMPLE_RUN_ID = new ProgramRunId(
-      new ApplicationId("ns1", "app1", "1.0.0"), ProgramType.WORKFLOW, "wf1", "run-123");
+      new ApplicationId("ns1", "app1", "1.0.0"), ProgramType.WORKFLOW, "wf1",
+      RunIds.generate().getId());
 
   @Test
   public void testTokenClaimsCodecRoundTripAndValidation() {
     TokenClaimsCodec codec = new TokenClaimsCodec();
 
-    // Runtime claims round-trip
-    List<String> runtimeClaims = codec.encodeRuntimeClaims(SAMPLE_RUN_ID);
-    TokenClaimsCodec.ParsedClaims parsedRun = codec.parseClaims(runtimeClaims);
-    Assert.assertEquals(Optional.of(SAMPLE_RUN_ID), parsedRun.getBoundRunId());
-    Assert.assertEquals(Optional.empty(), parsedRun.getPodId());
-    Assert.assertEquals(Optional.empty(), parsedRun.getNamespace());
-    Assert.assertEquals(Optional.empty(), parsedRun.getTaskId());
-    Assert.assertEquals(Optional.empty(), parsedRun.getOnBehalfOfUser());
-    Assert.assertEquals(Optional.empty(), parsedRun.getAllowedSecureKey());
-    Assert.assertFalse(parsedRun.isReadOnlyScope());
+    // Runtime username JSON round-trip and OAuth claim round-trip
+    String runtimeUsername = codec.encodeRuntimeUsername(SAMPLE_RUN_ID);
+    Assert.assertEquals(Optional.of(SAMPLE_RUN_ID), codec.parseRuntimeRunId(runtimeUsername));
+    List<String> oauthClaims = codec.encodeRuntimeOAuthClaims("github", "cred1");
+    TokenClaimsCodec.ParsedClaims parsedOAuth = codec.parseClaims(oauthClaims);
+    Assert.assertEquals(Optional.of("github/cred1"), parsedOAuth.getAllowedOAuthCredential());
+    Assert.assertEquals(Optional.empty(), parsedOAuth.getPodId());
+    Assert.assertEquals(Optional.empty(), parsedOAuth.getNamespace());
+    Assert.assertEquals(Optional.empty(), parsedOAuth.getTaskId());
+    Assert.assertEquals(Optional.empty(), parsedOAuth.getOnBehalfOfUser());
+    Assert.assertEquals(Optional.empty(), parsedOAuth.getAllowedSecureKey());
+    Assert.assertFalse(parsedOAuth.isReadOnlyScope());
 
     // Worker role claims (with and without scoped namespace)
     List<String> workerNoNs = codec.encodeWorkerRoleClaims("pod-1", null);
@@ -100,29 +104,35 @@ public class SecurityAuthPrimitivesTest {
   @Test
   public void testTokenClaimsCodecRejectsDuplicatesAndMalformedClaims() {
     TokenClaimsCodec codec = new TokenClaimsCodec();
-    String validRun = codec.encodeRunClaim(SAMPLE_RUN_ID);
 
-    assertIllegalArgument(() -> codec.parseClaims(Arrays.asList(validRun, validRun)));
     assertIllegalArgument(() -> codec.parseClaims(Arrays.asList("pod:a", "pod:b")));
     assertIllegalArgument(() -> codec.parseClaims(Arrays.asList("ns:a", "ns:b")));
     assertIllegalArgument(() -> codec.parseClaims(Arrays.asList("task:a", "task:b")));
     assertIllegalArgument(() -> codec.parseClaims(Arrays.asList("obo:a", "obo:b")));
     assertIllegalArgument(() -> codec.parseClaims(Arrays.asList("key:a", "key:b")));
+    assertIllegalArgument(() -> codec.parseClaims(Arrays.asList("oauth:p/c1", "oauth:p/c2")));
 
-    // Empty and control-character claim values
+    // Empty, control-character, and malformed OAuth claim values
     assertIllegalArgument(() -> codec.encodeWorkerRoleClaims("", null));
     assertIllegalArgument(() -> codec.encodeWorkerRoleClaims("bad\nval", null));
     assertIllegalArgument(() -> codec.encodeWorkerRoleClaims("bad\u007fval", null));
     assertIllegalArgument(() -> codec.parseClaims(Collections.singletonList("pod:")));
+    assertIllegalArgument(() -> codec.encodeRuntimeOAuthClaims("p/1", "c"));
+    assertIllegalArgument(() -> codec.encodeRuntimeOAuthClaims("p", "c/1"));
+    assertIllegalArgument(() -> codec.parseClaims(Collections.singletonList("oauth:noslash")));
+    assertIllegalArgument(() -> codec.parseClaims(Collections.singletonList("oauth:/cred")));
+    assertIllegalArgument(() -> codec.parseClaims(Collections.singletonList("oauth:prov/")));
+    assertIllegalArgument(() -> codec.parseClaims(Collections.singletonList("oauth:a/b/c")));
 
-    // Malformed run claims
-    assertIllegalArgument(() -> codec.parseClaims(Collections.singletonList("run:no-colon")));
-    assertIllegalArgument(() -> codec.parseClaims(Collections.singletonList("run::abc|")));
-    assertIllegalArgument(() -> codec.parseClaims(Collections.singletonList("run:abc:def|")));
-    assertIllegalArgument(() -> codec.parseClaims(Collections.singletonList("run:-1:a|")));
-    assertIllegalArgument(() -> codec.parseClaims(Collections.singletonList("run:99:short|")));
-    assertIllegalArgument(() -> codec.parseClaims(Collections.singletonList("run:1:aX")));
-    assertIllegalArgument(() -> codec.parseClaims(Collections.singletonList(validRun + "extra")));
+    // Malformed runtime usernames
+    Assert.assertEquals(Optional.empty(), codec.parseRuntimeRunId(null));
+    Assert.assertEquals(Optional.empty(), codec.parseRuntimeRunId(""));
+    Assert.assertEquals(Optional.empty(), codec.parseRuntimeRunId("not-json"));
+    Assert.assertEquals(Optional.empty(), codec.parseRuntimeRunId("{}"));
+    ProgramRunId badRunUuid = new ProgramRunId(
+        new ApplicationId("ns1", "app1", "1.0.0"), ProgramType.WORKFLOW, "wf1", "not-a-uuid");
+    Assert.assertEquals(Optional.empty(),
+        codec.parseRuntimeRunId(codec.encodeRuntimeUsername(badRunUuid)));
   }
 
   @Test

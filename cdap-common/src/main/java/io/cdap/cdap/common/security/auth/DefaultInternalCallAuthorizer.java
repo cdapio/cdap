@@ -52,8 +52,7 @@ public final class DefaultInternalCallAuthorizer implements InternalCallAuthoriz
   @Inject
   DefaultInternalCallAuthorizer(CConfiguration cConf,
       CallerIdentityAccessor callerIdentityAccessor) {
-    this(cConf.getBoolean(Constants.Security.ENABLED)
-            && cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED),
+    this(cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED),
         callerIdentityAccessor, null);
   }
 

@@ -44,6 +44,7 @@ import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
 import io.cdap.cdap.data.dataset.SystemDatasetInstantiatorFactory;
 import io.cdap.cdap.data.runtime.StorageModule;
 import io.cdap.cdap.data.runtime.SystemDatasetRuntimeModule;
@@ -192,6 +193,8 @@ public class RemoteDatasetFrameworkTest extends AbstractDatasetFrameworkTest {
     opExecutorService.startAsync().awaitRunning();
 
     AccessEnforcer accessEnforcer = injector.getInstance(AccessEnforcer.class);
+    InternalCallAuthorizer internalCallAuthorizer =
+      injector.getInstance(InternalCallAuthorizer.class);
 
     DatasetTypeManager typeManager = new DatasetTypeManager(locationFactory, impersonator, transactionRunner);
     DatasetInstanceManager instanceManager = new DatasetInstanceManager(transactionRunner);
@@ -214,7 +217,8 @@ public class RemoteDatasetFrameworkTest extends AbstractDatasetFrameworkTest {
                                  discoveryService, discoveryServiceClient, commonNettyHttpServiceFactory,
                                  ChannelAuthenticationMode.STRICT,
                                  new HashSet<>(),
-                                 typeService, instanceService);
+                                 typeService, instanceService,
+                                 internalCallAuthorizer, accessEnforcer);
     // Start dataset service, wait for it to be discoverable
     service.startAsync().awaitRunning();
     EndpointStrategy endpointStrategy = new RandomEndpointStrategy(

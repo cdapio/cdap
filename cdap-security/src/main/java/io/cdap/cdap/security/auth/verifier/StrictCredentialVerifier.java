@@ -30,6 +30,7 @@ import io.cdap.cdap.common.security.auth.EndpointAuthRule;
 import io.cdap.cdap.common.security.auth.TokenClaimsCodec;
 import io.cdap.cdap.common.security.auth.VerifiedCaller;
 import io.cdap.cdap.common.security.auth.WorkerScope;
+import io.cdap.cdap.common.utils.Networks;
 import io.cdap.cdap.proto.id.ProgramRunId;
 import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.security.auth.AccessToken;
@@ -41,7 +42,13 @@ import io.cdap.cdap.security.spi.authentication.UnauthenticatedException;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.cdap.security.spi.encryption.CipherException;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
+import java.util.List;
 import java.util.Objects;
 import javax.annotation.Nullable;
 
@@ -104,11 +111,15 @@ public final class StrictCredentialVerifier implements CredentialVerifier {
     Objects.requireNonNull(request, "request");
     Objects.requireNonNull(rule, "rule");
 
+    String effectiveUserIp = rule.isRuntimeTokenIdentityDerivation()
+        ? Networks.getIP(request.getRemoteAddress())
+        : request.getUserIp();
+
     String rawHeader = request.getRuntimeTokenHeader();
     if (rawHeader == null || rawHeader.trim().isEmpty()) {
       if (rule.isAllowAnonymous()) {
         return new VerifiedCaller.Builder(CallerTrustTier.ANONYMOUS, "")
-            .setUserIp(request.getUserIp())
+            .setUserIp(effectiveUserIp)
             .build();
       }
       throw new UnauthenticatedException(
@@ -117,13 +128,61 @@ public final class StrictCredentialVerifier implements CredentialVerifier {
 
     Credential rawCredential = request.parseRuntimeTokenCredential();
     VerifiedCaller caller = verifyCredential(request.getUserId(), rawCredential,
-        request.getUserIp(), rule);
+        effectiveUserIp, rule);
 
     if (!rule.isAllowed(caller)) {
       throw new UnauthorizedException(String.format(
           "Caller %s denied by endpoint rule %s", caller, rule));
     }
+    enforceBoundNamespaceOnPath(caller, request.getNormalizedPath());
     return caller;
+  }
+
+  /**
+   * Enforces that any non-{@code SYSTEM} caller carrying a {@code boundNamespace} (including
+   * worker-wrapped ({@code w1:}), {@code RUNTIME}, and namespace-scoped {@code TASK_WORKER} or
+   * {@code PREVIEW_RUNNER} tokens) cannot target any namespace other than its bound namespace (or
+   * exact {@code "system"} for shared system artifacts and system services), inspecting every
+   * occurrence of {@code "/namespaces/"} and {@code "/contexts/"} in {@code normalizedPath}.
+   */
+  private void enforceBoundNamespaceOnPath(VerifiedCaller caller, String normalizedPath)
+      throws UnauthorizedException {
+    if (caller.getTrustTier() == CallerTrustTier.SYSTEM) {
+      return;
+    }
+    String boundNamespace = caller.getBoundNamespace().orElse(null);
+    if (boundNamespace == null || boundNamespace.isEmpty()) {
+      return;
+    }
+    enforceAllSegmentsAfter(normalizedPath, "/namespaces/", boundNamespace);
+    enforceAllSegmentsAfter(normalizedPath, "/contexts/", boundNamespace);
+  }
+
+  /**
+   * Checks every occurrence of {@code marker} in {@code path} and rejects any empty segment or
+   * segment that is neither exact {@code "system"} nor {@code boundNamespace}.
+   */
+  private void enforceAllSegmentsAfter(String path, String marker, String boundNamespace)
+      throws UnauthorizedException {
+    int fromIndex = 0;
+    while (fromIndex < path.length()) {
+      int idx = path.indexOf(marker, fromIndex);
+      if (idx < 0) {
+        return;
+      }
+      int start = idx + marker.length();
+      int end = path.indexOf('/', start);
+      String segment = end < 0 ? path.substring(start) : path.substring(start, end);
+      if (segment.isEmpty() || (!"system".equals(segment) && !boundNamespace.equals(segment))) {
+        throw new UnauthorizedException(String.format(
+            "Cross-namespace segment '%s' after '%s' denied for caller bound to '%s'",
+            segment, marker, boundNamespace));
+      }
+      if (end < 0) {
+        return;
+      }
+      fromIndex = end;
+    }
   }
 
   /**
@@ -238,25 +297,25 @@ public final class StrictCredentialVerifier implements CredentialVerifier {
 
   /**
    * Verifies a {@link UserIdentity.IdentifierType#RUNTIME} token and binds its {@link ProgramRunId}
-   * claim onto the resulting {@link VerifiedCaller}.
+   * username and optional OAuth credential claim onto the resulting {@link VerifiedCaller}.
    */
   private VerifiedCaller verifyRuntimeCaller(@Nullable String userId, Credential rawCredential,
       @Nullable String userIp, EndpointAuthRule rule, UserIdentity identity,
       TokenClaimsCodec.ParsedClaims claims) throws UnauthenticatedException {
-    if (!Constants.Security.Authentication.RUNTIME_IDENTITY.equals(identity.getUsername())) {
-      throw new UnauthenticatedException("RUNTIME token has unexpected username");
+    ProgramRunId boundRunId = claimsCodec.parseRuntimeRunId(identity.getUsername())
+        .orElse(null);
+    if (boundRunId == null) {
+      throw new UnauthenticatedException(
+          "RUNTIME token has malformed or missing ProgramRunId username");
     }
     if (!rule.isRuntimeTokenIdentityDerivation()) {
       requireExactUserIdMatch(userId, Constants.Security.Authentication.RUNTIME_IDENTITY);
-    }
-    ProgramRunId boundRunId = claims.getBoundRunId().orElse(null);
-    if (boundRunId == null) {
-      throw new UnauthenticatedException("RUNTIME token is missing bound ProgramRunId claim");
     }
     return new VerifiedCaller.Builder(CallerTrustTier.RUNTIME,
         Constants.Security.Authentication.RUNTIME_IDENTITY)
         .setCredential(rawCredential)
         .setBoundRunId(boundRunId)
+        .setAllowedOAuthCredential(claims.getAllowedOAuthCredential().orElse(null))
         .setUserIp(userIp)
         .build();
   }
@@ -299,9 +358,10 @@ public final class StrictCredentialVerifier implements CredentialVerifier {
       @Nullable String userIp) throws UnauthenticatedException {
     requireExactUserIdMatch(userId, Constants.Security.Authentication.TASK_DELEGATION_IDENTITY);
     UnwrappedWorkerCredential unwrapped = unwrapWorkerEnvelope(userId, wrappedValue);
-    if (unwrapped.getWorkerScope() != WorkerScope.TASK_WORKER) {
+    if (unwrapped.getWorkerScope() != WorkerScope.TASK_WORKER
+        && unwrapped.getWorkerScope() != WorkerScope.PREVIEW_RUNNER) {
       throw new UnauthenticatedException(
-          "TASK_DELEGATION wrapped for non-TASK_WORKER scope: " + unwrapped.getWorkerScope());
+          "TASK_DELEGATION wrapped for unsupported worker scope: " + unwrapped.getWorkerScope());
     }
 
     Credential inner = unwrapped.getInnerCredential();
@@ -362,9 +422,10 @@ public final class StrictCredentialVerifier implements CredentialVerifier {
     if (cipherService.isWorkerWrappedValue(rawValue)) {
       UnwrappedWorkerCredential unwrapped = unwrapWorkerEnvelope(userId, rawValue);
       Credential inner = unwrapped.getInnerCredential();
-      verifyInnerExternalCredential(userId, inner);
+      String digest = verifyInnerExternalCredential(userId, inner);
       return new VerifiedCaller.Builder(CallerTrustTier.EXTERNAL_USER, userId)
           .setCredential(inner)
+          .setCredentialDigest(digest)
           .setDelegatedViaWorker(unwrapped.getWorkerScope())
           .setBoundNamespace(unwrapped.getNamespace())
           .setTaskId(unwrapped.getTaskId())
@@ -374,9 +435,10 @@ public final class StrictCredentialVerifier implements CredentialVerifier {
 
     // Direct encrypted user credential: prove verbatim UTF-8 userId matches AEAD associated data,
     // while keeping the encrypted credential on VerifiedCaller.
-    verifyEncryptedUserCredential(userId, rawCredential);
+    String digest = verifyEncryptedUserCredential(userId, rawCredential);
     return new VerifiedCaller.Builder(CallerTrustTier.EXTERNAL_USER, userId)
         .setCredential(rawCredential)
+        .setCredentialDigest(digest)
         .setUserIp(userIp)
         .build();
   }
@@ -403,9 +465,10 @@ public final class StrictCredentialVerifier implements CredentialVerifier {
       if (inner.getType() != Credential.CredentialType.EXTERNAL) {
         throw new UnauthenticatedException("Unauthorized");
       }
-      verifyHmacExternalToken(userId, inner.getValue());
+      String digest = verifyHmacExternalToken(userId, inner.getValue());
       return new VerifiedCaller.Builder(CallerTrustTier.EXTERNAL_USER, userId)
           .setCredential(inner)
+          .setCredentialDigest(digest)
           .setDelegatedViaWorker(unwrapped.getWorkerScope())
           .setBoundNamespace(unwrapped.getNamespace())
           .setTaskId(unwrapped.getTaskId())
@@ -413,39 +476,42 @@ public final class StrictCredentialVerifier implements CredentialVerifier {
           .build();
     }
 
-    verifyHmacExternalToken(userId, rawValue);
+    String digest = verifyHmacExternalToken(userId, rawValue);
     return new VerifiedCaller.Builder(CallerTrustTier.EXTERNAL_USER, userId)
         .setCredential(rawCredential)
+        .setCredentialDigest(digest)
         .setUserIp(userIp)
         .build();
   }
 
   /**
    * Verifies the inner user credential extracted from a worker-wrapped external envelope
-   * (either {@code EXTERNAL_ENCRYPTED} or HMAC-signed {@code EXTERNAL}).
+   * (either {@code EXTERNAL_ENCRYPTED} or HMAC-signed {@code EXTERNAL}) and returns a
+   * non-reversible SHA-256 digest of the verified underlying credential secret.
    */
-  private void verifyInnerExternalCredential(String userId, Credential inner)
+  private String verifyInnerExternalCredential(String userId, Credential inner)
       throws UnauthenticatedException {
     if (inner.getType() == Credential.CredentialType.EXTERNAL_ENCRYPTED) {
-      verifyEncryptedUserCredential(userId, inner);
-      return;
+      return verifyEncryptedUserCredential(userId, inner);
     }
     if (inner.getType() == Credential.CredentialType.EXTERNAL
         && (!proxyMode || !proxyRequireCredential)) {
-      verifyHmacExternalToken(userId, inner.getValue());
-      return;
+      return verifyHmacExternalToken(userId, inner.getValue());
     }
     throw new UnauthenticatedException("Unauthorized");
   }
 
   /**
    * Verifies user-bound AEAD integrity and verbatim {@code userId} associated-data binding without
-   * exposing the decrypted plaintext.
+   * exposing the decrypted plaintext, returning a non-reversible SHA-256 digest of the decrypted
+   * bearer secret so downstream authorization caches stay stable across randomized AEAD
+   * ciphertexts.
    */
-  private void verifyEncryptedUserCredential(String userId, Credential encrypted)
+  private String verifyEncryptedUserCredential(String userId, Credential encrypted)
       throws UnauthenticatedException {
     try {
-      cipherService.unwrapExternalCredential(userId, encrypted);
+      Credential unwrapped = cipherService.unwrapExternalCredential(userId, encrypted);
+      return computeExternalEncryptedDigest(unwrapped.getValue());
     } catch (CipherException e) {
       throw new UnauthenticatedException(
           "Encrypted user credential verification failed: " + e.getMessage(), e);
@@ -467,9 +533,10 @@ public final class StrictCredentialVerifier implements CredentialVerifier {
 
   /**
    * Decodes and validates an HMAC-signed {@link UserIdentity.IdentifierType#EXTERNAL} token
-   * matching {@code userId}.
+   * matching {@code userId}, returning a non-reversible SHA-256 digest of the verified identity
+   * (username and sorted groups) so bearer-less proxy tokens remain cache-stable across requests.
    */
-  private void verifyHmacExternalToken(String userId, String encodedToken)
+  private String verifyHmacExternalToken(String userId, String encodedToken)
       throws UnauthenticatedException {
     AccessToken token = decodeAndValidateToken(encodedToken);
     UserIdentity identity = token.getIdentifier();
@@ -479,6 +546,44 @@ public final class StrictCredentialVerifier implements CredentialVerifier {
               + " on CDAP-External credential");
     }
     requireExactUserIdMatch(userId, identity.getUsername());
+    return computeHmacExternalDigest(identity);
+  }
+
+  /**
+   * Computes a domain-separated SHA-256 Base64 digest over a decrypted external bearer credential.
+   */
+  private String computeExternalEncryptedDigest(@Nullable String plaintextValue) {
+    try {
+      MessageDigest digest = MessageDigest.getInstance("SHA-256");
+      digest.update("external-encrypted\0".getBytes(StandardCharsets.UTF_8));
+      if (plaintextValue != null) {
+        digest.update(plaintextValue.getBytes(StandardCharsets.UTF_8));
+      }
+      return Base64.getEncoder().encodeToString(digest.digest());
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException("SHA-256 unavailable", e);
+    }
+  }
+
+  /**
+   * Computes a domain-separated SHA-256 Base64 digest over a verified HMAC {@code EXTERNAL}
+   * {@link UserIdentity}'s username and sorted groups.
+   */
+  private String computeHmacExternalDigest(UserIdentity identity) {
+    try {
+      MessageDigest digest = MessageDigest.getInstance("SHA-256");
+      digest.update("hmac-external\0".getBytes(StandardCharsets.UTF_8));
+      digest.update(identity.getUsername().getBytes(StandardCharsets.UTF_8));
+      List<String> sortedGroups = new ArrayList<>(identity.getGroups());
+      Collections.sort(sortedGroups);
+      for (String group : sortedGroups) {
+        digest.update((byte) 0);
+        digest.update(group.getBytes(StandardCharsets.UTF_8));
+      }
+      return Base64.getEncoder().encodeToString(digest.digest());
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException("SHA-256 unavailable", e);
+    }
   }
 
   /**

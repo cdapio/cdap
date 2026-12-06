@@ -19,6 +19,7 @@ package io.cdap.cdap.internal.app.preview;
 import com.google.inject.Inject;
 import io.cdap.cdap.app.preview.PreviewRequest;
 import io.cdap.cdap.app.preview.PreviewRequestQueue;
+import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import java.io.IOException;
 import java.util.Optional;
 
@@ -37,6 +38,13 @@ public class DirectPreviewRequestFetcher implements PreviewRequestFetcher {
 
   @Override
   public Optional<PreviewRequest> fetch() throws IOException {
-    return previewRequestQueue.poll(null);
+    return previewRequestQueue.poll(null)
+        .map(req -> {
+          if (req.getPrincipal() != null) {
+            SecurityRequestContext.setUserId(req.getPrincipal().getName());
+            SecurityRequestContext.setUserCredential(req.getPrincipal().getFullCredential());
+          }
+          return req;
+        });
   }
 }

@@ -18,14 +18,18 @@ package io.cdap.cdap.security.authorization;
 
 import com.google.inject.AbstractModule;
 import com.google.inject.Injector;
+import com.google.inject.Key;
 import com.google.inject.Module;
 import com.google.inject.Scopes;
 import com.google.inject.name.Names;
 import io.cdap.cdap.common.conf.CConfiguration;
+import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.runtime.RuntimeModule;
 import io.cdap.cdap.proto.element.EntityType;
 import io.cdap.cdap.proto.id.EntityId;
 import io.cdap.cdap.proto.security.Permission;
+import io.cdap.cdap.security.auth.TokenManager;
+import io.cdap.cdap.security.auth.verifier.VerifiedPrincipalResolverModule;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 import io.cdap.cdap.security.spi.authorization.ContextAccessEnforcer;
@@ -45,10 +49,11 @@ public class AuthorizationEnforcementModule extends RuntimeModule {
     return new AbstractModule() {
       @Override
       protected void configure() {
+        install(new VerifiedPrincipalResolverModule());
         bind(AccessEnforcer.class).to(DefaultAccessEnforcer.class).in(Scopes.SINGLETON);
         bind(AccessEnforcer.class).annotatedWith(
                 Names.named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER))
-            .to(NoOpAccessController.class).in(Scopes.SINGLETON);
+            .toProvider(InternalAccessEnforcerProvider.class).in(Scopes.SINGLETON);
         bind(ContextAccessEnforcer.class).to(DefaultContextAccessEnforcer.class)
             .in(Scopes.SINGLETON);
       }
@@ -60,10 +65,11 @@ public class AuthorizationEnforcementModule extends RuntimeModule {
     return new AbstractModule() {
       @Override
       protected void configure() {
+        install(new VerifiedPrincipalResolverModule());
         bind(AccessEnforcer.class).to(DefaultAccessEnforcer.class).in(Scopes.SINGLETON);
         bind(AccessEnforcer.class).annotatedWith(
                 Names.named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER))
-            .to(NoOpAccessController.class).in(Scopes.SINGLETON);
+            .toProvider(InternalAccessEnforcerProvider.class).in(Scopes.SINGLETON);
         bind(ContextAccessEnforcer.class).to(DefaultContextAccessEnforcer.class)
             .in(Scopes.SINGLETON);
       }
@@ -113,6 +119,7 @@ public class AuthorizationEnforcementModule extends RuntimeModule {
     return new AbstractModule() {
       @Override
       protected void configure() {
+        install(new VerifiedPrincipalResolverModule());
         bind(AccessEnforcer.class).to(DefaultAccessEnforcer.class).in(Scopes.SINGLETON);
         bind(AccessEnforcer.class).annotatedWith(
                 Names.named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER))
@@ -132,6 +139,7 @@ public class AuthorizationEnforcementModule extends RuntimeModule {
     return new AbstractModule() {
       @Override
       protected void configure() {
+        install(new VerifiedPrincipalResolverModule());
         bind(AccessEnforcer.class).to(NoOpAccessController.class).in(Scopes.SINGLETON);
         bind(AccessEnforcer.class).annotatedWith(
                 Names.named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER))
@@ -159,8 +167,8 @@ public class AuthorizationEnforcementModule extends RuntimeModule {
 
   /**
    * A {@link Provider} for internally-used {@link AccessEnforcer} which returns {@link
-   * InternalAccessEnforcer} when internal auth is enabled, but returns {@link NoOpAccessController}
-   * otherwise.
+   * InternalAccessEnforcer} whenever security or internal authentication is enabled (including
+   * Standalone), and {@link NoOpAccessController} only when security is disabled.
    */
   private static final class InternalAccessEnforcerProvider implements Provider<AccessEnforcer> {
 
@@ -175,7 +183,12 @@ public class AuthorizationEnforcementModule extends RuntimeModule {
 
     @Override
     public AccessEnforcer get() {
-      if (SecurityUtil.isInternalAuthEnabled(cConf)) {
+      boolean internalAuthEnabled = SecurityUtil.isInternalAuthEnabled(cConf);
+      boolean securityEnabled = cConf.getBoolean(Constants.Security.ENABLED);
+      if (internalAuthEnabled) {
+        return injector.getInstance(InternalAccessEnforcer.class);
+      }
+      if (securityEnabled && injector.getExistingBinding(Key.get(TokenManager.class)) != null) {
         return injector.getInstance(InternalAccessEnforcer.class);
       }
       return new NoOpAccessController();
