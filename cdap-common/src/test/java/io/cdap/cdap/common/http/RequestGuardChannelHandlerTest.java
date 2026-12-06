@@ -371,7 +371,7 @@ public class RequestGuardChannelHandlerTest {
     NettyHttpService service = new CommonNettyHttpServiceBuilder(
         cConf, "exec-pool-security-test", new NoOpMetricsCollectionService(),
         ChannelAuthenticationMode.STRICT, new ServiceEndpointAuthPolicy(),
-        (request, rule) -> expectedCaller, null, null)
+        (request, rule) -> expectedCaller, null)
         .setExecThreadPoolSize(4)
         .setHost("127.0.0.1")
         .setPort(0)
@@ -620,8 +620,7 @@ public class RequestGuardChannelHandlerTest {
         ChannelAuthenticationMode.STRICT, new ServiceEndpointAuthPolicy(),
         (request, rule) -> {
           throw new IllegalStateException("internal-verifier-secret");
-        }, null, null)
-        .setResolvedHandlerAuthEnabled(true)
+        }, null)
         .setHost("127.0.0.1")
         .setPort(0)
         .setHttpHandlers(new ExecPoolProbeHandler(

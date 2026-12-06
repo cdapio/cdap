@@ -29,8 +29,6 @@ import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.Constants.TaskWorker;
 import io.cdap.cdap.common.conf.SConfiguration;
-import io.cdap.cdap.common.encryption.AeadCipher;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
@@ -79,7 +77,6 @@ public class TaskWorkerServiceTest {
 
   private static final Gson GSON = new Gson();
   private static final MetricsCollectionService metricsCollectionService = new NoOpMetricsCollectionService();
-  private static final AeadCipher aeadCipher = new NoOpAeadCipher();
 
   private TaskWorkerService taskWorkerService;
   private CompletableFuture<Service.State> serviceCompletionFuture;
@@ -102,12 +99,12 @@ public class TaskWorkerServiceTest {
   }
 
   /**
-   * Creates a {@link CommonNettyHttpServiceFactory} with no-op metrics, audit log writer, and
-   * cipher for task worker tests.
+   * Creates a {@link CommonNettyHttpServiceFactory} with no-op metrics and audit log writer for
+   * task worker tests.
    */
   private CommonNettyHttpServiceFactory createHttpServiceFactory(CConfiguration cConf) {
     return new CommonNettyHttpServiceFactory(cConf, metricsCollectionService,
-        auditLogContexts -> { }, aeadCipher, Collections.emptyMap());
+        auditLogContexts -> { }, Collections.emptyMap());
   }
 
   @Before

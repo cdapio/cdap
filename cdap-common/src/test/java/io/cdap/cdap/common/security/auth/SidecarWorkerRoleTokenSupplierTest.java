@@ -19,7 +19,6 @@ package io.cdap.cdap.common.security.auth;
 import com.google.gson.Gson;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.proto.security.Credential;
@@ -64,7 +63,7 @@ public class SidecarWorkerRoleTokenSupplierTest {
     CConfiguration cConf = CConfiguration.create();
     httpService = new CommonNettyHttpServiceBuilder(
         cConf, "sidecar-supplier-test", new NoOpMetricsCollectionService(), false,
-        auditLogContexts -> { }, new NoOpAeadCipher())
+        auditLogContexts -> { })
         .setHost(InetAddress.getLoopbackAddress().getHostAddress())
         .setHttpHandlers(new FakeSidecarHandler())
         .build();

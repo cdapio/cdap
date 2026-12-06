@@ -17,6 +17,7 @@
 package io.cdap.cdap.internal.app.runtime.artifact;
 
 import com.google.inject.Injector;
+import io.cdap.cdap.api.artifact.ArtifactInfo;
 import io.cdap.cdap.api.artifact.ArtifactSummary;
 import io.cdap.cdap.app.program.ManifestFields;
 import io.cdap.cdap.common.conf.CConfiguration;
@@ -166,6 +167,23 @@ public class SystemArtifactsAuthorizationTest {
     Assert.assertEquals(SYSTEM_ARTIFACT.getArtifact(), artifactId.getName());
     Assert.assertEquals(SYSTEM_ARTIFACT.getVersion(), artifactId.getVersion().getVersion());
     Assert.assertEquals(SYSTEM_ARTIFACT.getNamespace(), artifactId.getScope().name().toLowerCase());
+
+    // test getArtifactsInfo allows system artifacts for non-admin users while still enforcing
+    // LIST on user namespaces
+    List<ArtifactInfo> systemInfos = artifactRepository.getArtifactsInfo(NamespaceId.SYSTEM);
+    Assert.assertEquals(1, systemInfos.size());
+    Assert.assertEquals(SYSTEM_ARTIFACT.getArtifact(), systemInfos.get(0).getName());
+
+    AppFabricTestHelper.actAsExternalUser(injector, "bob");
+    List<ArtifactInfo> bobSystemInfos = artifactRepository.getArtifactsInfo(NamespaceId.SYSTEM);
+    Assert.assertEquals(1, bobSystemInfos.size());
+    try {
+      artifactRepository.getArtifactsInfo(namespaceId);
+      Assert.fail("Listing user namespace artifacts should fail without LIST permission");
+    } catch (UnauthorizedException expected) {
+      // expected
+    }
+    AppFabricTestHelper.actAsExternalUser(injector, ALICE.getName());
 
     namespaceAdmin.delete(namespaceId);
     // enforce on the system artifact should fail in unit test, since we do not have auto-grant now

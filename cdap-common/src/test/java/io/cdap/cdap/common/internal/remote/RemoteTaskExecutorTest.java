@@ -44,7 +44,6 @@ import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
-import io.cdap.cdap.security.spi.encryption.CipherException;
 import io.cdap.http.ChannelPipelineModifier;
 import io.cdap.http.NettyHttpService;
 import io.netty.channel.ChannelPipeline;
@@ -81,7 +80,6 @@ public class RemoteTaskExecutorTest {
   private static CConfiguration cConf;
   private static NettyHttpService httpService;
   private static InMemoryDiscoveryService discoveryService;
-  private static AeadCipher mockAeadCipher;
   private static volatile HttpHeaders lastRequestHeaders;
   private static CredentialCipherService cipherService;
   Map<Map<String, String>, Map<String, Long>> metricCollectors;
@@ -92,7 +90,6 @@ public class RemoteTaskExecutorTest {
   public static void init() throws Exception {
     cConf = CConfiguration.create();
     discoveryService = new InMemoryDiscoveryService();
-    mockAeadCipher = createMockAeadCipher();
     cipherService = Guice.createInjector(
         new ConfigModule(cConf, new Configuration(), SConfiguration.create()),
         new UserCredentialAeadEncryptionModule())
@@ -100,7 +97,7 @@ public class RemoteTaskExecutorTest {
     remoteClientFactory = new RemoteClientFactory(discoveryService, new NoOpInternalAuthenticator());
     InMemoryDiscoveryService discoveryService = new InMemoryDiscoveryService();
     httpService = new CommonNettyHttpServiceBuilder(cConf, "test", new NoOpMetricsCollectionService(), false,
-                                                    auditLogContexts -> {}, mockAeadCipher)
+                                                    auditLogContexts -> {})
       .setHttpHandlers(
         new TaskWorkerHttpHandlerInternal(cConf, discoveryService, discoveryService, className -> {
         }, new NoOpMetricsCollectionService(), request -> {
@@ -126,20 +123,6 @@ public class RemoteTaskExecutorTest {
     mockMetricsCollector = createMockMetricsCollectionService();
     mockMetricsCollector.startAsync().awaitRunning();
     registered = discoveryService.register(URIScheme.createDiscoverable(Constants.Service.TASK_WORKER, httpService));
-  }
-
-  private static AeadCipher createMockAeadCipher() {
-    return new AeadCipher() {
-      @Override
-      public byte[] encrypt(byte[] plainData, byte[] associatedData) throws CipherException {
-        return new byte[0];
-      }
-
-      @Override
-      public byte[] decrypt(byte[] cipherData, byte[] associatedData) throws CipherException {
-        return new byte[0];
-      }
-    };
   }
 
   private MetricsCollectionService createMockMetricsCollectionService() {
@@ -357,7 +340,7 @@ public class RemoteTaskExecutorTest {
         HttpResponseStatus.FORBIDDEN));
     List<HttpHeaders> capturedHeaders = Collections.synchronizedList(new ArrayList<>());
     NettyHttpService retryService = new CommonNettyHttpServiceBuilder(cConf, "retry-test",
-        new NoOpMetricsCollectionService(), false, auditLogContexts -> { }, mockAeadCipher)
+        new NoOpMetricsCollectionService(), false, auditLogContexts -> { })
         .setHttpHandlers(new TaskWorkerHttpHandlerInternal(cConf, retryDiscovery, retryDiscovery,
             className -> { }, new NoOpMetricsCollectionService(), request -> {
               capturedHeaders.add(request.headers().copy());

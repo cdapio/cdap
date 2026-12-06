@@ -92,7 +92,7 @@ public class TaskWorkerMetricsTest {
     taskWorkerService = new TaskWorkerService(cConf, sConf, discoveryService, discoveryService,
                                               mockMetricsCollector,
                                               new CommonNettyHttpServiceFactory(cConf, mockMetricsCollector,
-                                                                                auditLogContexts -> {}, aeadCipher,
+                                                                                auditLogContexts -> {},
                                                                                 Collections.emptyMap()));
     taskWorkerStateFuture = TaskWorkerTestUtil.getServiceCompletionFuture(taskWorkerService);
     // start the service

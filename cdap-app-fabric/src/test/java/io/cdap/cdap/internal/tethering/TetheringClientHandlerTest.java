@@ -223,7 +223,7 @@ public class TetheringClientHandlerTest {
     serverHandler = new MockTetheringServerHandler();
     serverService = new CommonNettyHttpServiceBuilder(conf, getClass().getSimpleName() + "_server",
                                                       new NoOpMetricsCollectionService(), true,
-                                                      auditLogContexts -> {}, new NoOpAeadCipher())
+                                                      auditLogContexts -> {})
       .setHttpHandlers(serverHandler).build();
     serverService.start();
     serverConfig = ClientConfig.builder()
@@ -249,7 +249,7 @@ public class TetheringClientHandlerTest {
     messagingService = injector.getInstance(MessagingService.class);
     clientService = new CommonNettyHttpServiceBuilder(conf, getClass().getSimpleName() + "_client",
                                                       new NoOpMetricsCollectionService(), true,
-                                                      auditLogContexts -> {}, new NoOpAeadCipher())
+                                                      auditLogContexts -> {})
       .setHttpHandlers(new TetheringClientHandler(cConf, tetheringStore, contextAccessEnforcer, namespaceAdmin,
                                                   injector.getInstance(RemoteAuthenticator.class), messagingService),
                        new TetheringHandler(cConf, tetheringStore, messagingService, profileService))
