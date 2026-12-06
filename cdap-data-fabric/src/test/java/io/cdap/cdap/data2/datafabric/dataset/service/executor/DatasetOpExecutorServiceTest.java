@@ -64,6 +64,8 @@ import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.authorization.AuthorizationTestModule;
+import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.impersonation.DefaultOwnerAdmin;
 import io.cdap.cdap.security.impersonation.OwnerAdmin;
 import io.cdap.cdap.security.impersonation.UGIProvider;
@@ -145,6 +147,8 @@ public class DatasetOpExecutorServiceTest {
         new NamespaceAdminTestModule(),
         new AuthenticationContextModules().getMasterModule(),
         new AuthorizationTestModule(),
+        new CoreSecurityRuntimeModule().getInMemoryModules(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new AuthorizationEnforcementModule().getInMemoryModules(),
         new AbstractModule() {
           @Override

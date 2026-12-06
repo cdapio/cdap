@@ -24,6 +24,7 @@ import io.cdap.cdap.app.runtime.spark.SparkRuntimeContextConfig;
 import io.cdap.cdap.app.runtime.spark.SparkRuntimeEnv;
 import io.cdap.cdap.app.runtime.spark.SparkRuntimeUtils;
 import io.cdap.cdap.app.runtime.spark.distributed.SparkExecutionService;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.internal.app.runtime.workflow.BasicWorkflowToken;
 import io.cdap.cdap.internal.app.runtime.workflow.WorkflowProgramInfo;
@@ -49,17 +50,23 @@ public class DistributedSparkSubmitter extends AbstractSparkSubmitter {
   private final SparkExecutionService sparkExecutionService;
   private final long tokenRenewalInterval;
   private final LaunchMode launchMode;
+  @Nullable
+  private final String sparkRuntimeToken;
 
   public DistributedSparkSubmitter(Configuration hConf, LocationFactory locationFactory,
       String hostname, SparkRuntimeContext runtimeContext,
       @Nullable String schedulerQueueName,
-      LaunchMode launchMode) {
+      LaunchMode launchMode,
+      CommonNettyHttpServiceFactory commonNettyHttpServiceFactory) {
     this.hConf = hConf;
     this.schedulerQueueName = schedulerQueueName;
     ProgramRunId programRunId = runtimeContext.getProgram().getId().run(runtimeContext.getRunId().getId());
     WorkflowProgramInfo workflowInfo = runtimeContext.getWorkflowInfo();
     BasicWorkflowToken workflowToken = workflowInfo == null ? null : workflowInfo.getWorkflowToken();
-    this.sparkExecutionService = new SparkExecutionService(locationFactory, hostname, programRunId, workflowToken);
+    this.sparkRuntimeToken =
+        SparkRuntimeUtils.resolveSparkRuntimeToken(runtimeContext.getCConfiguration());
+    this.sparkExecutionService = new SparkExecutionService(locationFactory, hostname, programRunId, workflowToken,
+                                                           commonNettyHttpServiceFactory, sparkRuntimeToken);
 
     Arguments systemArgs = runtimeContext.getProgramOptions().getArguments();
     this.tokenRenewalInterval = systemArgs.hasOption(SparkRuntimeContextConfig.CREDENTIALS_UPDATE_INTERVAL_MS)
@@ -79,6 +86,12 @@ public class DistributedSparkSubmitter extends AbstractSparkSubmitter {
     }
     config.put("spark.yarn.appMasterEnv.CDAP_LOG_DIR",  ApplicationConstants.LOG_DIR_EXPANSION_VAR);
     config.put("spark.executorEnv.CDAP_LOG_DIR", ApplicationConstants.LOG_DIR_EXPANSION_VAR);
+    if (sparkRuntimeToken != null) {
+      config.put("spark.yarn.appMasterEnv." + SparkRuntimeUtils.CDAP_SPARK_RUNTIME_TOKEN,
+          sparkRuntimeToken);
+      config.put("spark.executorEnv." + SparkRuntimeUtils.CDAP_SPARK_RUNTIME_TOKEN,
+          sparkRuntimeToken);
+    }
 
     config.put("spark.yarn.security.tokens.hbase.enabled", "false");
     config.put("spark.yarn.security.tokens.hive.enabled", "false");

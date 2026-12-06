@@ -103,6 +103,7 @@ import io.cdap.cdap.security.authorization.AccessControllerInstantiator;
 import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
 import io.cdap.cdap.security.authorization.DefaultContextAccessEnforcer;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.impersonation.DefaultOwnerAdmin;
 import io.cdap.cdap.security.impersonation.DefaultUGIProvider;
 import io.cdap.cdap.security.impersonation.OwnerAdmin;
@@ -330,6 +331,7 @@ public class DefaultPreviewManager extends AbstractIdleService implements Previe
         new PreviewDataModules().getDataSetsModule(datasetFramework),
         new AuditLogWriterModule(previewCConf).getInMemoryModules(),
         new UserCredentialAeadEncryptionModule(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.PREVIEW_RUNNER),
         new AuthenticationContextModules().getMasterModule(),
         new LocalLocationModule(),
         new PreviewDiscoveryRuntimeModule(discoveryServiceClient),

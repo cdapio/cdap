@@ -29,6 +29,7 @@ import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.logging.LoggingContextAccessor;
 import io.cdap.cdap.common.logging.ServiceLoggingContext;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.http.HttpHandler;
 import io.cdap.http.NettyHttpService;
@@ -53,6 +54,7 @@ public class DatasetOpExecutorService extends AbstractIdleService {
   public DatasetOpExecutorService(CConfiguration cConf, SConfiguration sConf,
       DiscoveryService discoveryService,
       CommonNettyHttpServiceFactory commonNettyHttpServiceFactory,
+      @Named(Constants.Service.DATASET_EXECUTOR) ChannelAuthenticationMode authenticationMode,
       @Named(Constants.Service.DATASET_EXECUTOR) Set<HttpHandler> handlers) {
 
     this.discoveryService = discoveryService;
@@ -61,7 +63,7 @@ public class DatasetOpExecutorService extends AbstractIdleService {
     int execThreads = cConf.getInt(Constants.Dataset.Executor.EXEC_THREADS, 30);
 
     NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(
-            Constants.Service.DATASET_EXECUTOR)
+            Constants.Service.DATASET_EXECUTOR, authenticationMode)
         .setHttpHandlers(handlers)
         .setHost(cConf.get(Constants.Dataset.Executor.ADDRESS))
         .setPort(cConf.getInt(Constants.Dataset.Executor.PORT))

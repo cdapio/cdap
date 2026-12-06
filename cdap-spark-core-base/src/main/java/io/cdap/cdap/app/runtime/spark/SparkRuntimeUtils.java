@@ -26,6 +26,7 @@ import io.cdap.cdap.api.spark.SparkExecutionContext;
 import io.cdap.cdap.app.runtime.spark.classloader.SparkClassRewriter;
 import io.cdap.cdap.app.runtime.spark.classloader.SparkRunnerClassLoader;
 import io.cdap.cdap.app.runtime.spark.distributed.SparkDriverService;
+import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.lang.ClassLoaders;
 import io.cdap.cdap.common.lang.jar.BundleJarUtil;
@@ -77,6 +78,7 @@ import scala.collection.parallel.mutable.ParArray;
 public final class SparkRuntimeUtils {
 
   public static final String CDAP_SPARK_EXECUTION_SERVICE_URI = "CDAP_SPARK_EXECUTION_SERVICE_URI";
+  public static final String CDAP_SPARK_RUNTIME_TOKEN = "CDAP_SPARK_RUNTIME_TOKEN";
   public static final String PYSPARK_PORT_FILE_NAME = "cdap.py4j.gateway.port.txt";
   public static final String PYSPARK_SECRET_FILE_NAME = "cdap.py4j.gateway.secret.txt";
 
@@ -404,6 +406,40 @@ public final class SparkRuntimeUtils {
     Retries.runWithRetries(() -> runtimeClient.uploadSparkEventLogs(programRunId, eventFile),
         RetryStrategies.fromConfiguration(runtimeContext.getCConfiguration(), "spark."));
     LOG.debug("Uploaded event logs file {} for program run {}", eventFile, programRunId);
+  }
+
+  /**
+   * Resolves the trimmed per-submission Spark runtime token from {@code cConf}, falling back to
+   * the {@link #CDAP_SPARK_RUNTIME_TOKEN} environment variable.
+   *
+   * @param cConf optional cluster configuration
+   * @return trimmed runtime token, or {@code null} when absent or blank
+   */
+  @Nullable
+  public static String resolveSparkRuntimeToken(@Nullable CConfiguration cConf) {
+    if (cConf != null) {
+      String configured = cConf.getTrimmed(Constants.Security.Authentication.SPARK_RUNTIME_TOKEN);
+      if (configured != null && !configured.isEmpty()) {
+        return configured;
+      }
+    }
+    return resolveSparkRuntimeTokenFromEnv();
+  }
+
+  /**
+   * Resolves the trimmed per-submission Spark runtime token from the
+   * {@link #CDAP_SPARK_RUNTIME_TOKEN} environment variable.
+   *
+   * @return trimmed runtime token, or {@code null} when absent or blank
+   */
+  @Nullable
+  public static String resolveSparkRuntimeTokenFromEnv() {
+    String envToken = System.getenv(CDAP_SPARK_RUNTIME_TOKEN);
+    if (envToken == null) {
+      return null;
+    }
+    String trimmed = envToken.trim();
+    return trimmed.isEmpty() ? null : trimmed;
   }
 
   /**

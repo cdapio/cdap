@@ -95,11 +95,13 @@ import io.cdap.cdap.metrics.process.loader.MetricsWriterModule;
 import io.cdap.cdap.metrics.query.MetricsQueryService;
 import io.cdap.cdap.operations.OperationalStatsService;
 import io.cdap.cdap.operations.guice.OperationalStatsModule;
+import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AccessControllerInstantiator;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.guice.ExternalAuthenticationModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.guice.SecureStoreServerModule;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.cdap.security.server.ExternalAuthenticationServer;
@@ -113,6 +115,7 @@ import java.io.File;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.util.List;
+import javax.annotation.Nullable;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.mapreduce.counters.Limits;
 import org.apache.tephra.inmemory.InMemoryTransactionService;
@@ -162,6 +165,8 @@ public class StandaloneMain {
   private final ArtifactLocalizerService artifactLocalizerService;
   private final EventPublishManager eventPublishManager;
   private final EventSubscriberManager eventSubscriberManager;
+  @Nullable
+  private final TokenManager tokenManager;
 
   private ExternalAuthenticationServer externalAuthenticationServer;
 
@@ -196,6 +201,12 @@ public class StandaloneMain {
     artifactLocalizerService = injector.getInstance(ArtifactLocalizerService.class);
     eventPublishManager = injector.getInstance(EventPublishManager.class);
     eventSubscriberManager = injector.getInstance(EventSubscriberManager.class);
+    if (cConf.getBoolean(Constants.Security.ENABLED)
+        || SecurityUtil.isInternalAuthEnabled(cConf)) {
+      tokenManager = injector.getInstance(TokenManager.class);
+    } else {
+      tokenManager = null;
+    }
 
     if (cConf.getBoolean(Constants.Transaction.TX_ENABLED)) {
       txService = injector.getInstance(InMemoryTransactionService.class);
@@ -247,6 +258,10 @@ public class StandaloneMain {
     URLConnections.setDefaultUseCaches(false);
 
     ConfigurationLogger.logImportantConfig(cConf);
+
+    if (tokenManager != null) {
+      Services.startAndWait(tokenManager);
+    }
 
     if (messagingService instanceof Service) {
       Services.startAndWait((Service) messagingService);
@@ -381,6 +396,9 @@ public class StandaloneMain {
       Services.startAndWait(injector.getInstance(MessagingHttpService.class));
       if (messagingService instanceof Service) {
         Services.stopAndWait((Service) messagingService);
+      }
+      if (tokenManager != null) {
+        Services.stopAndWait(tokenManager);
       }
 
       logAppenderInitializer.close();
@@ -561,6 +579,7 @@ public class StandaloneMain {
         new AuthorizationModule(),
         new NoOpAuditLogModule(),
         new UserCredentialAeadEncryptionModule(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new AuthorizationEnforcementModule().getStandaloneModules(),
         new PreviewConfigModule(cConf, new Configuration(), SConfiguration.create()),
         new PreviewManagerModule(cConf, false),

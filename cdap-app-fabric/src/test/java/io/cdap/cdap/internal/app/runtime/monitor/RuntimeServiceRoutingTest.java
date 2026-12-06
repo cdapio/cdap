@@ -97,6 +97,7 @@ import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
 import io.cdap.cdap.security.authorization.InternalAccessEnforcer;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authentication.UnauthenticatedException;
@@ -210,6 +211,7 @@ public class RuntimeServiceRoutingTest {
       new AuthorizationEnforcementModule().getNoOpModules(),
       new AuthenticationContextModules().getNoOpModule(),
       new CoreSecurityRuntimeModule().getInMemoryModules(),
+      new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
       new RuntimeServerModule() {
         @Override
         protected void bindRequestValidator() {
@@ -417,7 +419,10 @@ public class RuntimeServiceRoutingTest {
     Injector secInjector = Guice.createInjector(
         new ConfigModule(secConf),
         new IOModule(),
+        new NoOpAuditLogModule(),
+        new UserCredentialAeadEncryptionModule(),
         new CoreSecurityRuntimeModule().getInMemoryModules(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new AuthenticationContextModules().getMasterModule());
 
     TokenManager tokenManager = secInjector.getInstance(TokenManager.class);
@@ -683,7 +688,10 @@ public class RuntimeServiceRoutingTest {
         new ConfigModule(secConf),
         new IOModule(),
         new LocalLocationModule(),
+        new NoOpAuditLogModule(),
+        new UserCredentialAeadEncryptionModule(),
         new CoreSecurityRuntimeModule().getInMemoryModules(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new AuthenticationContextModules().getMasterModule(),
         new AbstractModule() {
           @Override

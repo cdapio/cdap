@@ -45,6 +45,8 @@ import io.cdap.cdap.metrics.query.MetricsQueryService;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
+import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -111,7 +113,9 @@ public class MetricsAdminSubscriberServiceTest {
         }
       },
       new NoOpAuditLogModule(),
-      new UserCredentialAeadEncryptionModule()
+      new UserCredentialAeadEncryptionModule(),
+      new CoreSecurityRuntimeModule().getInMemoryModules(),
+      new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT)
     );
 
     messagingService = injector.getInstance(MessagingService.class);

@@ -17,14 +17,14 @@
 package io.cdap.cdap.common.security.auth;
 
 /**
- * Executes a tightly scoped internal control-plane operation under {@link CallerTrustTier#SYSTEM}
- * after outer caller RBAC has already succeeded, unconditionally restoring the caller's previous
- * {@code VerifiedCallerContext} and {@code SecurityRequestContext} user details before returning.
+ * Executes a tightly scoped internal control-plane operation with request-thread caller contexts
+ * cleared so internal clients authenticate as the process system identity (after outer caller RBAC
+ * has already succeeded), unconditionally restoring both prior contexts before returning.
  */
 public interface InternalSystemContextRunner {
 
   /**
-   * Throwing action executed under the scoped {@link CallerTrustTier#SYSTEM} context.
+   * Throwing action executed under the scoped system context.
    *
    * @param <T> return value type
    * @param <E> checked exception type
@@ -42,18 +42,16 @@ public interface InternalSystemContextRunner {
   }
 
   /**
-   * Executes {@code action} with {@code VerifiedCallerContext} bound to a
-   * {@link CallerTrustTier#SYSTEM} caller named {@code internalPrincipalName} and
-   * {@code SecurityRequestContext} user details cleared (preserving audit log state), then
-   * unconditionally restores both prior contexts in {@code finally}.
+   * Executes {@code action} with {@code VerifiedCallerContext} and {@code SecurityRequestContext}
+   * user details cleared (preserving audit log state) so outbound internal calls authenticate as
+   * the process system identity, then unconditionally restores both prior contexts in
+   * {@code finally}.
    *
-   * @param internalPrincipalName principal name for the internal system hop
-   * @param action scoped operation to run as {@code SYSTEM}
+   * @param action scoped operation to run with cleared caller contexts
    * @param <T> return type
    * @param <E> checked exception type
    * @return result of {@code action}
    * @throws E if {@code action} throws
    */
-  <T, E extends Exception> T runAsSystem(String internalPrincipalName,
-      ScopedAction<T, E> action) throws E;
+  <T, E extends Exception> T runAsSystem(ScopedAction<T, E> action) throws E;
 }

@@ -24,6 +24,8 @@ import io.cdap.cdap.app.runtime.spark.SparkMainWrapper;
 import io.cdap.cdap.app.runtime.spark.SparkPackageUtils;
 import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.HttpExceptionHandler;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.proto.id.ProgramRunId;
 import io.cdap.http.AbstractHttpHandler;
@@ -89,10 +91,24 @@ public final class SparkExecutionService extends AbstractIdleService {
   private final CountDownLatch stopLatch;
   private volatile SparkCommand stopCommand;
 
+  /**
+   * Creates a {@link SparkExecutionService} routed through {@link CommonNettyHttpServiceFactory}
+   * with {@link ChannelAuthenticationMode#PER_RUN_TOKEN}.
+   *
+   * @param locationFactory location factory for credentials storage
+   * @param host bind host
+   * @param programRunId Spark program run ID
+   * @param workflowToken optional workflow token
+   * @param commonNettyHttpServiceFactory HTTP service factory
+   * @param runtimeToken optional per-submission shared secret
+   */
   public SparkExecutionService(LocationFactory locationFactory, String host,
-                               ProgramRunId programRunId, @Nullable WorkflowToken workflowToken) {
+                               ProgramRunId programRunId, @Nullable WorkflowToken workflowToken,
+                               CommonNettyHttpServiceFactory commonNettyHttpServiceFactory,
+                               @Nullable String runtimeToken) {
     this.locationFactory = locationFactory;
-    this.httpServer = NettyHttpService.builder(programRunId.getProgram() + "-spark-exec-service")
+    this.httpServer = commonNettyHttpServiceFactory.perRunTokenBuilder(
+            programRunId.getProgram() + "-spark-exec-service", runtimeToken)
       .setHttpHandlers(Collections.singletonList(new SparkControllerHandler()))
       .setHost(host)
       .setExceptionHandler(new HttpExceptionHandler())
@@ -221,6 +237,7 @@ public final class SparkExecutionService extends AbstractIdleService {
     public void writeCredentials(FullHttpRequest request, HttpResponder responder,
                                  @PathParam("programName") String programName,
                                  @PathParam("runId") String runId) throws Exception {
+      validateRequest(programName, runId);
       CredentialsRequest credentialsRequest = GSON.fromJson(request.content().toString(StandardCharsets.UTF_8),
                                                             CredentialsRequest.class);
       if (credentialsRequest == null || credentialsRequest.getUri() == null) {

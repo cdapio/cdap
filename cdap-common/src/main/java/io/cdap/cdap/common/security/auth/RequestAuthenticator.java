@@ -17,10 +17,8 @@
 package io.cdap.cdap.common.security.auth;
 
 import io.cdap.cdap.api.metrics.MetricsCollectionService;
-import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.security.spi.authentication.UnauthenticatedException;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
-import java.util.Collections;
 import java.util.Objects;
 import javax.annotation.Nullable;
 
@@ -65,10 +63,10 @@ public final class RequestAuthenticator {
     try {
       return verifier.verify(request, rule);
     } catch (UnauthenticatedException e) {
-      recordRejection("unauthenticated");
+      AuthMetricsUtil.recordRejection(metricsCollectionService, "unauthenticated");
       throw e;
     } catch (UnauthorizedException e) {
-      recordRejection("policy_denied");
+      AuthMetricsUtil.recordRejection(metricsCollectionService, "policy_denied");
       throw e;
     }
   }
@@ -89,16 +87,5 @@ public final class RequestAuthenticator {
    */
   public CredentialVerifier getVerifier() {
     return verifier;
-  }
-
-  /**
-   * Emits a rejection metric tagged with {@code reason}.
-   */
-  private void recordRejection(String reason) {
-    if (metricsCollectionService != null) {
-      metricsCollectionService.getContext(Collections.singletonMap(
-              Constants.Metrics.Authorization.AUTH_REJECT_REASON_TAG, reason))
-          .increment(Constants.Metrics.Authorization.AUTH_REJECTED, 1L);
-    }
   }
 }

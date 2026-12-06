@@ -31,6 +31,7 @@ import io.cdap.cdap.api.plugin.Plugin;
 import io.cdap.cdap.app.runtime.Arguments;
 import io.cdap.cdap.app.runtime.ProgramOptions;
 import io.cdap.cdap.app.runtime.spark.SparkRuntimeContextProvider;
+import io.cdap.cdap.app.runtime.spark.SparkRuntimeUtils;
 import io.cdap.cdap.app.runtime.spark.distributed.SparkContainerLauncher;
 import io.cdap.cdap.app.runtime.spark.service.ArtifactFetcherService;
 import io.cdap.cdap.common.conf.CConfiguration;
@@ -61,6 +62,7 @@ import io.cdap.cdap.proto.id.ProgramId;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.guice.CoreSecurityModule;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.spi.authenticator.RemoteAuthenticator;
 import org.apache.commons.io.FileUtils;
 import org.apache.hadoop.conf.Configuration;
@@ -148,6 +150,10 @@ public class SparkContainerDriverLauncher {
     FileUtils.copyDirectory(new File(WORKING_DIRECTORY), new File(SPARK_LOCAL_DIR));
 
     CConfiguration cConf = CConfiguration.create(new File(CCONF_PATH));
+    String sparkToken = SparkRuntimeUtils.resolveSparkRuntimeToken(cConf);
+    if (sparkToken != null) {
+      cConf.set(Constants.Security.Authentication.SPARK_RUNTIME_TOKEN, sparkToken);
+    }
     Configuration hConf = new Configuration();
     hConf.addResource(new org.apache.hadoop.fs.Path("file:" + new File(HCONF_PATH).getAbsolutePath()));
 
@@ -159,7 +165,7 @@ public class SparkContainerDriverLauncher {
     } else {
       try {
         LOG.info(String.format("Localizing artifacts from %s", artifactFetcherUri));
-        localizeArtifactsBundle(artifactFetcherUri);
+        localizeArtifactsBundle(artifactFetcherUri, sparkToken);
       } catch (Exception e) {
         LOG.warn(String.format("Localizing artifacts from appfabric due to %s", e.getMessage()));
         localizeArtifactsFromAppfabric(hConf, injector);
@@ -198,10 +204,14 @@ public class SparkContainerDriverLauncher {
    * @param artifactFetcherUri uri for fetching artifacts bundle from.
    * @throws Exception
    */
-  private static void localizeArtifactsBundle(String artifactFetcherUri) throws Exception {
+  private static void localizeArtifactsBundle(String artifactFetcherUri,
+      @Nullable String sparkToken) throws Exception {
     URL fetchArtifactURL =
       new URL(String.format("%s%s", artifactFetcherUri, ARTIFACT_FETCHER_ENDPOINT));
     HttpURLConnection connection = (HttpURLConnection) fetchArtifactURL.openConnection();
+    if (sparkToken != null && !sparkToken.isEmpty()) {
+      connection.setRequestProperty(Constants.Security.Headers.RUNTIME_TOKEN, sparkToken);
+    }
     connection.connect();
 
     Path bundleJarFile = new File(WORKING_DIRECTORY).toPath().resolve("bundle.jar");
@@ -266,6 +276,7 @@ public class SparkContainerDriverLauncher {
     //Need for guice binding, but No Audit Log action required.
     modules.add(new NoOpAuditLogModule());
     modules.add(new UserCredentialAeadEncryptionModule());
+    modules.add(new HttpServerSecurityModule(HttpServerSecurityModule.Profile.WORKER));
 
     modules.add(new AbstractModule() {
       @Override
@@ -281,11 +292,23 @@ public class SparkContainerDriverLauncher {
     return Guice.createInjector(modules);
   }
 
+  /**
+   * Bundles the Spark driver working directory into a jar while explicitly excluding the localized
+   * {@code cdap.runtime.token} secret file so executors never download the driver's runtime token.
+   */
   private static Location createBundle(Path workingDirectory) throws IOException {
     String bundleName = String.format("%s-%s.jar", "bundle", System.currentTimeMillis());
-    File bundleFile = com.google.common.io.Files.createTempDir().toPath().resolve(bundleName).toFile();
-    BundleJarUtil.createJar(workingDirectory.toFile(), bundleFile);
-    return new LocalLocationFactory().create(bundleFile.getPath());
+    File stagingDir = Files.createTempDirectory("cdap-spark-staging-").toFile();
+    try {
+      FileUtils.copyDirectory(workingDirectory.toFile(), stagingDir,
+          file -> !Constants.Security.Authentication.RUNTIME_TOKEN_FILE.equals(file.getName()));
+      File bundleFile = Files.createTempDirectory("cdap-spark-bundle-").resolve(bundleName)
+          .toFile();
+      BundleJarUtil.createJar(stagingDir, bundleFile);
+      return new LocalLocationFactory().create(bundleFile.getPath());
+    } finally {
+      FileUtils.deleteQuietly(stagingDir);
+    }
   }
 
   private static class ArtifactLocalizerClient {
