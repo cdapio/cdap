@@ -36,8 +36,12 @@ import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
+import io.cdap.cdap.common.guice.NoOpAuditLogModule;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
+import io.cdap.cdap.common.internal.remote.DefaultInternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.twill.NoopTwillRunnerService;
 import io.cdap.cdap.gateway.handlers.meta.RemotePrivilegesHandler;
@@ -69,6 +73,7 @@ import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.authorization.AuthorizationUtil;
 import io.cdap.cdap.security.authorization.RemoteAccessEnforcer;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.impersonation.DefaultImpersonator;
 import io.cdap.cdap.security.spi.authorization.AccessControllerSpi;
 import io.cdap.cdap.security.spi.authorization.NoOpAccessController;
@@ -140,7 +145,9 @@ public class RuntimeTokenIssuanceTest {
     securityInjector = Guice.createInjector(
         new ConfigModule(cConf, new Configuration(), SConfiguration.create()),
         new IOModule(),
+        new NoOpAuditLogModule(),
         new CoreSecurityRuntimeModule().getInMemoryModules(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new AuthenticationContextModules().getMasterModule(),
         new UserCredentialAeadEncryptionModule(),
         new AuthorizationEnforcementModule().getMasterModule(),
@@ -349,7 +356,10 @@ public class RuntimeTokenIssuanceTest {
     CountingPrivilegesHandler countingHandler =
         new CountingPrivilegesHandler(privilegesHandler, enforceCalls);
 
-    NettyHttpService httpService = NettyHttpService.builder("privileges-test")
+    CommonNettyHttpServiceFactory serviceFactory =
+        securityInjector.getInstance(CommonNettyHttpServiceFactory.class);
+    NettyHttpService httpService = serviceFactory
+        .builder("privileges-test", ChannelAuthenticationMode.STRICT)
         .setHttpHandlers(countingHandler)
         .build();
     httpService.start();
@@ -401,7 +411,8 @@ public class RuntimeTokenIssuanceTest {
           new Credential(runtimeEncodedToken, Credential.CredentialType.INTERNAL));
       DatasetId datasetId = new NamespaceId("ns1").dataset("ds1");
 
-      RemoteClientFactory clientFactory = new RemoteClientFactory(discoveryService, setter -> { });
+      RemoteClientFactory clientFactory = new RemoteClientFactory(
+          discoveryService, new DefaultInternalAuthenticator(() -> systemPrincipal));
 
       // Positive control: genuine SYSTEM master INTERNAL token succeeds against RemotePrivilegesHandler
       RemoteAccessEnforcer enabledEnforcer = new RemoteAccessEnforcer(cConf, clientFactory);

@@ -34,16 +34,25 @@ import io.cdap.cdap.common.feature.DefaultFeatureFlagsProvider;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
 import io.cdap.cdap.common.security.AuditDetail;
 import io.cdap.cdap.common.security.AuditPolicy;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
+import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.features.Feature;
 import io.cdap.cdap.internal.app.services.ApplicationLifecycleService;
 import io.cdap.cdap.proto.ApplicationDetail;
 import io.cdap.cdap.proto.ApplicationRecord;
+import io.cdap.cdap.proto.app.AppVersion;
 import io.cdap.cdap.proto.app.MarkLatestAppsRequest;
 import io.cdap.cdap.proto.app.UpdateMultiSourceControlMetaReqeust;
+import io.cdap.cdap.proto.app.UpdateSourceControlMetaRequest;
 import io.cdap.cdap.proto.id.ApplicationId;
 import io.cdap.cdap.proto.id.ApplicationReference;
 import io.cdap.cdap.proto.id.EntityId;
 import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.proto.security.Principal;
+import io.cdap.cdap.proto.security.StandardPermission;
+import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
+import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 import io.cdap.cdap.spi.data.SortOrder;
 import io.cdap.http.BodyConsumer;
 import io.cdap.http.HttpHandler;
@@ -75,15 +84,24 @@ public class AppLifecycleHttpHandlerInternal extends AbstractAppLifecycleHttpHan
   private static final String APP_LIST_PAGINATED_KEY = "applications";
 
   private final FeatureFlagsProvider featureFlagsProvider;
+  private final AccessEnforcer accessEnforcer;
+  private final AuthenticationContext authenticationContext;
 
+  /**
+   * Constructs an {@link AppLifecycleHttpHandlerInternal}.
+   */
   @Inject
   AppLifecycleHttpHandlerInternal(
       CConfiguration configuration,
       NamespaceQueryAdmin namespaceQueryAdmin,
       ProgramRuntimeService runtimeService,
-      ApplicationLifecycleService applicationLifecycleService) {
+      ApplicationLifecycleService applicationLifecycleService,
+      AccessEnforcer accessEnforcer,
+      AuthenticationContext authenticationContext) {
     super(configuration, namespaceQueryAdmin, runtimeService, applicationLifecycleService);
     this.featureFlagsProvider = new DefaultFeatureFlagsProvider(configuration);
+    this.accessEnforcer = accessEnforcer;
+    this.authenticationContext = authenticationContext;
   }
 
   /**
@@ -274,6 +292,9 @@ public class AppLifecycleHttpHandlerInternal extends AbstractAppLifecycleHttpHan
    */
   @POST
   @Path("/apps/markLatest")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM},
+      workerExternal = {WorkerScope.TASK_WORKER})
   public void markApplicationsAsLatest(FullHttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") final String namespace) throws Exception {
 
@@ -293,6 +314,19 @@ public class AppLifecycleHttpHandlerInternal extends AbstractAppLifecycleHttpHan
       throw new BadRequestException("Invalid request body.");
     }
 
+    Principal principal = authenticationContext.getPrincipal();
+    if (appsMarkLatestRequest.getApps().isEmpty()) {
+      accessEnforcer.enforce(namespaceId, principal, StandardPermission.UPDATE);
+    } else {
+      for (AppVersion appVersion : appsMarkLatestRequest.getApps()) {
+        if (appVersion == null || appVersion.getName() == null || appVersion.getAppVersion() == null) {
+          throw new BadRequestException("Invalid application name or version in request body.");
+        }
+        ApplicationId appId = namespaceId.app(appVersion.getName(), appVersion.getAppVersion());
+        accessEnforcer.enforce(appId, principal, StandardPermission.UPDATE);
+      }
+    }
+
     applicationLifecycleService.markAppsAsLatest(namespaceId, appsMarkLatestRequest);
     responder.sendString(HttpResponseStatus.OK, "");
   }
@@ -307,6 +341,9 @@ public class AppLifecycleHttpHandlerInternal extends AbstractAppLifecycleHttpHan
    */
   @POST
   @Path("/apps/updateSourceControlMeta")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM},
+      workerExternal = {WorkerScope.TASK_WORKER})
   public void updateSourceControlMeta(FullHttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") final String namespace) throws Exception {
     // TODO Add the feature flag check here, after the markLatest API PR is merged and this branch is synced.
@@ -324,6 +361,19 @@ public class AppLifecycleHttpHandlerInternal extends AbstractAppLifecycleHttpHan
 
     if (null == appsRequest) {
       throw new BadRequestException("Empty request body.");
+    }
+
+    Principal principal = authenticationContext.getPrincipal();
+    if (appsRequest.getApps() == null || appsRequest.getApps().isEmpty()) {
+      accessEnforcer.enforce(namespaceId, principal, StandardPermission.UPDATE);
+    } else {
+      for (UpdateSourceControlMetaRequest appReq : appsRequest.getApps()) {
+        if (appReq == null || appReq.getName() == null || appReq.getAppVersion() == null) {
+          throw new BadRequestException("Invalid application name or version in request body.");
+        }
+        ApplicationId appId = namespaceId.app(appReq.getName(), appReq.getAppVersion());
+        accessEnforcer.enforce(appId, principal, StandardPermission.UPDATE);
+      }
     }
 
     applicationLifecycleService.updateSourceControlMeta(namespaceId, appsRequest);

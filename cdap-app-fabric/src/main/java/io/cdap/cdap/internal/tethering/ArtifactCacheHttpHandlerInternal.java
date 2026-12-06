@@ -29,6 +29,8 @@ import io.cdap.cdap.common.internal.remote.NoOpInternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.io.Locations;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
 import io.cdap.cdap.internal.app.runtime.artifact.ArtifactDescriptor;
 import io.cdap.cdap.internal.app.runtime.artifact.ArtifactDetail;
 import io.cdap.cdap.internal.io.SchemaTypeAdapter;
@@ -69,14 +71,27 @@ public class ArtifactCacheHttpHandlerInternal extends AbstractHttpHandler {
   private final ArtifactCache cache;
   private final TetheringStore tetheringStore;
   private final RemoteAuthenticator remoteAuthenticator;
+  private final InternalCallAuthorizer internalCallAuthorizer;
 
+  /**
+   * Constructs an {@link ArtifactCacheHttpHandlerInternal}.
+   *
+   * @param cache artifact cache
+   * @param tetheringStore tethering peer metadata store
+   * @param remoteAuthenticator authenticator used when calling tethered peers
+   * @param internalCallAuthorizer authorizer restricting endpoints strictly to {@code SYSTEM}
+   */
   public ArtifactCacheHttpHandlerInternal(ArtifactCache cache, TetheringStore tetheringStore,
-      RemoteAuthenticator remoteAuthenticator) {
+      RemoteAuthenticator remoteAuthenticator, InternalCallAuthorizer internalCallAuthorizer) {
     this.cache = cache;
     this.tetheringStore = tetheringStore;
     this.remoteAuthenticator = remoteAuthenticator;
+    this.internalCallAuthorizer = internalCallAuthorizer;
   }
 
+  /**
+   * Downloads a cached artifact from a tethered peer; restricted strictly to {@code SYSTEM}.
+   */
   @GET
   @Path("peers/{peer}/namespaces/{namespace-id}/artifacts/{artifact-name}/versions/{artifact-version}/download")
   public void fetchArtifact(HttpRequest request, HttpResponder responder,
@@ -85,6 +100,7 @@ public class ArtifactCacheHttpHandlerInternal extends AbstractHttpHandler {
       @PathParam("artifact-name") String artifactName,
       @PathParam("artifact-version") String artifactVersion,
       @QueryParam("scope") @DefaultValue("user") String scope) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     ArtifactScope artifactScope = validateScope(scope);
     if (artifactScope == ArtifactScope.SYSTEM) {
       namespaceId = NamespaceId.SYSTEM.getNamespace();
@@ -108,6 +124,9 @@ public class ArtifactCacheHttpHandlerInternal extends AbstractHttpHandler {
     }
   }
 
+  /**
+   * Fetches artifact detail metadata from a tethered peer; restricted strictly to {@code SYSTEM}.
+   */
   @GET
   @Path("peers/{peer}/namespaces/{namespace-id}/artifacts/{artifact-name}/versions/{artifact-version}")
   public void getArtifactDetail(HttpRequest request, HttpResponder responder,
@@ -116,6 +135,7 @@ public class ArtifactCacheHttpHandlerInternal extends AbstractHttpHandler {
       @PathParam("artifact-name") String artifactName,
       @PathParam("artifact-version") String artifactVersion,
       @QueryParam("scope") @DefaultValue("user") String scope) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     RemoteClient remoteClient = getRemoteClient(peer);
     String url = String.format("namespaces/%s/artifacts/%s/versions/%s",
         namespace, artifactName, artifactVersion);

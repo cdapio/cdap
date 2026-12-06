@@ -32,6 +32,7 @@ import io.cdap.cdap.api.artifact.ArtifactVersionRange;
 import io.cdap.cdap.api.data.schema.Schema;
 import io.cdap.cdap.api.plugin.PluginClass;
 import io.cdap.cdap.api.plugin.Requirements;
+import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.NamespaceNotFoundException;
 import io.cdap.cdap.common.NotFoundException;
@@ -39,6 +40,9 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.LocationBodyProducer;
 import io.cdap.cdap.common.id.Id;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
+import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.internal.app.runtime.artifact.ArtifactDescriptor;
 import io.cdap.cdap.internal.app.runtime.artifact.ArtifactDetail;
 import io.cdap.cdap.internal.app.runtime.artifact.ArtifactRepository;
@@ -130,8 +134,12 @@ public class ArtifactHttpHandlerInternal extends AbstractHttpHandler {
 
   @GET
   @Path("/namespaces/{namespace-id}/artifacts")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME},
+      workerExternal = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER},
+      workerDelegation = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER})
   public void listArtifacts(HttpRequest request, HttpResponder responder,
-      @PathParam("namespace-id") String namespace) {
+      @PathParam("namespace-id") String namespace) throws Exception {
     try {
       NamespaceId namespaceId = new NamespaceId(namespace);
       List<ArtifactInfo> result = new ArrayList<>(artifactRepository.getArtifactsInfo(namespaceId));
@@ -139,6 +147,8 @@ public class ArtifactHttpHandlerInternal extends AbstractHttpHandler {
         result.addAll(artifactRepository.getArtifactsInfo(NamespaceId.SYSTEM));
       }
       responder.sendJson(HttpResponseStatus.OK, GSON.toJson(result, ARTIFACT_INFO_LIST_TYPE));
+    } catch (AccessException | NotFoundException e) {
+      throw e;
     } catch (Exception e) {
       LOG.warn("Exception reading artifact metadata for namespace {} from the store.", namespace,
           e);
@@ -149,6 +159,10 @@ public class ArtifactHttpHandlerInternal extends AbstractHttpHandler {
 
   @GET
   @Path("/namespaces/{namespace-id}/artifacts/{artifact-name}/versions/{artifact-version}/download")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME},
+      workerExternal = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER},
+      workerDelegation = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER})
   public void getArtifactBytes(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("artifact-name") String artifactName,
@@ -183,6 +197,10 @@ public class ArtifactHttpHandlerInternal extends AbstractHttpHandler {
    */
   @GET
   @Path("/namespaces/{namespace-id}/artifact-staging/{staging-id}/download")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM},
+      workerExternal = {WorkerScope.TASK_WORKER},
+      workerDelegation = {WorkerScope.TASK_WORKER})
   public void getStagedArtifactBytes(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("staging-id") String stagingId) throws Exception {
@@ -223,6 +241,10 @@ public class ArtifactHttpHandlerInternal extends AbstractHttpHandler {
 
   @GET
   @Path("/namespaces/{namespace-id}/artifacts/{artifact-name}/versions")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME},
+      workerExternal = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER},
+      workerDelegation = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER})
   public void getArtifactDetailForVersions(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespace,
       @PathParam("artifact-name") String artifactName,
@@ -250,6 +272,10 @@ public class ArtifactHttpHandlerInternal extends AbstractHttpHandler {
 
   @GET
   @Path("/namespaces/{namespace-id}/artifacts/{artifact-name}/versions/{artifact-version}")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME},
+      workerExternal = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER},
+      workerDelegation = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER})
   public void getArtifactDetail(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespace,
       @PathParam("artifact-name") String artifactName,
@@ -269,15 +295,21 @@ public class ArtifactHttpHandlerInternal extends AbstractHttpHandler {
 
   @GET
   @Path("/namespaces/{namespace-id}/artifacts/{artifact-name}/versions/{artifact-version}/location")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME},
+      workerExternal = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER},
+      workerDelegation = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER})
   public void getArtifactLocationPath(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("artifact-name") String artifactName,
-      @PathParam("artifact-version") String artifactVersion) {
+      @PathParam("artifact-version") String artifactVersion) throws Exception {
     try {
       ArtifactDetail artifactDetail = artifactRepository.getArtifact(
           Id.Artifact.from(Id.Namespace.from(namespaceId), artifactName, artifactVersion));
       responder.sendString(HttpResponseStatus.OK,
           artifactDetail.getDescriptor().getLocation().toURI().getPath());
+    } catch (AccessException | NotFoundException e) {
+      throw e;
     } catch (Exception e) {
       LOG.warn("Exception reading artifact metadata for namespace {} from the store.", namespaceId,
           e);
@@ -342,6 +374,10 @@ public class ArtifactHttpHandlerInternal extends AbstractHttpHandler {
   @GET
   @Path("/namespaces/{namespace-id}/artifacts/{artifact-name}/versions/{artifact-version}"
       + "/extensions/{plugin-type}/plugins/{plugin-name}")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME},
+      workerExternal = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER},
+      workerDelegation = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER})
   public void getArtifactPlugin(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("artifact-name") String artifactName,

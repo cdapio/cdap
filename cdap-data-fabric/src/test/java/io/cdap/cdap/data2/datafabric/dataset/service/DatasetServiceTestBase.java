@@ -237,8 +237,10 @@ public abstract class DatasetServiceTestBase {
     Impersonator impersonator = new DefaultImpersonator(cConf, null);
     DatasetAdminService datasetAdminService =
       new DatasetAdminService(dsFramework, cConf, datasetInstantiatorFactory, impersonator, defaultModules);
+    InternalCallAuthorizer internalCallAuthorizer =
+      injector.getInstance(InternalCallAuthorizer.class);
     ImmutableSet<HttpHandler> handlers =
-      ImmutableSet.<HttpHandler>of(new DatasetAdminOpHTTPHandler(datasetAdminService));
+      ImmutableSet.<HttpHandler>of(new DatasetAdminOpHTTPHandler(datasetAdminService, internalCallAuthorizer));
     CommonNettyHttpServiceFactory commonNettyHttpServiceFactory =
       injector.getInstance(CommonNettyHttpServiceFactory.class);
     DiscoveryService discoveryService = injector.getInstance(DiscoveryService.class);
@@ -285,8 +287,6 @@ public abstract class DatasetServiceTestBase {
                                                  authenticationContext,
                                                  new NoOpMetadataServiceClient());
 
-    InternalCallAuthorizer internalCallAuthorizer =
-      injector.getInstance(InternalCallAuthorizer.class);
     service = new DatasetService(cConf, SConfiguration.create(),
                                  discoveryService, discoveryServiceClient, commonNettyHttpServiceFactory,
                                  ChannelAuthenticationMode.STRICT,

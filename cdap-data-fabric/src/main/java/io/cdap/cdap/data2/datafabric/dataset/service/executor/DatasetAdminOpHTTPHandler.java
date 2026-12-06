@@ -16,7 +16,6 @@
 
 package io.cdap.cdap.data2.datafabric.dataset.service.executor;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.gson.Gson;
 import com.google.inject.Inject;
@@ -27,6 +26,9 @@ import io.cdap.cdap.api.dataset.IncompatibleUpdateException;
 import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.ConflictException;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
+import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
 import io.cdap.cdap.proto.DatasetTypeMeta;
 import io.cdap.cdap.proto.id.DatasetId;
 import io.cdap.cdap.proto.id.NamespaceId;
@@ -37,6 +39,7 @@ import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.nio.charset.StandardCharsets;
+import java.util.Objects;
 import javax.ws.rs.POST;
 import javax.ws.rs.Path;
 import javax.ws.rs.PathParam;
@@ -54,143 +57,206 @@ public class DatasetAdminOpHTTPHandler extends AbstractHttpHandler {
   private static final Gson GSON = new Gson();
 
   private final DatasetAdminService datasetAdminService;
+  private final InternalCallAuthorizer internalCallAuthorizer;
 
+  /**
+   * Constructs a {@link DatasetAdminOpHTTPHandler}.
+   *
+   * @param datasetAdminService delegate executing dataset admin operations
+   * @param internalCallAuthorizer authorizer enforcing {@code SYSTEM}-only callers
+   */
   @Inject
-  @VisibleForTesting
-  public DatasetAdminOpHTTPHandler(DatasetAdminService datasetAdminService) {
-    this.datasetAdminService = datasetAdminService;
-  }
-
-  @POST
-  @Path("/data/datasets/{name}/admin/exists")
-  public void exists(HttpRequest request, HttpResponder responder,
-      @PathParam("namespace-id") String namespaceId,
-      @PathParam("name") String instanceName) throws Exception {
-    propagateUserId(request);
-    NamespaceId namespace = new NamespaceId(namespaceId);
-    DatasetId instanceId = namespace.dataset(instanceName);
-    responder.sendJson(HttpResponseStatus.OK,
-        GSON.toJson(new DatasetAdminOpResponse(datasetAdminService.exists(instanceId), null)));
-  }
-
-  @POST
-  @Path("/data/datasets/{name}/admin/create")
-  public void create(FullHttpRequest request, HttpResponder responder,
-      @PathParam("namespace-id") String namespaceId,
-      @PathParam("name") String name) throws Exception {
-    propagateUserId(request);
-    InternalDatasetCreationParams params = GSON.fromJson(
-        request.content().toString(StandardCharsets.UTF_8),
-        InternalDatasetCreationParams.class);
-    Preconditions.checkArgument(params.getProperties() != null,
-        "Missing required 'instanceProps' parameter.");
-    Preconditions.checkArgument(params.getTypeMeta() != null,
-        "Missing required 'typeMeta' parameter.");
-
-    DatasetProperties props = params.getProperties();
-    DatasetTypeMeta typeMeta = params.getTypeMeta();
-
-    try {
-      DatasetId instanceId = new DatasetId(namespaceId, name);
-      DatasetCreationResponse response = datasetAdminService.createOrUpdate(instanceId, typeMeta,
-          props, null);
-      responder.sendJson(HttpResponseStatus.OK, GSON.toJson(response));
-    } catch (IllegalArgumentException e) {
-      throw new BadRequestException(e.getMessage());
-    }
-  }
-
-  @POST
-  @Path("/data/datasets/{name}/admin/update")
-  public void update(FullHttpRequest request, HttpResponder responder,
-      @PathParam("namespace-id") String namespaceId,
-      @PathParam("name") String name) throws Exception {
-    propagateUserId(request);
-    InternalDatasetUpdateParams params = GSON.fromJson(
-        request.content().toString(StandardCharsets.UTF_8),
-        InternalDatasetUpdateParams.class);
-    Preconditions.checkArgument(params.getProperties() != null,
-        "Missing required 'instanceProps' parameter.");
-    Preconditions.checkArgument(params.getTypeMeta() != null,
-        "Missing required 'typeMeta' parameter.");
-    Preconditions.checkArgument(params.getExistingSpec() != null,
-        "Missing required 'existingSpec' parameter.");
-
-    DatasetProperties props = params.getProperties();
-    DatasetSpecification existing = params.getExistingSpec();
-    DatasetTypeMeta typeMeta = params.getTypeMeta();
-
-    try {
-      DatasetId instanceId = new DatasetId(namespaceId, name);
-      DatasetCreationResponse response = datasetAdminService.createOrUpdate(instanceId, typeMeta,
-          props, existing);
-      responder.sendJson(HttpResponseStatus.OK, GSON.toJson(response));
-    } catch (IncompatibleUpdateException e) {
-      throw new ConflictException(e.getMessage());
-    }
-  }
-
-  @POST
-  @Path("/data/datasets/{name}/admin/drop")
-  public void drop(FullHttpRequest request, HttpResponder responder,
-      @PathParam("namespace-id") String namespaceId,
-      @PathParam("name") String instanceName) throws Exception {
-    propagateUserId(request);
-    InternalDatasetDropParams params = GSON.fromJson(
-        request.content().toString(StandardCharsets.UTF_8),
-        InternalDatasetDropParams.class);
-    Preconditions.checkArgument(params.getInstanceSpec() != null,
-        "Missing required 'instanceSpec' parameter.");
-    Preconditions.checkArgument(params.getTypeMeta() != null,
-        "Missing required 'typeMeta' parameter.");
-
-    DatasetSpecification spec = params.getInstanceSpec();
-    DatasetTypeMeta typeMeta = params.getTypeMeta();
-
-    datasetAdminService.drop(new DatasetId(namespaceId, instanceName), typeMeta, spec);
-    responder.sendJson(HttpResponseStatus.OK, GSON.toJson(spec));
-  }
-
-  @POST
-  @Path("/data/datasets/{name}/admin/truncate")
-  public void truncate(HttpRequest request, HttpResponder responder,
-      @PathParam("namespace-id") String namespaceId,
-      @PathParam("name") String instanceName) throws Exception {
-    propagateUserId(request);
-    DatasetId instanceId = new DatasetId(namespaceId, instanceName);
-    datasetAdminService.truncate(instanceId);
-    responder.sendJson(HttpResponseStatus.OK, GSON.toJson(new DatasetAdminOpResponse(null, null)));
-  }
-
-  @POST
-  @Path("/data/datasets/{name}/admin/upgrade")
-  public void upgrade(HttpRequest request, HttpResponder responder,
-      @PathParam("namespace-id") String namespaceId,
-      @PathParam("name") String instanceName) throws Exception {
-    propagateUserId(request);
-    DatasetId instanceId = new DatasetId(namespaceId, instanceName);
-    datasetAdminService.upgrade(instanceId);
-    responder.sendJson(HttpResponseStatus.OK, GSON.toJson(new DatasetAdminOpResponse(null, null)));
+  public DatasetAdminOpHTTPHandler(DatasetAdminService datasetAdminService,
+      InternalCallAuthorizer internalCallAuthorizer) {
+    this.datasetAdminService = Objects.requireNonNull(datasetAdminService, "datasetAdminService");
+    this.internalCallAuthorizer = Objects.requireNonNull(internalCallAuthorizer,
+        "internalCallAuthorizer");
   }
 
   /**
-   * Propagates the impersonated user ID from {@code X-CDAP-Impersonation-User} (or legacy
-   * {@code CDAP-UserId} during Phase 2 transition) into {@link SecurityRequestContext} only when
-   * no verified credential is already bound on the request thread. Overwriting {@code userId}
-   * while a verified {@code SYSTEM} credential is bound would leave {@link SecurityRequestContext}
-   * with a mismatched principal/token pair and fail downstream internal calls.
+   * Checks whether the specified dataset instance exists.
    */
-  private void propagateUserId(HttpRequest request) {
+  @POST
+  @Path("/data/datasets/{name}/admin/exists")
+  @EndpointAuth(tiers = {CallerTrustTier.SYSTEM})
+  public void exists(HttpRequest request, HttpResponder responder,
+      @PathParam("namespace-id") String namespaceId,
+      @PathParam("name") String instanceName) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
+    String previousUserId = propagateImpersonationUser(request);
+    try {
+      NamespaceId namespace = new NamespaceId(namespaceId);
+      DatasetId instanceId = namespace.dataset(instanceName);
+      responder.sendJson(HttpResponseStatus.OK,
+          GSON.toJson(new DatasetAdminOpResponse(datasetAdminService.exists(instanceId), null)));
+    } finally {
+      SecurityRequestContext.setUserId(previousUserId);
+    }
+  }
+
+  /**
+   * Creates a new dataset instance.
+   */
+  @POST
+  @Path("/data/datasets/{name}/admin/create")
+  @EndpointAuth(tiers = {CallerTrustTier.SYSTEM})
+  public void create(FullHttpRequest request, HttpResponder responder,
+      @PathParam("namespace-id") String namespaceId,
+      @PathParam("name") String name) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
+    String previousUserId = propagateImpersonationUser(request);
+    try {
+      InternalDatasetCreationParams params = GSON.fromJson(
+          request.content().toString(StandardCharsets.UTF_8),
+          InternalDatasetCreationParams.class);
+      Preconditions.checkArgument(params.getProperties() != null,
+          "Missing required 'instanceProps' parameter.");
+      Preconditions.checkArgument(params.getTypeMeta() != null,
+          "Missing required 'typeMeta' parameter.");
+
+      DatasetProperties props = params.getProperties();
+      DatasetTypeMeta typeMeta = params.getTypeMeta();
+
+      try {
+        DatasetId instanceId = new DatasetId(namespaceId, name);
+        DatasetCreationResponse response = datasetAdminService.createOrUpdate(instanceId, typeMeta,
+            props, null);
+        responder.sendJson(HttpResponseStatus.OK, GSON.toJson(response));
+      } catch (IllegalArgumentException e) {
+        throw new BadRequestException(e.getMessage());
+      }
+    } finally {
+      SecurityRequestContext.setUserId(previousUserId);
+    }
+  }
+
+  /**
+   * Updates an existing dataset instance.
+   */
+  @POST
+  @Path("/data/datasets/{name}/admin/update")
+  @EndpointAuth(tiers = {CallerTrustTier.SYSTEM})
+  public void update(FullHttpRequest request, HttpResponder responder,
+      @PathParam("namespace-id") String namespaceId,
+      @PathParam("name") String name) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
+    String previousUserId = propagateImpersonationUser(request);
+    try {
+      InternalDatasetUpdateParams params = GSON.fromJson(
+          request.content().toString(StandardCharsets.UTF_8),
+          InternalDatasetUpdateParams.class);
+      Preconditions.checkArgument(params.getProperties() != null,
+          "Missing required 'instanceProps' parameter.");
+      Preconditions.checkArgument(params.getTypeMeta() != null,
+          "Missing required 'typeMeta' parameter.");
+      Preconditions.checkArgument(params.getExistingSpec() != null,
+          "Missing required 'existingSpec' parameter.");
+
+      DatasetProperties props = params.getProperties();
+      DatasetSpecification existing = params.getExistingSpec();
+      DatasetTypeMeta typeMeta = params.getTypeMeta();
+
+      try {
+        DatasetId instanceId = new DatasetId(namespaceId, name);
+        DatasetCreationResponse response = datasetAdminService.createOrUpdate(instanceId, typeMeta,
+            props, existing);
+        responder.sendJson(HttpResponseStatus.OK, GSON.toJson(response));
+      } catch (IncompatibleUpdateException e) {
+        throw new ConflictException(e.getMessage());
+      }
+    } finally {
+      SecurityRequestContext.setUserId(previousUserId);
+    }
+  }
+
+  /**
+   * Drops a dataset instance.
+   */
+  @POST
+  @Path("/data/datasets/{name}/admin/drop")
+  @EndpointAuth(tiers = {CallerTrustTier.SYSTEM})
+  public void drop(FullHttpRequest request, HttpResponder responder,
+      @PathParam("namespace-id") String namespaceId,
+      @PathParam("name") String instanceName) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
+    String previousUserId = propagateImpersonationUser(request);
+    try {
+      InternalDatasetDropParams params = GSON.fromJson(
+          request.content().toString(StandardCharsets.UTF_8),
+          InternalDatasetDropParams.class);
+      Preconditions.checkArgument(params.getInstanceSpec() != null,
+          "Missing required 'instanceSpec' parameter.");
+      Preconditions.checkArgument(params.getTypeMeta() != null,
+          "Missing required 'typeMeta' parameter.");
+
+      DatasetSpecification spec = params.getInstanceSpec();
+      DatasetTypeMeta typeMeta = params.getTypeMeta();
+
+      datasetAdminService.drop(new DatasetId(namespaceId, instanceName), typeMeta, spec);
+      responder.sendJson(HttpResponseStatus.OK, GSON.toJson(spec));
+    } finally {
+      SecurityRequestContext.setUserId(previousUserId);
+    }
+  }
+
+  /**
+   * Truncates a dataset instance.
+   */
+  @POST
+  @Path("/data/datasets/{name}/admin/truncate")
+  @EndpointAuth(tiers = {CallerTrustTier.SYSTEM})
+  public void truncate(HttpRequest request, HttpResponder responder,
+      @PathParam("namespace-id") String namespaceId,
+      @PathParam("name") String instanceName) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
+    String previousUserId = propagateImpersonationUser(request);
+    try {
+      DatasetId instanceId = new DatasetId(namespaceId, instanceName);
+      datasetAdminService.truncate(instanceId);
+      responder.sendJson(HttpResponseStatus.OK, GSON.toJson(new DatasetAdminOpResponse(null, null)));
+    } finally {
+      SecurityRequestContext.setUserId(previousUserId);
+    }
+  }
+
+  /**
+   * Upgrades a dataset instance.
+   */
+  @POST
+  @Path("/data/datasets/{name}/admin/upgrade")
+  @EndpointAuth(tiers = {CallerTrustTier.SYSTEM})
+  public void upgrade(HttpRequest request, HttpResponder responder,
+      @PathParam("namespace-id") String namespaceId,
+      @PathParam("name") String instanceName) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
+    String previousUserId = propagateImpersonationUser(request);
+    try {
+      DatasetId instanceId = new DatasetId(namespaceId, instanceName);
+      datasetAdminService.upgrade(instanceId);
+      responder.sendJson(HttpResponseStatus.OK, GSON.toJson(new DatasetAdminOpResponse(null, null)));
+    } finally {
+      SecurityRequestContext.setUserId(previousUserId);
+    }
+  }
+
+  /**
+   * Propagates the impersonated user ID strictly from {@code X-CDAP-Impersonation-User} into
+   * {@link SecurityRequestContext} for an already-authorized {@code SYSTEM} request only when no
+   * verified credential is already bound on the request thread (overwriting {@code userId} while a
+   * verified {@code SYSTEM} credential is bound would create a principal/token mismatch on
+   * downstream internal calls). Returns the prior value so callers can restore it in a
+   * {@code finally} block.
+   */
+  private String propagateImpersonationUser(HttpRequest request) {
+    String previousUserId = SecurityRequestContext.getUserId();
     if (SecurityRequestContext.getUserCredential() != null) {
-      return;
+      return previousUserId;
     }
-    String userId = request.headers().get(Constants.Security.Headers.IMPERSONATION_USER);
-    if (userId == null || userId.isEmpty()) {
-      userId = request.headers().get(Constants.Security.Headers.USER_ID);
+    String impersonationUser = request.headers().get(Constants.Security.Headers.IMPERSONATION_USER);
+    if (impersonationUser != null && !impersonationUser.isEmpty()) {
+      LOG.debug("Propagating impersonation userId as {}", impersonationUser);
+      SecurityRequestContext.setUserId(impersonationUser);
     }
-    if (userId != null && !userId.isEmpty()) {
-      LOG.debug("Propagating userId as {}", userId);
-      SecurityRequestContext.setUserId(userId);
-    }
+    return previousUserId;
   }
 }

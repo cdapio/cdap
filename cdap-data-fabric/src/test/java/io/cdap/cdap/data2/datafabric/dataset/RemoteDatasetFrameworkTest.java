@@ -184,8 +184,10 @@ public class RemoteDatasetFrameworkTest extends AbstractDatasetFrameworkTest {
 
     DatasetAdminService datasetAdminService =
       new DatasetAdminService(framework, cConf, datasetInstantiatorFactory, impersonator, systemModules);
+    InternalCallAuthorizer internalCallAuthorizer =
+      injector.getInstance(InternalCallAuthorizer.class);
     ImmutableSet<HttpHandler> handlers =
-      ImmutableSet.of(new DatasetAdminOpHTTPHandler(datasetAdminService));
+      ImmutableSet.of(new DatasetAdminOpHTTPHandler(datasetAdminService, internalCallAuthorizer));
     opExecutorService = new DatasetOpExecutorService(cConf, SConfiguration.create(),
                                                      discoveryService, commonNettyHttpServiceFactory,
                                                      ChannelAuthenticationMode.STRICT,
@@ -193,8 +195,6 @@ public class RemoteDatasetFrameworkTest extends AbstractDatasetFrameworkTest {
     opExecutorService.startAsync().awaitRunning();
 
     AccessEnforcer accessEnforcer = injector.getInstance(AccessEnforcer.class);
-    InternalCallAuthorizer internalCallAuthorizer =
-      injector.getInstance(InternalCallAuthorizer.class);
 
     DatasetTypeManager typeManager = new DatasetTypeManager(locationFactory, impersonator, transactionRunner);
     DatasetInstanceManager instanceManager = new DatasetInstanceManager(transactionRunner);
@@ -217,8 +217,7 @@ public class RemoteDatasetFrameworkTest extends AbstractDatasetFrameworkTest {
                                  discoveryService, discoveryServiceClient, commonNettyHttpServiceFactory,
                                  ChannelAuthenticationMode.STRICT,
                                  new HashSet<>(),
-                                 typeService, instanceService,
-                                 internalCallAuthorizer, accessEnforcer);
+                                 typeService, instanceService, internalCallAuthorizer, accessEnforcer);
     // Start dataset service, wait for it to be discoverable
     service.startAsync().awaitRunning();
     EndpointStrategy endpointStrategy = new RandomEndpointStrategy(
