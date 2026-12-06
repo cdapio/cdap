@@ -18,8 +18,10 @@ package io.cdap.cdap.messaging.client;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.inject.Inject;
+import com.google.inject.name.Named;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.messaging.spi.MessagingService;
 import org.slf4j.Logger;
@@ -32,7 +34,25 @@ public class DefaultClientMessagingService extends AbstractClientMessagingServic
 
   private static final Logger LOG = LoggerFactory.getLogger(DefaultClientMessagingService.class);
 
+  /**
+   * Creates a {@link DefaultClientMessagingService} authenticated with the service-scoped
+   * internal authenticator (system, worker-role, or runtime depending on the host process).
+   */
   @Inject
+  public DefaultClientMessagingService(CConfiguration cConf,
+      RemoteClientFactory remoteClientFactory,
+      @Named(Constants.Security.Authentication.SERVICE_INTERNAL_AUTHENTICATOR)
+      InternalAuthenticator serviceInternalAuthenticator) {
+    super(remoteClientFactory.createRemoteClient(Constants.Service.MESSAGING_SERVICE,
+            HTTP_REQUEST_CONFIG, "/v1/namespaces/", serviceInternalAuthenticator),
+        cConf.getBoolean(Constants.MessagingSystem.HTTP_COMPRESS_PAYLOAD));
+    LOG.info("DefaultClientMessagingService initialised.");
+  }
+
+  /**
+   * Creates a {@link DefaultClientMessagingService} using the authenticator already configured on
+   * the provided {@link RemoteClientFactory}.
+   */
   public DefaultClientMessagingService(CConfiguration cConf,
       RemoteClientFactory remoteClientFactory) {
     super(remoteClientFactory.createRemoteClient(Constants.Service.MESSAGING_SERVICE,

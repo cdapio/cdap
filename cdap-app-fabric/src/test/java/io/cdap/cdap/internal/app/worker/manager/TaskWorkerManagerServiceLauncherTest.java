@@ -31,6 +31,8 @@ import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.internal.app.runtime.ProgramOptionConstants;
 import io.cdap.cdap.master.spi.twill.ExtendedTwillPreparer;
+import io.cdap.cdap.master.spi.twill.SecretDisk;
+import io.cdap.cdap.master.spi.twill.SecureTwillPreparer;
 import io.cdap.cdap.proto.id.NamespaceId;
 import java.io.File;
 import java.net.URI;
@@ -277,6 +279,30 @@ public class TaskWorkerManagerServiceLauncherTest {
     CConfiguration launchedCConf = CConfiguration.create(new File(cConfFileUri));
 
     Assert.assertNull(launchedCConf.get(Constants.Security.SSL.INTERNAL_CERT_PATH));
+  }
+
+  /**
+   * The manager runs trusted routing code and mounts the master secret disk for internal token
+   * signing (remote log shipping) and front-door {@code TASK_DISPATCH} token validation.
+   */
+  @Test
+  public void testLaunchMountsMasterSecretDisk() {
+    cConf.set(Constants.Twill.Security.MASTER_SECRET_DISK_NAME, "cdap-security");
+    cConf.set(Constants.Twill.Security.MASTER_SECRET_DISK_PATH, "/etc/cdap/security");
+    SecureTwillPreparer preparer = mockPreparer(SecureTwillPreparer.class);
+    TwillController controller = mock(TwillController.class);
+    when(preparer.start(anyLong(), any(TimeUnit.class))).thenReturn(controller);
+    when(twillRunner.prepare(any(TwillApplication.class))).thenReturn(preparer);
+
+    new TaskWorkerManagerServiceLauncher(cConf, new Configuration(), twillRunner).run();
+
+    ArgumentCaptor<SecretDisk> secretDiskCaptor = ArgumentCaptor.forClass(SecretDisk.class);
+    InOrder inOrder = Mockito.inOrder(preparer);
+    inOrder.verify(preparer).withSecretDisk(
+        eq(TaskWorkerManagerTwillRunnable.class.getSimpleName()), secretDiskCaptor.capture());
+    inOrder.verify(preparer).start(anyLong(), any(TimeUnit.class));
+    Assert.assertEquals("cdap-security", secretDiskCaptor.getValue().getName());
+    Assert.assertEquals("/etc/cdap/security", secretDiskCaptor.getValue().getPath());
   }
 
   /**

@@ -19,6 +19,7 @@ package io.cdap.cdap.data2.datafabric.dataset.service.executor;
 import com.google.common.base.Charsets;
 import com.google.gson.Gson;
 import com.google.inject.Inject;
+import com.google.inject.name.Named;
 import io.cdap.cdap.api.common.Bytes;
 import io.cdap.cdap.api.dataset.DatasetProperties;
 import io.cdap.cdap.api.dataset.DatasetSpecification;
@@ -26,6 +27,7 @@ import io.cdap.cdap.common.ConflictException;
 import io.cdap.cdap.common.HandlerException;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
+import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.proto.DatasetTypeMeta;
@@ -54,7 +56,27 @@ public class RemoteDatasetOpExecutor implements DatasetOpExecutor {
   private final RemoteClient remoteClient;
   private final AuthenticationContext authenticationContext;
 
+  /**
+   * Creates a {@link RemoteDatasetOpExecutor} authenticating outbound admin RPCs with the
+   * service-scoped internal authenticator (system in master services, worker-role in preview
+   * runners).
+   */
   @Inject
+  public RemoteDatasetOpExecutor(AuthenticationContext authenticationContext,
+      RemoteClientFactory remoteClientFactory,
+      @Named(Constants.Security.Authentication.SERVICE_INTERNAL_AUTHENTICATOR)
+      InternalAuthenticator serviceInternalAuthenticator) {
+    this.authenticationContext = authenticationContext;
+    this.remoteClient = remoteClientFactory.createRemoteClient(
+        Constants.Service.DATASET_EXECUTOR,
+        new DefaultHttpRequestConfig(false), Constants.Gateway.API_VERSION_3,
+        serviceInternalAuthenticator);
+  }
+
+  /**
+   * Creates a {@link RemoteDatasetOpExecutor} using the default authenticator on the given
+   * {@link RemoteClientFactory}.
+   */
   public RemoteDatasetOpExecutor(AuthenticationContext authenticationContext,
       RemoteClientFactory remoteClientFactory) {
     this.authenticationContext = authenticationContext;
@@ -123,7 +145,7 @@ public class RemoteDatasetOpExecutor implements DatasetOpExecutor {
       }
       String userId = authenticationContext.getPrincipal().getName();
       if (userId != null) {
-        builder.addHeader(Constants.Security.Headers.USER_ID, userId);
+        builder.addHeader(Constants.Security.Headers.IMPERSONATION_USER, userId);
       }
       HttpResponse httpResponse = remoteClient.execute(builder.build());
       LOG.trace("executed POST on {} with body {}: {}", path, body, httpResponse.getResponseCode());

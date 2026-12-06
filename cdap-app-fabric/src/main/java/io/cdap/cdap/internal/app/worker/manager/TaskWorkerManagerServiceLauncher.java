@@ -24,6 +24,8 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.utils.DirUtils;
 import io.cdap.cdap.internal.app.runtime.ProgramOptionConstants;
 import io.cdap.cdap.master.spi.twill.ExtendedTwillPreparer;
+import io.cdap.cdap.master.spi.twill.SecretDisk;
+import io.cdap.cdap.master.spi.twill.SecureTwillPreparer;
 import io.cdap.cdap.proto.id.NamespaceId;
 import java.io.File;
 import java.io.IOException;
@@ -137,8 +139,8 @@ public class TaskWorkerManagerServiceLauncher extends AbstractScheduledService {
 
         Path runDir = Files.createTempDirectory(tmpDir, "task.worker.manager.launcher");
         try {
-          // Unset the internal certificate path since the certificate is stored in cdap-security,
-          // which is not mounted into the manager.
+          // Unset the internal certificate path since the manager does not localize sConf.xml
+          // for the keystore password and instead uses an in-memory self-signed certificate.
           CConfiguration cConfCopy = CConfiguration.copy(cConf);
           cConfCopy.unset(Constants.Security.SSL.INTERNAL_CERT_PATH);
 
@@ -184,7 +186,19 @@ public class TaskWorkerManagerServiceLauncher extends AbstractScheduledService {
           }
 
           // No SecurityContext: the manager runs under the system service account so it can
-          // watch per-worker discovery endpoints.
+          // watch per-worker discovery endpoints. Mount the master secret disk because the manager
+          // runs only trusted routing code and needs the internal signing key for remote log
+          // shipping and front-door TASK_DISPATCH token validation.
+          if (twillPreparer instanceof SecureTwillPreparer) {
+            String secretName = cConf.getTrimmed(Constants.Twill.Security.MASTER_SECRET_DISK_NAME);
+            String secretPath = cConf.getTrimmed(Constants.Twill.Security.MASTER_SECRET_DISK_PATH);
+            if (secretName != null && !secretName.isEmpty()
+                && secretPath != null && !secretPath.isEmpty()) {
+              twillPreparer = ((SecureTwillPreparer) twillPreparer).withSecretDisk(
+                  TaskWorkerManagerTwillRunnable.class.getSimpleName(),
+                  new SecretDisk(secretName, secretPath));
+            }
+          }
 
           twillPreparer.setJVMOptions(TaskWorkerManagerTwillRunnable.class.getSimpleName(),
               cConf.get(Constants.TaskWorkerManager.CONTAINER_JVM_OPTS));

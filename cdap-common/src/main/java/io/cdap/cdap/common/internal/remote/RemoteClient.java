@@ -397,18 +397,22 @@ public class RemoteClient {
   }
 
   /**
-   * Builds outbound request headers, enforcing single-valued replacement for authentication
-   * headers and stripping {@code X-CDAP-Runtime-Token} when targeting non-system user program
-   * services.
+   * Builds outbound request headers, rejecting caller-supplied identity headers, enforcing
+   * single-valued replacement for authentication headers, and stripping
+   * {@code X-CDAP-Runtime-Token} when targeting non-system user program services.
    */
   private Multimap<String, String> setHeader(HttpRequest request,
       InternalAuthenticator authenticator) throws IOException {
     Multimap<String, String> headers = request.getHeaders();
     headers = headers == null ? HashMultimap.create() : HashMultimap.create(headers);
 
+    if (containsHeaderCaseInsensitive(headers, Constants.Security.Headers.USER_ID)
+        || containsHeaderCaseInsensitive(headers, Constants.Security.Headers.RUNTIME_TOKEN)) {
+      throw new IllegalArgumentException(
+          "Callers must not manually attach CDAP identity headers; configure InternalAuthenticator");
+    }
+
     boolean stripUserServiceCredentials = isUserProgramService(targetServiceName);
-    boolean callerSuppliedUserId =
-        containsHeaderCaseInsensitive(headers, Constants.Security.Headers.USER_ID);
     // Add Authorization header only for non-user-program services
     if (!stripUserServiceCredentials && remoteAuthenticator != null
         && !containsHeaderCaseInsensitive(headers, HttpHeaders.AUTHORIZATION)) {
@@ -423,9 +427,6 @@ public class RemoteClient {
     Multimap<String, String> finalHeaders = headers;
     authenticator.applyInternalAuthenticationHeaders((name, value) -> {
       if (stripUserServiceCredentials && isSensitiveCredentialHeader(name)) {
-        return;
-      }
-      if (callerSuppliedUserId && Constants.Security.Headers.USER_ID.equalsIgnoreCase(name)) {
         return;
       }
       removeHeaderCaseInsensitive(finalHeaders, name);

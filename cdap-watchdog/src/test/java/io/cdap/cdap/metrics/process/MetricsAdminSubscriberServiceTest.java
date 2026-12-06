@@ -33,6 +33,7 @@ import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.guice.NoOpAuditLogModule;
+import io.cdap.cdap.common.guice.RemoteAuthenticatorModules;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.utils.Tasks;
 import io.cdap.cdap.data.runtime.SystemDatasetRuntimeModule;
@@ -85,6 +86,7 @@ public class MetricsAdminSubscriberServiceTest {
       new ConfigModule(cConf),
       new IOModule(),
       new InMemoryDiscoveryModule(),
+      RemoteAuthenticatorModules.getNoOpModule(),
       new AuthenticationContextModules().getNoOpModule(),
       new AuthorizationEnforcementModule().getNoOpModules(),
       new MessagingServerRuntimeModule().getStandaloneModules(),

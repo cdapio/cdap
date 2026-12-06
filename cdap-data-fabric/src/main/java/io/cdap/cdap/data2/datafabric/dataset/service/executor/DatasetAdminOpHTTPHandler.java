@@ -173,10 +173,16 @@ public class DatasetAdminOpHTTPHandler extends AbstractHttpHandler {
     responder.sendJson(HttpResponseStatus.OK, GSON.toJson(new DatasetAdminOpResponse(null, null)));
   }
 
-  // propagate user id from the HTTP Request in the current thread
+  /**
+   * Propagates the impersonated user ID from {@code X-CDAP-Impersonation-User} (or legacy
+   * {@code CDAP-UserId} during Phase 2 transition) into {@link SecurityRequestContext}.
+   */
   private void propagateUserId(HttpRequest request) {
-    String userId = request.headers().get(Constants.Security.Headers.USER_ID);
-    if (userId != null) {
+    String userId = request.headers().get(Constants.Security.Headers.IMPERSONATION_USER);
+    if (userId == null || userId.isEmpty()) {
+      userId = request.headers().get(Constants.Security.Headers.USER_ID);
+    }
+    if (userId != null && !userId.isEmpty()) {
       LOG.debug("Propagating userId as {}", userId);
       SecurityRequestContext.setUserId(userId);
     }
