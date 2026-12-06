@@ -20,6 +20,8 @@ import com.google.inject.PrivateModule;
 import com.google.inject.Scopes;
 import com.google.inject.name.Names;
 import io.cdap.cdap.common.encryption.AeadCipher;
+import io.cdap.cdap.common.encryption.AeadCredentialCipherService;
+import io.cdap.cdap.common.encryption.CredentialCipherService;
 
 /**
  * Guice module for encryption bindings for user credential encryption.
@@ -35,6 +37,8 @@ public class UserCredentialAeadEncryptionModule extends PrivateModule {
     bind(AeadCipher.class)
         .annotatedWith(Names.named(USER_CREDENTIAL_ENCRYPTION))
         .toProvider(UserCredentialAeadCipherProvider.class).in(Scopes.SINGLETON);
+    bind(CredentialCipherService.class).to(AeadCredentialCipherService.class).in(Scopes.SINGLETON);
     expose(AeadCipher.class).annotatedWith(Names.named(USER_CREDENTIAL_ENCRYPTION));
+    expose(CredentialCipherService.class);
   }
 }
