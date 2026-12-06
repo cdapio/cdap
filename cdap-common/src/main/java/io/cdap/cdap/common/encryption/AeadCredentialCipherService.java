@@ -48,12 +48,9 @@ public final class AeadCredentialCipherService implements CredentialCipherServic
   private static final String LAYER1_AD_PREFIX = "v1|user-cred|";
   private static final String LAYER2_AD_PREFIX = "v1|worker-wrap|";
   private static final int WORKER_PAYLOAD_VERSION = 1;
-  private static final byte[] SELF_TEST_PLAINTEXT =
-      "cdap-credential-cipher-self-test".getBytes(StandardCharsets.UTF_8);
-  private static final byte[] SELF_TEST_AD_VALID =
-      "v1|self-test|valid".getBytes(StandardCharsets.UTF_8);
-  private static final byte[] SELF_TEST_AD_WRONG =
-      "v1|self-test|wrong".getBytes(StandardCharsets.UTF_8);
+  private static final String SELF_TEST_PLAINTEXT = "cdap-credential-cipher-self-test";
+  private static final String SELF_TEST_AD_VALID = "v1|self-test|valid";
+  private static final String SELF_TEST_AD_WRONG = "v1|self-test|wrong";
   private static final Gson GSON = new Gson();
 
   private final AeadCipher cipher;
@@ -98,18 +95,22 @@ public final class AeadCredentialCipherService implements CredentialCipherServic
       throw new CipherOperationException(
           "User credential AEAD encryption is not enabled; configure a non-NONE AEAD cipher");
     }
-    byte[] ciphertext = cipher.encrypt(SELF_TEST_PLAINTEXT, SELF_TEST_AD_VALID);
-    if (ciphertext == null || Arrays.equals(SELF_TEST_PLAINTEXT, ciphertext)) {
+    byte[] ciphertext = cipher.encrypt(
+        SELF_TEST_PLAINTEXT.getBytes(StandardCharsets.UTF_8),
+        SELF_TEST_AD_VALID.getBytes(StandardCharsets.UTF_8));
+    if (ciphertext == null
+        || Arrays.equals(SELF_TEST_PLAINTEXT.getBytes(StandardCharsets.UTF_8), ciphertext)) {
       throw new CipherOperationException(
           "AEAD cipher self-test failed: ciphertext matches plaintext (non-encrypting cipher)");
     }
-    byte[] roundTrip = cipher.decrypt(ciphertext, SELF_TEST_AD_VALID);
-    if (!Arrays.equals(SELF_TEST_PLAINTEXT, roundTrip)) {
+    byte[] roundTrip = cipher.decrypt(
+        ciphertext, SELF_TEST_AD_VALID.getBytes(StandardCharsets.UTF_8));
+    if (!Arrays.equals(SELF_TEST_PLAINTEXT.getBytes(StandardCharsets.UTF_8), roundTrip)) {
       throw new CipherOperationException(
           "AEAD cipher self-test failed: decrypted plaintext mismatch");
     }
     try {
-      cipher.decrypt(ciphertext, SELF_TEST_AD_WRONG);
+      cipher.decrypt(ciphertext, SELF_TEST_AD_WRONG.getBytes(StandardCharsets.UTF_8));
     } catch (CipherException expected) {
       return;
     }
@@ -246,8 +247,11 @@ public final class AeadCredentialCipherService implements CredentialCipherServic
   }
 
   /**
-   * Evaluates the single unified rule for whether user credential encryption is active across both
-   * {@link SConfiguration} and {@link CConfiguration}.
+   * Returns {@code true} if user credential encryption is enabled by either the legacy
+   * {@link SConfiguration} flag ({@link Authentication#USER_CREDENTIAL_ENCRYPTION_ENABLED}, which
+   * takes precedence in {@code UserCredentialAeadCipherProvider} regardless of the
+   * {@link CConfiguration} cipher name) or a non-{@code NONE} cipher configured in
+   * {@link CConfiguration} ({@link Encryption#USER_CREDENTIAL_ENCRYPTION_CIPHER_NAME}).
    */
   private static boolean resolveEncryptionEnabled(CConfiguration cConf, SConfiguration sConf) {
     if (sConf.getBoolean(Authentication.USER_CREDENTIAL_ENCRYPTION_ENABLED, false)) {

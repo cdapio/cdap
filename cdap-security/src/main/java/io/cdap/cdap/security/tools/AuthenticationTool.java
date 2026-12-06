@@ -17,26 +17,23 @@
 package io.cdap.cdap.security.tools;
 
 import com.google.inject.Guice;
-import com.google.inject.Injector;
-import com.google.inject.Key;
-import com.google.inject.TypeLiteral;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
-import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
-import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.io.Codec;
-import io.cdap.cdap.security.auth.FileBasedKeyManager;
 import io.cdap.cdap.security.auth.KeyIdentifier;
 import io.cdap.cdap.security.auth.KeyIdentifierCodec;
-import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
-import java.io.File;
 import java.io.IOException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.NoSuchAlgorithmException;
-import java.util.Random;
+import java.security.SecureRandom;
+import java.util.Objects;
+import javax.crypto.KeyGenerator;
 import org.apache.commons.cli.BasicParser;
 import org.apache.commons.cli.CommandLine;
 import org.apache.commons.cli.CommandLineParser;
@@ -49,6 +46,9 @@ import org.apache.commons.cli.ParseException;
  * A command line tool for authentication.
  */
 public class AuthenticationTool {
+
+  private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+  private static final String OWNER_READ_WRITE_PERMS = "rw-------";
 
   public static void main(String[] args)
       throws ParseException, NoSuchAlgorithmException, IOException {
@@ -72,29 +72,9 @@ public class AuthenticationTool {
         return;
       }
 
-      File keyFile = new File(file);
-
-      CConfiguration cConf = CConfiguration.create();
-      cConf.set(Constants.Security.CFG_FILE_BASED_KEYFILE_PATH, keyFile.getAbsolutePath());
-      cConf.unset(Constants.Zookeeper.QUORUM);
-
-      Injector injector = Guice.createInjector(
-          new ConfigModule(cConf),
-          new IOModule(),
-          new InMemoryDiscoveryModule(),
-          CoreSecurityRuntimeModule.getDistributedModule(cConf));
-
-      Codec<KeyIdentifier> codec = injector.getInstance(
-          Key.get(new TypeLiteral<Codec<KeyIdentifier>>() {
-          }));
-      FileBasedKeyManager keyManager = new FileBasedKeyManager(
-          injector.getInstance(CConfiguration.class),
-          injector.getInstance(KeyIdentifierCodec.class));
-
-      KeyIdentifier keyIdentifier = keyManager.generateKey(keyManager.createKeyGenerator(),
-          new Random().nextInt(Integer.MAX_VALUE));
+      Path keyFile = Paths.get(file);
       try {
-        Files.write(keyFile.toPath(), codec.encode(keyIdentifier), StandardOpenOption.CREATE_NEW);
+        new AuthenticationTool().generateKeyFile(CConfiguration.create(), keyFile);
       } catch (FileAlreadyExistsException e) {
         System.err.println(
             "File " + keyFile + " already exists. Please specify a different file path.");
@@ -103,6 +83,46 @@ public class AuthenticationTool {
     }
 
     printUsage(options);
+  }
+
+  /**
+   * Generates a new secret key using the digest algorithm and key length configured in
+   * {@code cConf} and writes the encoded {@link KeyIdentifier} to {@code keyFile} using
+   * {@link StandardOpenOption#CREATE_NEW}. Creates missing parent directories if needed.
+   *
+   * @param cConf cluster configuration providing token digest algorithm and key length
+   * @param keyFile destination path for the new key file
+   * @return the generated {@link KeyIdentifier}
+   * @throws IOException if the key file already exists or cannot be written
+   * @throws NoSuchAlgorithmException if the configured digest algorithm is unavailable
+   */
+  public KeyIdentifier generateKeyFile(CConfiguration cConf, Path keyFile)
+      throws IOException, NoSuchAlgorithmException {
+    Objects.requireNonNull(cConf, "cConf");
+    Objects.requireNonNull(keyFile, "keyFile");
+
+    String keyAlgo = cConf.getTrimmed(Constants.Security.TOKEN_DIGEST_ALGO);
+    int keyLength = cConf.getInt(Constants.Security.TOKEN_DIGEST_KEY_LENGTH);
+    KeyGenerator keyGenerator = KeyGenerator.getInstance(keyAlgo);
+    keyGenerator.init(keyLength);
+    KeyIdentifier keyIdentifier = new KeyIdentifier(
+        keyGenerator.generateKey(), SECURE_RANDOM.nextInt(Integer.MAX_VALUE), Long.MAX_VALUE);
+
+    Codec<KeyIdentifier> codec = Guice.createInjector(new IOModule())
+        .getInstance(KeyIdentifierCodec.class);
+    Path parent = keyFile.toAbsolutePath().getParent();
+    if (parent != null) {
+      Files.createDirectories(parent);
+    }
+    byte[] encodedKey = codec.encode(keyIdentifier);
+    if (keyFile.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+      Files.createFile(keyFile, PosixFilePermissions.asFileAttribute(
+          PosixFilePermissions.fromString(OWNER_READ_WRITE_PERMS)));
+      Files.write(keyFile, encodedKey, StandardOpenOption.WRITE);
+    } else {
+      Files.write(keyFile, encodedKey, StandardOpenOption.CREATE_NEW);
+    }
+    return keyIdentifier;
   }
 
   private static void printUsage(Options options) {

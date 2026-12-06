@@ -44,6 +44,7 @@ import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationTestContext;
 import io.cdap.cdap.security.guice.FileBasedCoreSecurityModule;
 import io.cdap.cdap.security.spi.authorization.NoOpAccessController;
+import io.cdap.cdap.security.tools.AuthenticationTool;
 import io.cdap.common.http.HttpRequest;
 import io.cdap.common.http.HttpRequests;
 import io.cdap.common.http.HttpResponse;
@@ -93,13 +94,14 @@ public class SystemWorkerServiceTest extends AppFabricTestBase {
   }
 
   @Before
-  public void beforeTest() throws IOException {
+  public void beforeTest() throws Exception {
     File keyDir = TEMP_FOLDER.newFolder();
     File keyFile = new File(keyDir, "key");
 
     CConfiguration cConf = createCconf();
     cConf.set(Constants.Security.CFG_FILE_BASED_KEYFILE_PATH,
         keyFile.getAbsolutePath());
+    new AuthenticationTool().generateKeyFile(cConf, keyFile.toPath());
 
     Injector injector = Guice.createInjector(new IOModule(),
         new ConfigModule(cConf), new FileBasedCoreSecurityModule(),

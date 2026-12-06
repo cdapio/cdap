@@ -20,12 +20,13 @@ import com.google.inject.Inject;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.io.Codec;
-import io.cdap.cdap.common.utils.DirUtils;
+import io.cdap.cdap.common.logging.LogSamplers;
+import io.cdap.cdap.common.logging.Loggers;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.StandardOpenOption;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -34,60 +35,36 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Maintains secret keys used to sign and validate authentication tokens. Writes and loads a
- * serialized secret key from file.
+ * Maintains secret keys used to sign and validate authentication tokens by loading and watching a
+ * pre-provisioned serialized secret key file. Fails closed if the key file does not exist.
  */
 public class FileBasedKeyManager extends MapBackedKeyManager {
 
   private static final Logger LOG = LoggerFactory.getLogger(FileBasedKeyManager.class);
+  private static final Logger OUTAGE_LOG =
+      Loggers.sampling(LOG, LogSamplers.limitRate(TimeUnit.MINUTES.toMillis(1)));
   private static final long KEY_FILE_POLL_INTERVAL_MILLIS = TimeUnit.SECONDS.toMillis(5);
 
   private final Path keyFile;
   private final Codec<KeyIdentifier> keyIdentifierCodec;
-  private final boolean mustExist;
   private ScheduledExecutorService scheduler;
   private long keyFileLastModified;
 
   /**
-   * Create a new FileBasedKeyManager instance that persists or loads keys from a local file.
+   * Creates a new {@link FileBasedKeyManager} that loads keys from the configured key file.
    *
    * @param conf cluster configuration
-   * @param keyIdentifierCodec codec for serializing and deserializing {@link KeyIdentifier}
+   * @param keyIdentifierCodec codec for deserializing {@link KeyIdentifier}
    */
   @Inject
   public FileBasedKeyManager(CConfiguration conf, Codec<KeyIdentifier> keyIdentifierCodec) {
-    this(conf, keyIdentifierCodec,
-        conf.getBoolean(Constants.Security.CFG_FILE_BASED_KEYFILE_MUST_EXIST, false));
-  }
-
-  /**
-   * Creates a new {@link FileBasedKeyManager} with explicit control over whether the key file must
-   * already exist at startup.
-   *
-   * @param conf cluster configuration
-   * @param keyIdentifierCodec codec for {@link KeyIdentifier}
-   * @param mustExist when {@code true}, fail startup instead of generating a new local key if the
-   *     file is absent
-   */
-  public FileBasedKeyManager(CConfiguration conf, Codec<KeyIdentifier> keyIdentifierCodec,
-      boolean mustExist) {
     super(conf);
     this.keyFile = Paths.get(conf.get(Constants.Security.CFG_FILE_BASED_KEYFILE_PATH));
     this.keyIdentifierCodec = keyIdentifierCodec;
-    this.mustExist = mustExist;
   }
 
   @Override
   public void doInit() throws IOException {
-    if (mustExist && !Files.exists(keyFile)) {
-      throw new IOException("Required security key file does not exist: " + keyFile);
-    }
-    // Create directory for keyfile if it doesn't exist already and creation is permitted.
-    if (!mustExist && !DirUtils.mkdirs(keyFile.toFile().getParentFile())) {
-      throw new IOException(
-          "Failed to create directory " + keyFile.getParent() + " for key file storage.");
-    }
-
     reloadKeyFile();
 
     scheduler = Executors.newSingleThreadScheduledExecutor(
@@ -105,26 +82,19 @@ public class FileBasedKeyManager extends MapBackedKeyManager {
   }
 
   /**
-   * Reloads the key from the configured key file, or generates one when {@code mustExist} is false.
+   * Reloads the secret key from the configured key file, failing if the file does not exist.
    */
   private void reloadKeyFile() throws IOException {
-    if (Files.exists(keyFile)) {
-      keyFileLastModified = Files.getLastModifiedTime(keyFile).toMillis();
+    try {
+      long lastModified = Files.getLastModifiedTime(keyFile).toMillis();
       KeyIdentifier key = keyIdentifierCodec.decode(Files.readAllBytes(keyFile));
-      this.currentKey = key;
       allKeys.put(key.getKeyId(), key);
+      this.currentKey = key;
+      this.keyFileLastModified = lastModified;
 
       LOG.debug("Key {} read from file {}", key.getKeyId(), keyFile);
-    } else if (mustExist) {
-      throw new IOException("Required security key file is missing: " + keyFile);
-    } else {
-      // Create a new key and write to the file.
-      KeyIdentifier key = generateKey();
-      Files.write(keyFile, keyIdentifierCodec.encode(key), StandardOpenOption.CREATE_NEW);
-      // On creating new key, we leave the last modified time to 0. This will trigger
-      // and extra reload key call when the file poller thread see the newer timestamp.
-
-      LOG.debug("Generated key {} and written to file {}", key.getKeyId(), keyFile);
+    } catch (NoSuchFileException e) {
+      throw new IOException("Required security key file does not exist: " + keyFile, e);
     }
   }
 
@@ -134,12 +104,14 @@ public class FileBasedKeyManager extends MapBackedKeyManager {
    */
   private void checkKeyFileChange() {
     try {
-      if (!Files.exists(keyFile) || keyFileLastModified != Files.getLastModifiedTime(keyFile)
-          .toMillis()) {
+      if (keyFileLastModified != Files.getLastModifiedTime(keyFile).toMillis()) {
         reloadKeyFile();
       }
+    } catch (NoSuchFileException e) {
+      OUTAGE_LOG.warn("Security key file {} is missing; retaining existing keys and will retry",
+          keyFile);
     } catch (Exception e) {
-      LOG.warn("Failed to check and reload key file. Will be retried", e);
+      OUTAGE_LOG.warn("Failed to check and reload key file. Will be retried", e);
     }
   }
 }

@@ -21,6 +21,7 @@ import io.cdap.cdap.common.conf.Configuration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.internal.app.runtime.distributed.MockMasterEnvironment;
 import io.cdap.cdap.master.environment.MasterEnvironments;
+import io.cdap.cdap.security.tools.AuthenticationTool;
 import java.io.File;
 import java.io.FileOutputStream;
 import org.junit.Assert;
@@ -52,6 +53,7 @@ public class ArtifactLocalizerTwillRunnableTest {
     cConf.setBoolean(Constants.Security.SSL.INTERNAL_ENABLED, false);
     cConf.set(Constants.CFG_LOCAL_DATA_DIR, temporaryFolder.newFolder().getAbsolutePath());
     cConf.set(Constants.Security.CFG_FILE_BASED_KEYFILE_PATH, keyFile.getAbsolutePath());
+    new AuthenticationTool().generateKeyFile(cConf, keyFile.toPath());
 
     ArtifactLocalizerTwillRunnable artifactLocalizerTwillRunnable = createRunnable(cConf);
     artifactLocalizerTwillRunnable.doInitialize();
@@ -59,6 +61,25 @@ public class ArtifactLocalizerTwillRunnableTest {
       Assert.assertTrue(keyFile.exists());
     } finally {
       artifactLocalizerTwillRunnable.destroy();
+    }
+  }
+
+  @Test
+  public void testDoInitializeWithInternalAuthMissingKeyFileFails() throws Exception {
+    CConfiguration cConf = CConfiguration.create();
+    File missingKeyFile = new File(temporaryFolder.newFolder(), "missing-keyfile");
+    cConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
+    cConf.setInt(Constants.ArtifactLocalizer.PORT, 0);
+    cConf.setBoolean(Constants.Security.SSL.INTERNAL_ENABLED, false);
+    cConf.set(Constants.CFG_LOCAL_DATA_DIR, temporaryFolder.newFolder().getAbsolutePath());
+    cConf.set(Constants.Security.CFG_FILE_BASED_KEYFILE_PATH, missingKeyFile.getAbsolutePath());
+
+    ArtifactLocalizerTwillRunnable artifactLocalizerTwillRunnable = createRunnable(cConf);
+    try {
+      artifactLocalizerTwillRunnable.doInitialize();
+      Assert.fail("Expected doInitialize to fail when key file is missing");
+    } catch (RuntimeException expected) {
+      Assert.assertFalse(missingKeyFile.exists());
     }
   }
 

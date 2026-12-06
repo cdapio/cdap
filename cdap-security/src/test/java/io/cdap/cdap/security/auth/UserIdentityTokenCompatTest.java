@@ -44,7 +44,7 @@ import org.junit.rules.TemporaryFolder;
 /**
  * Schema v2 golden-bytes compatibility, {@link UserIdentity.IdentifierType} enum-order stability,
  * {@link UserIdentity#equals}/{@link UserIdentity#hashCode}, constant-time MAC verification, and
- * {@link FileBasedKeyManager} {@code mustExist} tests.
+ * {@link FileBasedKeyManager} fail-closed startup tests.
  */
 public class UserIdentityTokenCompatTest {
 
@@ -179,15 +179,15 @@ public class UserIdentityTokenCompatTest {
   }
 
   /**
-   * Verifies that {@link FileBasedKeyManager} fails startup immediately when {@code mustExist=true}
-   * and the configured key file is absent instead of silently creating a local key file.
+   * Verifies that {@link FileBasedKeyManager} always fails startup immediately when the configured
+   * key file is absent instead of creating directories or generating a local key file.
    */
   @Test
-  public void testFileBasedKeyManagerMustExistFailsClosedWhenMissing() throws Exception {
-    File missingFile = new File(tempFolder.newFolder(), "missing.key");
+  public void testFileBasedKeyManagerFailsClosedWhenMissing() throws Exception {
+    File missingDir = new File(tempFolder.newFolder(), "missing-dir");
+    File missingFile = new File(missingDir, "missing.key");
     CConfiguration cConf = CConfiguration.create();
     cConf.set(Constants.Security.CFG_FILE_BASED_KEYFILE_PATH, missingFile.getAbsolutePath());
-    cConf.setBoolean(Constants.Security.CFG_FILE_BASED_KEYFILE_MUST_EXIST, true);
 
     Injector injector = Guice.createInjector(
         new IOModule(),
@@ -200,8 +200,10 @@ public class UserIdentityTokenCompatTest {
       Services.startAndWait(keyManager);
       Assert.fail("Expected FileBasedKeyManager startup to fail when key file is missing");
     } catch (RuntimeException expected) {
-      Assert.assertFalse("mustExist=true must never auto-generate the missing key file",
+      Assert.assertFalse("FileBasedKeyManager must never auto-generate a missing key file",
           missingFile.exists());
+      Assert.assertFalse("FileBasedKeyManager must never create missing key file directories",
+          missingDir.exists());
     }
   }
 
