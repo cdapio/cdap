@@ -24,7 +24,6 @@ import java.lang.annotation.ElementType;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Locale;
@@ -1717,12 +1716,6 @@ public final class Constants {
     public static final String EXTENDED_TOKEN_EXPIRATION = "security.server.extended.token.expiration.ms";
     public static final String CFG_FILE_BASED_KEYFILE_PATH = "security.data.keyfile.path";
     /**
-     * When true, {@code FileBasedKeyManager} fails startup instead of generating a local key
-     * if the configured keyfile is absent.
-     */
-    public static final String CFG_FILE_BASED_KEYFILE_MUST_EXIST =
-        "security.data.keyfile.must.exist";
-    /**
      * Configuration for security realm.
      */
     public static final String CFG_REALM = "security.realm";
@@ -1990,15 +1983,14 @@ public final class Constants {
        * Unmodifiable set of lowercase reserved CDAP/HTTP identity and internal routing header
        * names that must never be configured as {@code security.authentication.proxy.user.identity.header}.
        */
-      public static final Set<String> RESERVED_INTERNAL_HEADERS = Collections.unmodifiableSet(
-          new HashSet<>(Arrays.asList(
-              USER_ID.toLowerCase(Locale.ROOT),
-              RUNTIME_TOKEN.toLowerCase(Locale.ROOT),
-              USER_IP.toLowerCase(Locale.ROOT),
-              IMPERSONATION_USER.toLowerCase(Locale.ROOT),
-              TASK_ID.toLowerCase(Locale.ROOT),
-              WORKER_CLIENT_TOKEN.toLowerCase(Locale.ROOT),
-              "authorization")));
+      public static final Set<String> RESERVED_INTERNAL_HEADERS = Set.of(
+          USER_ID.toLowerCase(Locale.ROOT),
+          RUNTIME_TOKEN.toLowerCase(Locale.ROOT),
+          USER_IP.toLowerCase(Locale.ROOT),
+          IMPERSONATION_USER.toLowerCase(Locale.ROOT),
+          TASK_ID.toLowerCase(Locale.ROOT),
+          WORKER_CLIENT_TOKEN.toLowerCase(Locale.ROOT),
+          "authorization");
     }
 
     /**
