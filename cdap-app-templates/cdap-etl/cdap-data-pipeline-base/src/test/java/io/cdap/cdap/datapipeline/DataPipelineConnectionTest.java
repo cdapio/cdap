@@ -896,9 +896,8 @@ public class DataPipelineConnectionTest extends HydratorTestBase {
   }
 
   private HttpResponse listConnections(String namespace) throws IOException {
-    String url = URLEncoder.encode(
-      String.format("v1/contexts/%s/connections/", namespace),
-      StandardCharsets.UTF_8.name());
+    String url = String.format("v1/contexts/%s/connections/",
+      URLEncoder.encode(namespace, StandardCharsets.UTF_8.name()));
     URL validatePipelineURL = serviceURI.resolve(url).toURL();
     HttpResponse response = executeRequest(validatePipelineURL, HttpMethod.GET);
     Assert.assertEquals("Wrong answer: " + response.getResponseBodyAsString(),
@@ -907,9 +906,9 @@ public class DataPipelineConnectionTest extends HydratorTestBase {
   }
 
   private void addConnection(String connection, ConnectionCreationRequest creationRequest) throws IOException {
-    String url = URLEncoder.encode(
-      String.format("v1/contexts/%s/connections/%s", NamespaceId.DEFAULT.getNamespace(), connection),
-      StandardCharsets.UTF_8.name());
+    String url = String.format("v1/contexts/%s/connections/%s",
+      URLEncoder.encode(NamespaceId.DEFAULT.getNamespace(), StandardCharsets.UTF_8.name()),
+      URLEncoder.encode(connection, StandardCharsets.UTF_8.name()));
     URL validatePipelineURL = serviceURI.resolve(url).toURL();
     HttpRequest.Builder request = HttpRequest.builder(HttpMethod.PUT, validatePipelineURL)
       .withBody(GSON.toJson(creationRequest));
@@ -932,9 +931,9 @@ public class DataPipelineConnectionTest extends HydratorTestBase {
   }
 
   private HttpResponse getConnection(String connection, boolean requireUse) throws IOException {
-    String url = URLEncoder.encode(
-      String.format("v1/contexts/%s/connections/%s", NamespaceId.DEFAULT.getNamespace(),
-                    connection), StandardCharsets.UTF_8.name());
+    String url = String.format("v1/contexts/%s/connections/%s",
+      URLEncoder.encode(NamespaceId.DEFAULT.getNamespace(), StandardCharsets.UTF_8.name()),
+      URLEncoder.encode(connection, StandardCharsets.UTF_8.name()));
     if (requireUse) {
       url += "?requireUse=true";
     }
@@ -946,9 +945,9 @@ public class DataPipelineConnectionTest extends HydratorTestBase {
   }
 
   private void deleteConnection(String connection) throws IOException {
-    String url = URLEncoder.encode(
-      String.format("v1/contexts/%s/connections/%s", NamespaceId.DEFAULT.getNamespace(),
-                    connection), StandardCharsets.UTF_8.name());
+    String url = String.format("v1/contexts/%s/connections/%s",
+      URLEncoder.encode(NamespaceId.DEFAULT.getNamespace(), StandardCharsets.UTF_8.name()),
+      URLEncoder.encode(connection, StandardCharsets.UTF_8.name()));
     URL validatePipelineURL = serviceURI.resolve(url).toURL();
     HttpResponse response = executeRequest(validatePipelineURL, HttpMethod.DELETE);
     Assert.assertEquals("Wrong answer: " + response.getResponseBodyAsString(),
@@ -956,9 +955,9 @@ public class DataPipelineConnectionTest extends HydratorTestBase {
   }
 
   private BrowseDetail browseConnection(String connection, String path, int limit) throws IOException {
-    String url = URLEncoder.encode(
-      String.format("v1/contexts/%s/connections/%s/browse", NamespaceId.DEFAULT.getNamespace(),
-                    connection), StandardCharsets.UTF_8.name());
+    String url = String.format("v1/contexts/%s/connections/%s/browse",
+      URLEncoder.encode(NamespaceId.DEFAULT.getNamespace(), StandardCharsets.UTF_8.name()),
+      URLEncoder.encode(connection, StandardCharsets.UTF_8.name()));
     URL validatePipelineURL =
       serviceURI.resolve(String.format("%s?path=%s&limit=%s", url, path, limit)).toURL();
     HttpRequest.Builder request = HttpRequest.builder(HttpMethod.POST, validatePipelineURL)
@@ -971,9 +970,9 @@ public class DataPipelineConnectionTest extends HydratorTestBase {
   }
 
   private SampleResponse sampleConnection(String connection, String path, int limit) throws IOException {
-    String url = URLEncoder.encode(
-      String.format("v1/contexts/%s/connections/%s/sample", NamespaceId.DEFAULT.getNamespace(),
-                    connection), StandardCharsets.UTF_8.name());
+    String url = String.format("v1/contexts/%s/connections/%s/sample",
+      URLEncoder.encode(NamespaceId.DEFAULT.getNamespace(), StandardCharsets.UTF_8.name()),
+      URLEncoder.encode(connection, StandardCharsets.UTF_8.name()));
     URL validatePipelineURL =
       serviceURI.resolve(String.format("%s?path=%s&limit=%s", url, path, limit)).toURL();
     HttpRequest.Builder request = HttpRequest.builder(HttpMethod.POST, validatePipelineURL)
@@ -987,9 +986,9 @@ public class DataPipelineConnectionTest extends HydratorTestBase {
 
   private ConnectorDetail getConnectionSpec(String connection, String path, @Nullable String pluginName,
                                             @Nullable String pluginType) throws IOException {
-    String url = URLEncoder.encode(
-      String.format("v1/contexts/%s/connections/%s/specification", NamespaceId.DEFAULT.getNamespace(),
-                    connection), StandardCharsets.UTF_8.name());
+    String url = String.format("v1/contexts/%s/connections/%s/specification",
+      URLEncoder.encode(NamespaceId.DEFAULT.getNamespace(), StandardCharsets.UTF_8.name()),
+      URLEncoder.encode(connection, StandardCharsets.UTF_8.name()));
     URL validatePipelineURL = serviceURI.resolve(url).toURL();
     HttpRequest.Builder request = HttpRequest.builder(HttpMethod.POST, validatePipelineURL)
       .withBody(GSON.toJson(new SpecGenerationRequest(path, Collections.emptyMap(), pluginName, pluginType)));

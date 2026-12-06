@@ -31,6 +31,7 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.DFSLocationModule;
+import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.NoOpAuditLogModule;
 import io.cdap.cdap.common.guice.ZkClientModule;
 import io.cdap.cdap.common.guice.ZkDiscoveryModule;
@@ -55,6 +56,8 @@ import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.TopicId;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
+import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import java.io.IOException;
 import java.net.InetAddress;
@@ -303,7 +306,10 @@ public class LeaderElectionMessagingServiceTest {
           }
         },
         new NoOpAuditLogModule(),
-        new UserCredentialAeadEncryptionModule()
+        new UserCredentialAeadEncryptionModule(),
+        new IOModule(),
+        new CoreSecurityRuntimeModule().getInMemoryModules(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT)
     );
   }
 }

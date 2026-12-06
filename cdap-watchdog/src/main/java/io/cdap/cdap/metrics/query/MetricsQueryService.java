@@ -29,6 +29,7 @@ import io.cdap.cdap.common.id.Id;
 import io.cdap.cdap.common.logging.LoggingContextAccessor;
 import io.cdap.cdap.common.logging.ServiceLoggingContext;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.http.HttpHandler;
 import io.cdap.http.NettyHttpService;
 import java.util.Set;
@@ -61,7 +62,7 @@ public class MetricsQueryService extends AbstractIdleService {
     int workerthreads = cConf.getInt(Constants.Metrics.WORKER_THREADS, 10);
 
     NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(
-            Constants.Service.METRICS)
+            Constants.Service.METRICS, ChannelAuthenticationMode.STRICT)
         .setHttpHandlers(handlers)
         .setHost(address)
         .setPort(cConf.getInt(Constants.Metrics.PORT))

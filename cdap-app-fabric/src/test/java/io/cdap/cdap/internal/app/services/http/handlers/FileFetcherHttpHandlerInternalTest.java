@@ -186,6 +186,48 @@ public class FileFetcherHttpHandlerInternalTest {
   }
 
   @Test
+  public void testEncodedPathDoubleSlashAndTraversalValidation() throws Exception {
+    File dir = TEMP_FOLDER.newFolder();
+    byte[] expectedBytes = "encoded payload".getBytes(StandardCharsets.UTF_8);
+
+    // Percent-encoded characters (%20, +, %23, %25) and legal dotted filename.
+    File specialFile = new File(dir, "my file+1#2%3..v1.jar");
+    Files.write(specialFile.toPath(), expectedBytes);
+    String rawRelativePath = specialFile.toURI().getRawPath().substring(1);
+
+    HttpResponse encodedResp = HttpRequests.execute(
+        HttpRequest.get(new URL(String.format("%s/v3Internal/location/%s?ignored=1",
+            baseURL, rawRelativePath))).build(),
+        new DefaultHttpRequestConfig(false));
+    Assert.assertEquals(HttpResponseStatus.OK.code(), encodedResp.getResponseCode());
+    Assert.assertArrayEquals(expectedBytes, encodedResp.getResponseBody());
+
+    // Duplicate slashes before and after "location" must still resolve cleanly.
+    HttpResponse doubleSlashResp = HttpRequests.execute(
+        HttpRequest.get(new URL(String.format("%s/v3Internal//location//%s",
+            baseURL, rawRelativePath))).build(),
+        new DefaultHttpRequestConfig(false));
+    Assert.assertEquals(HttpResponseStatus.OK.code(), doubleSlashResp.getResponseCode());
+    Assert.assertArrayEquals(expectedBytes, doubleSlashResp.getResponseBody());
+
+    // Encoded NUL bytes and dot-segments must be rejected with 400 Bad Request.
+    String[] invalidTargets = {
+        "/v3Internal/location/tmp/foo%00bar",
+        "/v3Internal/location/tmp/%2e%2e/etc/passwd",
+        "/v3Internal/location/tmp/../etc/passwd",
+        "/v3Internal/location/tmp/a%2F..%2Fb",
+        "/v3Internal/location/tmp/./file.jar"
+    };
+    for (String target : invalidTargets) {
+      HttpResponse resp = HttpRequests.execute(
+          HttpRequest.get(new URL(baseURL + target)).build(),
+          new DefaultHttpRequestConfig(false));
+      Assert.assertEquals("Expected 400 for " + target,
+          HttpResponseStatus.BAD_REQUEST.code(), resp.getResponseCode());
+    }
+  }
+
+  @Test
   public void testSystemServiceCanDownloadWithInternalAuth() throws Exception {
     File srcFile = TEMP_FOLDER.newFile();
     Files.write(srcFile.toPath(), "pod startup file".getBytes(StandardCharsets.UTF_8));

@@ -41,6 +41,7 @@ import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -91,7 +92,8 @@ public class TaskWorkerMetricsTest {
     taskWorkerService = new TaskWorkerService(cConf, sConf, discoveryService, discoveryService,
                                               mockMetricsCollector,
                                               new CommonNettyHttpServiceFactory(cConf, mockMetricsCollector,
-                                                                                auditLogContexts -> {}, aeadCipher));
+                                                                                auditLogContexts -> {}, aeadCipher,
+                                                                                Collections.emptyMap()));
     taskWorkerStateFuture = TaskWorkerTestUtil.getServiceCompletionFuture(taskWorkerService);
     // start the service
     Services.startAndWait(taskWorkerService);

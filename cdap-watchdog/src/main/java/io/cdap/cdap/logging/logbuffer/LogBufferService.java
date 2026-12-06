@@ -34,6 +34,7 @@ import io.cdap.cdap.common.discovery.ResolvingDiscoverable;
 import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.service.RetryOnStartFailureService;
 import io.cdap.cdap.common.service.RetryStrategies;
 import io.cdap.cdap.common.service.RetryStrategy;
@@ -125,7 +126,7 @@ public class LogBufferService extends AbstractIdleService {
     Set<HttpHandler> handlers = new HashSet<>(this.handlers);
     handlers.add(new LogBufferHandler(concurrentWriter));
     NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(
-            Constants.Service.LOGSAVER)
+            Constants.Service.LOGSAVER, ChannelAuthenticationMode.STRICT)
         .setHttpHandlers(handlers)
         .setExceptionHandler(new HttpExceptionHandler())
         .setHost(cConf.get(Constants.LogSaver.ADDRESS))

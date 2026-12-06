@@ -73,6 +73,7 @@ import io.cdap.cdap.messaging.guice.client.PreviewRunnerMessagingClientModule;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.guice.SecureStoreClientModule;
 import io.cdap.cdap.security.impersonation.CurrentUGIProvider;
 import io.cdap.cdap.security.impersonation.UGIProvider;
@@ -254,6 +255,7 @@ public class PreviewRunnerTwillRunnable extends AbstractTwillRunnable {
     modules.add(new AuthorizationEnforcementModule().getNoOpModules());
     modules.add(new AuditLogWriterModule(cConf).getInMemoryModules());
     modules.add(new UserCredentialAeadEncryptionModule());
+    modules.add(new HttpServerSecurityModule(HttpServerSecurityModule.Profile.PREVIEW_RUNNER));
 
     byte[] pollerInfoBytes = Bytes.toBytes(new Gson().toJson(pollerInfo));
     modules.add(new AbstractModule() {

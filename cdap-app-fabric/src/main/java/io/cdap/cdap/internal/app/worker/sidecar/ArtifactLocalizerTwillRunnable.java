@@ -58,6 +58,7 @@ import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.guice.CoreSecurityModule;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
@@ -119,6 +120,7 @@ public class ArtifactLocalizerTwillRunnable extends AbstractTwillRunnable {
     modules.add(new MetricsClientRuntimeModule().getDistributedModules());
     modules.add(new AuditLogWriterModule(cConf).getInMemoryModules());
     modules.add(new UserCredentialAeadEncryptionModule());
+    modules.add(new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT));
 
     // If MasterEnvironment is not available, assuming it is the old hadoop stack with ZK, Kafka
     MasterEnvironment masterEnv = MasterEnvironments.getMasterEnvironment();

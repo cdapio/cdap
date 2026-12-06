@@ -17,6 +17,11 @@
 package io.cdap.cdap.app.runtime.spark;
 
 import com.google.common.collect.ImmutableSet;
+import io.cdap.cdap.common.conf.CConfiguration;
+import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.encryption.NoOpAeadCipher;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
+import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.service.Services;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.tephra.Transaction;
@@ -32,7 +37,9 @@ import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
+import java.net.URL;
 import java.net.UnknownHostException;
 import java.util.Arrays;
 import java.util.Collections;
@@ -64,6 +71,7 @@ public class SparkTransactionHandlerTest {
   private static SparkTransactionHandler sparkTxHandler;
   private static SparkDriverHttpService httpService;
   private static SparkTransactionClient sparkTxClient;
+  private static CommonNettyHttpServiceFactory httpServiceFactory;
 
   @BeforeClass
   public static void init() throws UnknownHostException {
@@ -72,9 +80,12 @@ public class SparkTransactionHandlerTest {
 
     txClient = new InMemoryTxSystemClient(txManager);
 
+    httpServiceFactory = new CommonNettyHttpServiceFactory(CConfiguration.create(),
+        new NoOpMetricsCollectionService(), auditLogContexts -> { }, new NoOpAeadCipher(),
+        Collections.emptyMap());
     sparkTxHandler = new SparkTransactionHandler(txClient);
     httpService = new SparkDriverHttpService("test", InetAddress.getLoopbackAddress().getCanonicalHostName(),
-                                             sparkTxHandler);
+                                             httpServiceFactory, null, sparkTxHandler);
     Services.startAndWait(httpService);
 
     sparkTxClient = new SparkTransactionClient(httpService.getBaseURI());
@@ -181,7 +192,7 @@ public class SparkTransactionHandlerTest {
     try {
       SparkTransactionHandler txHandler = new SparkTransactionHandler(new InMemoryTxSystemClient(txManager));
       SparkDriverHttpService httpService = new SparkDriverHttpService(
-        "test", InetAddress.getLoopbackAddress().getCanonicalHostName(), txHandler);
+        "test", InetAddress.getLoopbackAddress().getCanonicalHostName(), httpServiceFactory, null, txHandler);
       Services.startAndWait(httpService);
       try {
         // Start a job
@@ -224,6 +235,72 @@ public class SparkTransactionHandlerTest {
     sparkTxClient.getTransaction(2, 10, TimeUnit.SECONDS);
 
     sparkTxHandler.jobEnded(1, true);
+  }
+
+  /**
+   * Verifies {@link SparkDriverHttpService} enforces {@code PER_RUN_TOKEN} authentication when
+   * security is enabled: valid token succeeds while missing or wrong tokens fail with {@code 401}.
+   */
+  @Test
+  public void testPerRunTokenAuthentication() throws Exception {
+    CConfiguration secureConf = CConfiguration.create();
+    secureConf.setBoolean(Constants.Security.ENABLED, true);
+    secureConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
+    CommonNettyHttpServiceFactory secureFactory = new CommonNettyHttpServiceFactory(secureConf,
+        new NoOpMetricsCollectionService(), auditLogContexts -> { }, new NoOpAeadCipher(),
+        Collections.emptyMap());
+
+    SparkTransactionHandler secureHandler = new SparkTransactionHandler(txClient);
+    String secretToken = "spark-driver-per-run-secret";
+    SparkDriverHttpService secureService = new SparkDriverHttpService(
+        "secure-test", InetAddress.getLoopbackAddress().getCanonicalHostName(),
+        secureFactory, secretToken, secureHandler);
+    Services.startAndWait(secureService);
+    try {
+      int jobId = 1001;
+      int stageId = 2002;
+      secureHandler.jobStarted(jobId, ImmutableSet.of(stageId));
+      try {
+        URL stageUrl = secureService.getBaseURI()
+            .resolve("/spark/stages/" + stageId + "/transaction").toURL();
+
+        // Missing token -> 401
+        HttpURLConnection noTokenConn = (HttpURLConnection) stageUrl.openConnection();
+        try {
+          Assert.assertEquals(HttpURLConnection.HTTP_UNAUTHORIZED, noTokenConn.getResponseCode());
+        } finally {
+          noTokenConn.disconnect();
+        }
+
+        // Wrong token -> 401
+        HttpURLConnection wrongTokenConn = (HttpURLConnection) stageUrl.openConnection();
+        wrongTokenConn.setRequestProperty(Constants.Security.Headers.RUNTIME_TOKEN, "wrong-token");
+        try {
+          Assert.assertEquals(HttpURLConnection.HTTP_UNAUTHORIZED,
+              wrongTokenConn.getResponseCode());
+        } finally {
+          wrongTokenConn.disconnect();
+        }
+
+        // SparkTransactionClient with wrong token fails
+        try {
+          new SparkTransactionClient(secureService.getBaseURI(), "wrong-token")
+              .getTransaction(stageId, 1, TimeUnit.SECONDS);
+          Assert.fail("Expected TransactionFailureException for wrong runtime token");
+        } catch (TransactionFailureException expected) {
+          // expected
+        }
+
+        // SparkTransactionClient with valid token succeeds
+        Transaction tx = new SparkTransactionClient(secureService.getBaseURI(), secretToken)
+            .getTransaction(stageId, 5, TimeUnit.SECONDS);
+        Assert.assertNotNull(tx);
+      } finally {
+        secureHandler.jobEnded(jobId, true);
+      }
+    } finally {
+      Services.stopAndWait(secureService);
+    }
   }
 
   /**

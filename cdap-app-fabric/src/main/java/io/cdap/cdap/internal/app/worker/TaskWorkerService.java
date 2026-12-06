@@ -30,6 +30,7 @@ import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.internal.remote.TaskWorkerHttpHandlerInternal;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.gateway.handlers.PingHandler;
 import io.cdap.http.ChannelPipelineModifier;
 import io.cdap.http.HttpHandler;
@@ -82,7 +83,7 @@ public class TaskWorkerService extends AbstractIdleService {
             metricsCollectionService, clientValidator));
 
     NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(
-            Constants.Service.TASK_WORKER, false)
+            Constants.Service.TASK_WORKER, ChannelAuthenticationMode.UNTRUSTED_WORKER_DISPATCH)
         .setHost(cConf.get(Constants.TaskWorker.ADDRESS))
         .setPort(cConf.getInt(Constants.TaskWorker.PORT))
         .setExecThreadPoolSize(cConf.getInt(Constants.TaskWorker.EXEC_THREADS))

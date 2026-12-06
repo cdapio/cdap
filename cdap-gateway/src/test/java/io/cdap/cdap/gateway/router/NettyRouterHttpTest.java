@@ -30,7 +30,6 @@ import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.internal.guice.AppFabricTestModule;
 import io.cdap.cdap.security.auth.UserIdentityExtractor;
-import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.guice.ExternalAuthenticationModule;
 import java.net.InetSocketAddress;
 import javax.net.SocketFactory;
@@ -90,7 +89,7 @@ public class NettyRouterHttpTest extends NettyRouterTestBase {
     @Override
     protected void startUp() {
       CConfiguration cConf = CConfiguration.create();
-      Injector injector = Guice.createInjector(new CoreSecurityRuntimeModule().getInMemoryModules(),
+      Injector injector = Guice.createInjector(
           new ExternalAuthenticationModule(),
           new InMemoryDiscoveryModule(),
           new AppFabricTestModule(cConf));

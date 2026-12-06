@@ -29,6 +29,7 @@ import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.http.ChannelPipelineModifier;
 import io.cdap.http.HttpHandler;
@@ -64,7 +65,7 @@ public class RuntimeServer extends AbstractIdleService {
       DiscoveryService discoveryService,
       CommonNettyHttpServiceFactory commonNettyHttpServiceFactory) {
     NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(
-            Constants.Service.RUNTIME)
+            Constants.Service.RUNTIME, ChannelAuthenticationMode.STRICT)
         .setHttpHandlers(handlers)
         .setExceptionHandler(new RuntimeHttpExceptionHandler())
         .setChannelPipelineModifier(new ChannelPipelineModifier() {

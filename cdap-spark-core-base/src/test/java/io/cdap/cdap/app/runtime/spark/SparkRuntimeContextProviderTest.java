@@ -28,6 +28,7 @@ import io.cdap.cdap.app.runtime.Arguments;
 import io.cdap.cdap.app.runtime.ProgramOptions;
 import io.cdap.cdap.common.app.RunIds;
 import io.cdap.cdap.common.conf.CConfiguration;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
 import io.cdap.cdap.data2.dataset2.DatasetFramework;
@@ -169,7 +170,8 @@ public class SparkRuntimeContextProviderTest {
             Mockito.mock(FieldLineageWriter.class),
             Mockito.mock(RemoteClientFactory.class),
             Mockito.mock(Closeable.class),
-            Mockito.mock(AppStateStoreProvider.class));
+            Mockito.mock(AppStateStoreProvider.class),
+            Mockito.mock(CommonNettyHttpServiceFactory.class));
     return new SparkClassLoader(runtimeContext);
   }
 

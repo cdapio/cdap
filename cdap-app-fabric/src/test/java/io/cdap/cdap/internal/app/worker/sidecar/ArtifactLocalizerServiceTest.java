@@ -94,7 +94,7 @@ public class ArtifactLocalizerServiceTest extends AppFabricTestBase {
       cConf, new ArtifactLocalizer(cConf, remoteClientFactory, (namespaceId, retryStrategy) -> {
       return new NoOpArtifactManager();
     }), new CommonNettyHttpServiceFactory(cConf, new NoOpMetricsCollectionService(), auditLogContexts -> {},
-        new NoOpAeadCipher()),
+        new NoOpAeadCipher(), Collections.emptyMap()),
         remoteClientFactory, new NoOpRemoteAuthenticator(), getInjector());
     // start the service
     Services.startAndWait(artifactLocalizerService);

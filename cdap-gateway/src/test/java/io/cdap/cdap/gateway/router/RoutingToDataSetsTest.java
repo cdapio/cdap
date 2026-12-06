@@ -30,7 +30,6 @@ import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.utils.Networks;
 import io.cdap.cdap.internal.guice.AppFabricTestModule;
 import io.cdap.cdap.security.auth.UserIdentityExtractor;
-import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.guice.ExternalAuthenticationModule;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HttpResponder;
@@ -66,7 +65,7 @@ public class RoutingToDataSetsTest {
   @BeforeClass
   public static void before() throws Exception {
     CConfiguration cConf = CConfiguration.create();
-    Injector injector = Guice.createInjector(new CoreSecurityRuntimeModule().getInMemoryModules(),
+    Injector injector = Guice.createInjector(
         new ExternalAuthenticationModule(),
         new InMemoryDiscoveryModule(),
         new AppFabricTestModule(cConf));

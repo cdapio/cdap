@@ -37,11 +37,13 @@ import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.discovery.EndpointStrategy;
 import io.cdap.cdap.common.discovery.RandomEndpointStrategy;
 import io.cdap.cdap.common.guice.ConfigModule;
+import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.guice.RemoteAuthenticatorModules;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.data.dataset.SystemDatasetInstantiatorFactory;
 import io.cdap.cdap.data.runtime.StorageModule;
 import io.cdap.cdap.data.runtime.SystemDatasetRuntimeModule;
@@ -71,9 +73,12 @@ import io.cdap.cdap.proto.DatasetModuleMeta;
 import io.cdap.cdap.proto.id.DatasetId;
 import io.cdap.cdap.proto.id.DatasetModuleId;
 import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.authorization.AuthorizationTestModule;
+import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.impersonation.DefaultImpersonator;
 import io.cdap.cdap.security.impersonation.Impersonator;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
@@ -108,6 +113,7 @@ public class RemoteDatasetFrameworkTest extends AbstractDatasetFrameworkTest {
   private TransactionManager txManager;
   private DatasetOpExecutorService opExecutorService;
   private DatasetService service;
+  private TokenManager tokenManager;
   private RemoteDatasetFramework framework;
   private TransactionRunner transactionRunner;
 
@@ -125,12 +131,15 @@ public class RemoteDatasetFrameworkTest extends AbstractDatasetFrameworkTest {
     // TODO: Refactor to use injector for everything
     Injector injector = Guice.createInjector(
       new ConfigModule(cConf, txConf),
+      new IOModule(),
       RemoteAuthenticatorModules.getNoOpModule(),
       new InMemoryDiscoveryModule(),
       new AuthorizationTestModule(),
       new StorageModule(),
       new SystemDatasetRuntimeModule().getInMemoryModules(),
       new AuthorizationEnforcementModule().getInMemoryModules(),
+      new CoreSecurityRuntimeModule().getInMemoryModules(),
+      new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
       new AuthenticationContextModules().getMasterModule(),
       new TransactionInMemoryModule(),
       new AbstractModule() {
@@ -146,6 +155,8 @@ public class RemoteDatasetFrameworkTest extends AbstractDatasetFrameworkTest {
     );
 
     // Tx Manager to support working with datasets
+    tokenManager = injector.getInstance(TokenManager.class);
+    tokenManager.startAsync().awaitRunning();
     txManager = injector.getInstance(TransactionManager.class);
     txManager.startAsync().awaitRunning();
     transactionRunner = injector.getInstance(TransactionRunner.class);
@@ -175,7 +186,9 @@ public class RemoteDatasetFrameworkTest extends AbstractDatasetFrameworkTest {
     ImmutableSet<HttpHandler> handlers =
       ImmutableSet.of(new DatasetAdminOpHTTPHandler(datasetAdminService));
     opExecutorService = new DatasetOpExecutorService(cConf, SConfiguration.create(),
-                                                     discoveryService, commonNettyHttpServiceFactory, handlers);
+                                                     discoveryService, commonNettyHttpServiceFactory,
+                                                     ChannelAuthenticationMode.STRICT,
+                                                     handlers);
     opExecutorService.startAsync().awaitRunning();
 
     AccessEnforcer accessEnforcer = injector.getInstance(AccessEnforcer.class);
@@ -199,6 +212,7 @@ public class RemoteDatasetFrameworkTest extends AbstractDatasetFrameworkTest {
 
     service = new DatasetService(cConf, SConfiguration.create(),
                                  discoveryService, discoveryServiceClient, commonNettyHttpServiceFactory,
+                                 ChannelAuthenticationMode.STRICT,
                                  new HashSet<>(),
                                  typeService, instanceService);
     // Start dataset service, wait for it to be discoverable
@@ -322,7 +336,12 @@ public class RemoteDatasetFrameworkTest extends AbstractDatasetFrameworkTest {
 
   @After
   public void after() {
-    Futures.getUnchecked(Services.chainStop(service, opExecutorService, txManager));
+    if (service != null && opExecutorService != null && txManager != null) {
+      Futures.getUnchecked(Services.chainStop(service, opExecutorService, txManager));
+    }
+    if (tokenManager != null) {
+      tokenManager.stopAsync().awaitTerminated();
+    }
   }
 
   @Override

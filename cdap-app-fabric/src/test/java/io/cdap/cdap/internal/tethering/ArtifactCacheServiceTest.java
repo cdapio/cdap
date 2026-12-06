@@ -82,7 +82,7 @@ public class ArtifactCacheServiceTest extends AppFabricTestBase {
     artifactCacheService = new ArtifactCacheService(
       cConf, artifactCache, tetheringStore, null, discoveryService,
       new CommonNettyHttpServiceFactory(cConf, new NoOpMetricsCollectionService(), auditLogContexts -> {},
-      new NoOpAeadCipher()));
+      new NoOpAeadCipher(), Collections.emptyMap()));
     Services.startAndWait(artifactCacheService);
     getInjector().getInstance(ArtifactRepository.class).clear(NamespaceId.DEFAULT);
     LocationFactory locationFactory = getInjector().getInstance(LocationFactory.class);

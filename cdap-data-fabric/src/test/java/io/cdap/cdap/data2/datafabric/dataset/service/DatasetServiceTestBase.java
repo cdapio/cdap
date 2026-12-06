@@ -37,6 +37,7 @@ import io.cdap.cdap.common.discovery.EndpointStrategy;
 import io.cdap.cdap.common.discovery.RandomEndpointStrategy;
 import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.guice.ConfigModule;
+import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.guice.NamespaceAdminTestModule;
 import io.cdap.cdap.common.guice.NonCustomLocationUnitTestModule;
@@ -48,6 +49,7 @@ import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.namespace.NamespaceAdmin;
 import io.cdap.cdap.common.namespace.NamespacePathLocator;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.utils.DirUtils;
 import io.cdap.cdap.data.dataset.SystemDatasetInstantiatorFactory;
 import io.cdap.cdap.data.runtime.StorageModule;
@@ -71,9 +73,12 @@ import io.cdap.cdap.proto.DatasetModuleMeta;
 import io.cdap.cdap.proto.NamespaceMeta;
 import io.cdap.cdap.proto.id.DatasetModuleId;
 import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.authorization.AuthorizationTestModule;
+import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.impersonation.DefaultImpersonator;
 import io.cdap.cdap.security.impersonation.DefaultOwnerAdmin;
 import io.cdap.cdap.security.impersonation.Impersonator;
@@ -141,6 +146,7 @@ public abstract class DatasetServiceTestBase {
   private static DiscoveryServiceClient discoveryServiceClient;
   private static DatasetOpExecutorService opExecutorService;
   private static DatasetService service;
+  private static TokenManager tokenManager;
   protected static OwnerAdmin ownerAdmin;
   private static DatasetInstanceManager instanceManager;
   private static Supplier<DefaultDatasetTypeService> typeServiceSupplier;
@@ -162,15 +168,25 @@ public abstract class DatasetServiceTestBase {
 
   @AfterClass
   public static void tearDown() throws Exception {
-    Services.chainStop(service, opExecutorService, txManager);
-    namespaceAdmin.delete(NamespaceId.DEFAULT);
-    Locations.deleteQuietly(locationFactory.create(NamespaceId.DEFAULT.getNamespace()));
+    if (service != null && opExecutorService != null && txManager != null) {
+      Services.chainStop(service, opExecutorService, txManager);
+    }
+    if (tokenManager != null) {
+      tokenManager.stopAsync().awaitTerminated();
+    }
+    if (namespaceAdmin != null) {
+      namespaceAdmin.delete(NamespaceId.DEFAULT);
+    }
+    if (locationFactory != null) {
+      Locations.deleteQuietly(locationFactory.create(NamespaceId.DEFAULT.getNamespace()));
+    }
   }
 
   protected static void initializeAndStartService(CConfiguration cConf) throws Exception {
     // TODO: this whole method is a mess. Streamline it!
     injector = Guice.createInjector(
       new ConfigModule(cConf),
+      new IOModule(),
       RemoteAuthenticatorModules.getNoOpModule(),
       new InMemoryDiscoveryModule(),
       new NonCustomLocationUnitTestModule(),
@@ -180,6 +196,8 @@ public abstract class DatasetServiceTestBase {
       new AuthorizationTestModule(),
       new StorageModule(),
       new AuthorizationEnforcementModule().getInMemoryModules(),
+      new CoreSecurityRuntimeModule().getInMemoryModules(),
+      new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
       new AuthenticationContextModules().getMasterModule(),
       new AbstractModule() {
         @Override
@@ -195,6 +213,8 @@ public abstract class DatasetServiceTestBase {
       });
 
     transactionRunner = injector.getInstance(TransactionRunner.class);
+    tokenManager = injector.getInstance(TokenManager.class);
+    tokenManager.startAsync().awaitRunning();
     discoveryServiceClient = injector.getInstance(DiscoveryServiceClient.class);
     dsFramework = injector.getInstance(RemoteDatasetFramework.class);
     // Tx Manager to support working with datasets
@@ -223,7 +243,9 @@ public abstract class DatasetServiceTestBase {
     DiscoveryService discoveryService = injector.getInstance(DiscoveryService.class);
 
     opExecutorService = new DatasetOpExecutorService(cConf, SConfiguration.create(),
-                                                     discoveryService, commonNettyHttpServiceFactory, handlers);
+                                                     discoveryService, commonNettyHttpServiceFactory,
+                                                     ChannelAuthenticationMode.STRICT,
+                                                     handlers);
     opExecutorService.startAsync().awaitRunning();
 
     ImmutableMap<String, DatasetModule> modules = ImmutableMap.<String, DatasetModule>builder()
@@ -264,6 +286,7 @@ public abstract class DatasetServiceTestBase {
 
     service = new DatasetService(cConf, SConfiguration.create(),
                                  discoveryService, discoveryServiceClient, commonNettyHttpServiceFactory,
+                                 ChannelAuthenticationMode.STRICT,
                                  new HashSet<>(), typeService, instanceService);
 
     // Start dataset service, wait for it to be discoverable

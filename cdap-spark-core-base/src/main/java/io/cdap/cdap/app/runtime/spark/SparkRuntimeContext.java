@@ -29,6 +29,7 @@ import io.cdap.cdap.app.program.Program;
 import io.cdap.cdap.app.runtime.ProgramOptions;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.io.Closeables;
 import io.cdap.cdap.common.lang.WeakReferenceDelegatorClassLoader;
@@ -75,6 +76,7 @@ public final class SparkRuntimeContext extends AbstractContext implements Metric
   private final PluginFinder pluginFinder;
   private final LocationFactory locationFactory;
   private final Closeable closeable;
+  private final CommonNettyHttpServiceFactory commonNettyHttpServiceFactory;
 
   // This is needed to maintain a strong reference while the Spark program is running,
   // since outside of this class, the spark classloader is wrapped with a WeakReferenceDelegatorClassLoader
@@ -97,7 +99,8 @@ public final class SparkRuntimeContext extends AbstractContext implements Metric
                       MetadataReader metadataReader, MetadataPublisher metadataPublisher,
                       NamespaceQueryAdmin namespaceQueryAdmin, FieldLineageWriter fieldLineageWriter,
                       RemoteClientFactory remoteClientFactory, Closeable closeable,
-                      AppStateStoreProvider appStateStoreProvider) {
+                      AppStateStoreProvider appStateStoreProvider,
+                      CommonNettyHttpServiceFactory commonNettyHttpServiceFactory) {
     super(program, programOptions, cConf, getSparkSpecification(program).getDatasets(), datasetFramework, txClient,
           true, metricsCollectionService, createMetricsTags(workflowProgramInfo),
           secureStore, secureStoreManager, messagingService, pluginInstantiator, metadataReader, metadataPublisher,
@@ -114,6 +117,7 @@ public final class SparkRuntimeContext extends AbstractContext implements Metric
     this.pluginFinder = pluginFinder;
     this.locationFactory = locationFactory;
     this.closeable = closeable;
+    this.commonNettyHttpServiceFactory = commonNettyHttpServiceFactory;
   }
 
   private static final List<String> TARGET_METRIC_SUFFIXES = Arrays.asList(
@@ -343,6 +347,16 @@ public final class SparkRuntimeContext extends AbstractContext implements Metric
    */
   public LocationFactory getLocationFactory() {
     return locationFactory;
+  }
+
+  /**
+   * Returns the {@link CommonNettyHttpServiceFactory} for creating HTTP services in this Spark
+   * runtime.
+   *
+   * @return HTTP service factory
+   */
+  public CommonNettyHttpServiceFactory getCommonNettyHttpServiceFactory() {
+    return commonNettyHttpServiceFactory;
   }
 
   @Override

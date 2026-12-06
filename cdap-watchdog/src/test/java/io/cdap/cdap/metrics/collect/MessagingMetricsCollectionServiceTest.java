@@ -30,6 +30,7 @@ import io.cdap.cdap.api.metrics.MetricsCollectionService;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
+import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.NoOpAuditLogModule;
 import io.cdap.cdap.common.io.BinaryDecoder;
 import io.cdap.cdap.common.service.Services;
@@ -41,6 +42,8 @@ import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.TopicId;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
+import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -146,6 +149,9 @@ public class MessagingMetricsCollectionServiceTest extends MetricsTestBase {
     modules.add(new AuthorizationEnforcementModule().getNoOpModules());
     modules.add(new NoOpAuditLogModule());
     modules.add(new UserCredentialAeadEncryptionModule());
+    modules.add(new IOModule());
+    modules.add(new CoreSecurityRuntimeModule().getInMemoryModules());
+    modules.add(new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT));
 
     return modules;
   }

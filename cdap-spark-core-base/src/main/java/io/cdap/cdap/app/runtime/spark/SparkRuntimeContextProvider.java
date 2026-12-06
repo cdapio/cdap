@@ -24,6 +24,7 @@ import com.google.inject.AbstractModule;
 import com.google.inject.Guice;
 import com.google.inject.Inject;
 import com.google.inject.Injector;
+import com.google.inject.Key;
 import com.google.inject.Module;
 import com.google.inject.util.Modules;
 import io.cdap.cdap.api.common.Bytes;
@@ -42,6 +43,7 @@ import io.cdap.cdap.app.program.ProgramDescriptor;
 import io.cdap.cdap.app.runtime.ProgramOptions;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.io.Locations;
 import io.cdap.cdap.common.lang.ClassLoaders;
@@ -214,8 +216,11 @@ public final class SparkRuntimeContextProvider {
       LogAppenderInitializer logAppenderInitializer = injector.getInstance(LogAppenderInitializer.class);
       logAppenderInitializer.initialize();
 
-      // For spark running natively on k8s, we may need to initialize the TokenManager for internal identity.
-      if (clusterMode == ClusterMode.ON_PREMISE && SecurityUtil.isInternalAuthEnabled(cConf)) {
+      // For system-namespace Spark running natively on k8s, start TokenManager when bound.
+      // User-namespace ON_PREMISE containers intentionally omit CoreSecurityRuntimeModule.
+      if (clusterMode == ClusterMode.ON_PREMISE
+          && SecurityUtil.isInternalAuthEnabled(cConf)
+          && injector.getExistingBinding(Key.get(TokenManager.class)) != null) {
         TokenManager tokenManager = injector.getInstance(TokenManager.class);
         Services.startAndWait(tokenManager);
       }
@@ -303,7 +308,8 @@ public final class SparkRuntimeContextProvider {
         injector.getInstance(FieldLineageWriter.class),
         injector.getInstance(RemoteClientFactory.class),
         closeable,
-        injector.getInstance(AppStateStoreProvider.class));
+        injector.getInstance(AppStateStoreProvider.class),
+        injector.getInstance(CommonNettyHttpServiceFactory.class));
       LoggingContextAccessor.setLoggingContext(sparkRuntimeContext.getLoggingContext());
       return sparkRuntimeContext;
     } catch (Exception e) {

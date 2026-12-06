@@ -48,6 +48,8 @@ import io.cdap.cdap.metrics.guice.MetricsClientRuntimeModule;
 import io.cdap.cdap.metrics.guice.MetricsHandlerModule;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
+import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.guice.SecureStoreServerModule;
 import java.io.File;
 import javax.annotation.Nullable;
@@ -107,6 +109,8 @@ public class SupportBundleTestModule extends AbstractModule {
     install(new MockProvisionerModule());
     install(new NoOpAuditLogModule());
     install(new UserCredentialAeadEncryptionModule());
+    install(new CoreSecurityRuntimeModule().getInMemoryModules());
+    install(new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT));
     // Needed by MonitorHandlerModuler
     bind(TwillRunner.class).to(NoopTwillRunnerService.class);
   }

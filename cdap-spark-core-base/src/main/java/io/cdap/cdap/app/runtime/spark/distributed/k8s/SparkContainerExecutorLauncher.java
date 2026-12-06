@@ -16,6 +16,7 @@
 
 package io.cdap.cdap.app.runtime.spark.distributed.k8s;
 
+import io.cdap.cdap.app.runtime.spark.SparkRuntimeUtils;
 import io.cdap.cdap.app.runtime.spark.distributed.SparkContainerLauncher;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.lang.jar.BundleJarUtil;
@@ -72,6 +73,10 @@ public class SparkContainerExecutorLauncher {
     URL fetchArtifactURL =
       new URL(String.format("http://%s:%s%s", driverHost, artifactFetcherPort, ARTIFACT_FETCHER_ENDPOINT));
     HttpURLConnection connection = (HttpURLConnection) fetchArtifactURL.openConnection();
+    String sparkToken = SparkRuntimeUtils.resolveSparkRuntimeTokenFromEnv();
+    if (sparkToken != null) {
+      connection.setRequestProperty(Constants.Security.Headers.RUNTIME_TOKEN, sparkToken);
+    }
     connection.connect();
 
     Path bundleJarFile = new File(WORKING_DIRECTORY).toPath().resolve("bundle.jar");

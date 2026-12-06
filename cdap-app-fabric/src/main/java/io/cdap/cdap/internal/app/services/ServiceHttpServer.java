@@ -50,6 +50,7 @@ import io.cdap.cdap.common.lang.PropertyFieldSetter;
 import io.cdap.cdap.common.logging.LoggingContext;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.data2.dataset2.DatasetFramework;
 import io.cdap.cdap.data2.metadata.writer.FieldLineageWriter;
 import io.cdap.cdap.data2.metadata.writer.MetadataPublisher;
@@ -70,6 +71,7 @@ import io.cdap.cdap.internal.lang.Reflections;
 import io.cdap.cdap.messaging.spi.MessagingService;
 import io.cdap.cdap.metadata.PreferencesFetcher;
 import io.cdap.cdap.proto.ProgramType;
+import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.security.spi.authorization.ContextAccessEnforcer;
 import io.cdap.cdap.spi.data.transaction.TransactionRunner;
 import io.cdap.http.NettyHttpService;
@@ -228,7 +230,10 @@ public class ServiceHttpServer extends AbstractServiceHttpServer<HttpServiceHand
    */
   @Override
   protected NettyHttpService.Builder createHttpServiceBuilder(String serviceName) {
-    NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(serviceName);
+    ChannelAuthenticationMode authMode = NamespaceId.SYSTEM.equals(program.getId().getNamespaceId())
+        ? ChannelAuthenticationMode.STRICT
+        : ChannelAuthenticationMode.USER_PROGRAM_SERVICE;
+    NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(serviceName, authMode);
     if (cConf.getBoolean(Constants.Security.SSL.INTERNAL_ENABLED)) {
       new HttpsEnabler().configureKeyStore(cConf, sConf).enable(builder);
     }

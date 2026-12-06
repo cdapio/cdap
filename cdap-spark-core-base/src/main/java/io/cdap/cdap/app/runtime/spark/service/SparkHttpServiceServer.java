@@ -27,6 +27,7 @@ import io.cdap.cdap.api.spark.service.SparkHttpServiceContext;
 import io.cdap.cdap.api.spark.service.SparkHttpServiceHandler;
 import io.cdap.cdap.app.runtime.spark.SparkRuntimeContext;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.lang.InstantiatorFactory;
 import io.cdap.cdap.common.lang.PropertyFieldSetter;
 import io.cdap.cdap.common.logging.LoggingContext;
@@ -39,6 +40,7 @@ import io.cdap.cdap.internal.app.runtime.service.http.AbstractServiceHttpServer;
 import io.cdap.cdap.internal.lang.Reflections;
 import io.cdap.cdap.proto.ProgramType;
 import io.cdap.cdap.proto.id.ProgramRunId;
+import io.cdap.http.NettyHttpService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -71,6 +73,12 @@ public class SparkHttpServiceServer extends AbstractServiceHttpServer<SparkHttpS
   @Override
   protected LoggingContext getLoggingContext() {
     return runtimeContext.getLoggingContext();
+  }
+
+  @Override
+  protected NettyHttpService.Builder createHttpServiceBuilder(String serviceName) {
+    return runtimeContext.getCommonNettyHttpServiceFactory()
+        .builder(serviceName, ChannelAuthenticationMode.USER_PROGRAM_SERVICE);
   }
 
   @Override
