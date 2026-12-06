@@ -19,10 +19,13 @@ package io.cdap.cdap.internal.app.runtime.monitor;
 import com.google.common.base.Strings;
 import com.google.common.io.ByteStreams;
 import com.google.common.util.concurrent.Service;
+import com.google.gson.Gson;
 import com.google.inject.AbstractModule;
 import com.google.inject.Guice;
 import com.google.inject.Injector;
+import com.google.inject.Key;
 import com.google.inject.Scopes;
+import com.google.inject.TypeLiteral;
 import io.cdap.cdap.api.dataset.lib.CloseableIterator;
 import io.cdap.cdap.api.messaging.Message;
 import io.cdap.cdap.api.messaging.MessagingContext;
@@ -45,6 +48,7 @@ import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
 import io.cdap.cdap.common.internal.remote.NoOpInternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
+import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.internal.MockResponder;
@@ -56,6 +60,9 @@ import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.ProgramRunId;
 import io.cdap.cdap.proto.id.TopicId;
 import io.cdap.cdap.proto.security.Credential;
+import io.cdap.cdap.security.auth.AccessToken;
+import io.cdap.cdap.security.auth.TokenManager;
+import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
@@ -89,6 +96,7 @@ import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -454,6 +462,8 @@ public class RuntimeClientServerTest {
     Injector injector = createSecurityRuntimeInjector(
         publishHookRef, payloads -> logProcessorRef.get().process(payloads));
 
+    TokenManager secTokenManager = injector.getInstance(TokenManager.class);
+    Services.startAndWait(secTokenManager);
     RuntimeServer server = injector.getInstance(RuntimeServer.class);
     Services.startAndWait(server);
     try {
@@ -464,6 +474,7 @@ public class RuntimeClientServerTest {
           injector.getInstance(RuntimeHandler.class), programRunId, publishHookRef);
     } finally {
       Services.stopAndWait(server);
+      Services.stopAndWait(secTokenManager);
     }
   }
 
@@ -542,7 +553,14 @@ public class RuntimeClientServerTest {
   private void assertHttpWriteMessagesContext(Injector injector, ProgramRunId programRunId,
       AtomicReference<RemoteExecutionLogProcessor> logProcessorRef,
       AtomicReference<Callable<Void>> publishHookRef) throws Exception {
-    String tokenValue = "runtime-token-value";
+    TokenManager secTokenManager = injector.getInstance(TokenManager.class);
+    Codec<AccessToken> tokenCodec = injector.getInstance(
+        Key.get(new TypeLiteral<Codec<AccessToken>>() { }));
+    long now = System.currentTimeMillis();
+    AccessToken runtimeToken = secTokenManager.signIdentifier(new UserIdentity(
+        new Gson().toJson(programRunId), UserIdentity.IdentifierType.RUNTIME,
+        Collections.emptyList(), now, now + TimeUnit.MINUTES.toMillis(5)));
+    String tokenValue = Base64.getEncoder().encodeToString(tokenCodec.encode(runtimeToken));
     RemoteClientFactory clientFactory = new RemoteClientFactory(
         injector.getInstance(DiscoveryServiceClient.class),
         headerSetter -> headerSetter.accept(Constants.Security.Headers.RUNTIME_TOKEN,

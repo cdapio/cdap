@@ -19,6 +19,7 @@ package io.cdap.cdap.security.authorization;
 import com.google.inject.Inject;
 import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.common.conf.CConfiguration;
+import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.proto.element.EntityType;
 import io.cdap.cdap.proto.id.EntityId;
@@ -121,6 +122,9 @@ public class InternalAccessEnforcer extends AbstractAccessEnforcer {
           principalName,
           userIdentity == null ? null : userIdentity.getIdentifierType(),
           UserIdentity.IdentifierType.INTERNAL));
+    }
+    if (Constants.Security.Authentication.RUNTIME_IDENTITY.equals(userIdentity.getUsername())) {
+      throw new UnauthorizedException("Runtime identity cannot act as SYSTEM");
     }
     if (!principalName.equals(userIdentity.getUsername())) {
       throw new UnauthorizedException(String.format(

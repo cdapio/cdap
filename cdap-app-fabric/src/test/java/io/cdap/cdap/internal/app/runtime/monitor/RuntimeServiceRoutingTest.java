@@ -54,7 +54,7 @@ import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.guice.LocalLocationModule;
 import io.cdap.cdap.common.guice.NamespaceAdminTestModule;
 import io.cdap.cdap.common.guice.NoOpAuditLogModule;
-import io.cdap.cdap.common.http.AuthenticationChannelHandler;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
 import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.NoOpRemoteAuthenticator;
@@ -62,6 +62,12 @@ import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
+import io.cdap.cdap.common.security.auth.TokenClaimsCodec;
+import io.cdap.cdap.common.security.auth.VerifiedCaller;
+import io.cdap.cdap.common.service.ServiceDiscoverable;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.utils.TimeProvider;
 import io.cdap.cdap.data.runtime.ConstantTransactionSystemClient;
@@ -82,6 +88,7 @@ import io.cdap.cdap.messaging.guice.MessagingServerRuntimeModule;
 import io.cdap.cdap.messaging.spi.MessagingService;
 import io.cdap.cdap.proto.DatasetInstanceConfiguration;
 import io.cdap.cdap.proto.ProgramRunStatus;
+import io.cdap.cdap.proto.ProgramType;
 import io.cdap.cdap.proto.id.InstanceId;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.ProgramReference;
@@ -93,6 +100,8 @@ import io.cdap.cdap.security.auth.AccessToken;
 import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
+import io.cdap.cdap.security.auth.verifier.ResolvedPrincipal;
+import io.cdap.cdap.security.auth.verifier.VerifiedPrincipalResolver;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
 import io.cdap.cdap.security.authorization.InternalAccessEnforcer;
@@ -140,6 +149,7 @@ import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -175,7 +185,7 @@ public class RuntimeServiceRoutingTest {
   @ClassRule
   public static final TemporaryFolder TEMP_FOLDER = new TemporaryFolder();
 
-  private static final String MOCK_SERVICE = "mock";
+  private static final String MOCK_SERVICE = Constants.Service.APP_FABRIC_HTTP;
   private static final String DEFAULT_CHECKPOINT_DATASET = "defaultCheckpointDataset";
   private static final String STUDIO_SERVICE = "svc.system.pipeline.studio";
   private static final Gson GSON = new Gson();
@@ -207,11 +217,11 @@ public class RuntimeServiceRoutingTest {
       },
       new LocalLocationModule(),
       new InMemoryDiscoveryModule(),
+      new CoreSecurityRuntimeModule().getInMemoryModules(),
+      new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
       new MessagingServerRuntimeModule().getInMemoryModules(),
       new AuthorizationEnforcementModule().getNoOpModules(),
       new AuthenticationContextModules().getNoOpModule(),
-      new CoreSecurityRuntimeModule().getInMemoryModules(),
-      new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
       new RuntimeServerModule() {
         @Override
         protected void bindRequestValidator() {
@@ -442,6 +452,8 @@ public class RuntimeServiceRoutingTest {
           Key.get(new TypeLiteral<Codec<AccessToken>>() { }));
       InternalAccessEnforcer internalAccessEnforcer =
           secInjector.getInstance(InternalAccessEnforcer.class);
+      VerifiedPrincipalResolver principalResolver =
+          secInjector.getInstance(VerifiedPrincipalResolver.class);
 
       ProgramRunId runId = NamespaceId.DEFAULT.app("app", "1.0").workflow("wf")
           .run(RunIds.generate());
@@ -564,18 +576,26 @@ public class RuntimeServiceRoutingTest {
               Base64.getDecoder().decode(forwardedTokenValue));
           tokenManager.validateSecret(exchangedToken);
           UserIdentity exchangedIdentity = exchangedToken.getIdentifier();
-          Assert.assertEquals(UserIdentity.IdentifierType.INTERNAL,
+          Assert.assertEquals(UserIdentity.IdentifierType.RUNTIME,
               exchangedIdentity.getIdentifierType());
-          Assert.assertEquals(Constants.Security.Authentication.RUNTIME_IDENTITY,
-              exchangedIdentity.getUsername());
+          Assert.assertEquals(GSON.toJson(runId), exchangedIdentity.getUsername());
           Assert.assertEquals(RuntimeServiceRoutingHandler.EXCHANGE_TOKEN_EXPIRATION_MS,
               exchangedIdentity.getExpireTimestamp() - exchangedIdentity.getIssueTimestamp());
-          // Must be accepted by InternalAccessEnforcer
-          internalAccessEnforcer.enforce(InstanceId.SELF,
-              new Principal(Constants.Security.Authentication.RUNTIME_IDENTITY,
-                  Principal.PrincipalType.USER,
-                  new Credential(forwardedTokenValue, Credential.CredentialType.INTERNAL)),
-              StandardPermission.GET);
+          // Must resolve as run-bound RUNTIME on internal servers and be rejected by InternalAccessEnforcer
+          Principal runtimePrincipal = new Principal(
+              Constants.Security.Authentication.RUNTIME_IDENTITY,
+              Principal.PrincipalType.USER,
+              new Credential(forwardedTokenValue, Credential.CredentialType.INTERNAL));
+          ResolvedPrincipal resolved = principalResolver.resolve(runtimePrincipal);
+          Assert.assertEquals(CallerTrustTier.RUNTIME, resolved.getVerifiedCaller().getTrustTier());
+          Assert.assertEquals(runId, resolved.getVerifiedCaller().getBoundRunId().orElse(null));
+          try {
+            internalAccessEnforcer.enforce(InstanceId.SELF, runtimePrincipal,
+                StandardPermission.GET);
+            Assert.fail("Exchanged RUNTIME token must not be accepted as SYSTEM");
+          } catch (UnauthorizedException expected) {
+            // expected
+          }
 
           // Verify SecurityRequestContext was restored
           Assert.assertEquals("caller-user", SecurityRequestContext.getUserId());
@@ -657,7 +677,8 @@ public class RuntimeServiceRoutingTest {
           Assert.assertEquals("10.1.2.3", SecurityRequestContext.getUserIp());
           Assert.assertEquals(callerCred, SecurityRequestContext.getUserCredential());
 
-          // 5. Legacy-validated request forwards the original request headers unchanged
+          // 5. Legacy-validated request also strips untrusted headers and re-signs outbound hops
+          //    with a short-lived run-bound RUNTIME token so downstream services never receive legacy tokens
           RuntimeServiceRoutingHandler legacyHandler = new RuntimeServiceRoutingHandler(
               injector.getInstance(DiscoveryServiceClient.class),
               (id, req) -> ValidatedRuntimeRequest.legacy(
@@ -672,9 +693,16 @@ public class RuntimeServiceRoutingTest {
               runId.getType().getCategoryName(), runId.getProgram(), runId.getRun(), "capture");
           Map<String, String> legacyReceived = capturedHeaders.get();
           Assert.assertNotNull(legacyReceived);
-          Assert.assertEquals("should-not-forward", legacyReceived.get("x-custom-header"));
-          Assert.assertEquals(callerTokenHeader,
-              legacyReceived.get(Constants.Security.Headers.RUNTIME_TOKEN.toLowerCase()));
+          Assert.assertNull(legacyReceived.get("x-custom-header"));
+          String legacyForwarded = legacyReceived.get(
+              Constants.Security.Headers.RUNTIME_TOKEN.toLowerCase());
+          Assert.assertNotNull(legacyForwarded);
+          Assert.assertNotEquals(callerTokenHeader, legacyForwarded);
+          AccessToken legacyExchanged = tokenCodec.decode(Base64.getDecoder().decode(
+              legacyForwarded.substring((Credential.CREDENTIAL_TYPE_INTERNAL + " ").length())));
+          Assert.assertEquals(UserIdentity.IdentifierType.RUNTIME,
+              legacyExchanged.getIdentifier().getIdentifierType());
+          Assert.assertEquals(GSON.toJson(runId), legacyExchanged.getIdentifier().getUsername());
         } finally {
           SecurityRequestContext.reset();
         }
@@ -706,6 +734,7 @@ public class RuntimeServiceRoutingTest {
         new AbstractModule() {
           @Override
           protected void configure() {
+            bind(MetricsCollectionService.class).to(NoOpMetricsCollectionService.class);
             bind(Key.get(AccessEnforcer.class,
                 Names.named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER)))
                 .to(InternalAccessEnforcer.class);
@@ -725,26 +754,26 @@ public class RuntimeServiceRoutingTest {
 
       FileFetcherHttpHandlerInternal fileFetcher =
           secInjector.getInstance(FileFetcherHttpHandlerInternal.class);
-      NettyHttpService appFabricService = NettyHttpService.builder(
-              Constants.Service.APP_FABRIC_HTTP)
+      CommonNettyHttpServiceFactory httpServiceFactory =
+          secInjector.getInstance(CommonNettyHttpServiceFactory.class);
+      NettyHttpService appFabricService = httpServiceFactory.builder(
+              Constants.Service.APP_FABRIC_HTTP, ChannelAuthenticationMode.STRICT)
           .setHost(InetAddress.getLocalHost().getCanonicalHostName())
           .setExceptionHandler(new HttpExceptionHandler())
-          .setChannelPipelineModifier(new ChannelPipelineModifier() {
-            @Override
-            public void modify(ChannelPipeline pipeline) {
-              EventExecutor dispatcherExecutor = pipeline.context("dispatcher").executor();
-              pipeline.addBefore(dispatcherExecutor, "dispatcher", "authenticator",
-                  new AuthenticationChannelHandler(true, false, false, null, null));
-            }
-          })
           .setHttpHandlers(fileFetcher)
           .build();
       appFabricService.start();
+      // Unregister the shared mock APP_FABRIC_HTTP discoverable so discovery deterministically
+      // routes to appFabricService (which serves FileFetcherHttpHandlerInternal).
+      mockServiceCancellable.cancel();
       Cancellable appFabricReg = injector.getInstance(DiscoveryService.class)
           .register(URIScheme.createDiscoverable(
               Constants.Service.APP_FABRIC_HTTP, appFabricService));
       try {
         String locationPath = targetFile.toURI().getPath();
+        if (locationPath.startsWith("/")) {
+          locationPath = locationPath.substring(1);
+        }
         long now = System.currentTimeMillis();
 
         // Control: a genuine system service INTERNAL token (non-"runtime" username) downloads OK.
@@ -830,13 +859,14 @@ public class RuntimeServiceRoutingTest {
 
     AtomicReference<Map<String, String>> capturedHeaders = new AtomicReference<>();
     AtomicReference<String> capturedBody = new AtomicReference<>();
-    NettyHttpService captureService = NettyHttpService.builder("unlisted-svc")
+    String unlistedInAllowlistService = Constants.Service.METADATA_SERVICE;
+    NettyHttpService captureService = NettyHttpService.builder(unlistedInAllowlistService)
         .setHost(InetAddress.getLocalHost().getCanonicalHostName())
         .setHttpHandlers(new HeaderCaptureHandler(capturedHeaders, capturedBody))
         .build();
     captureService.start();
     Cancellable captureReg = injector.getInstance(DiscoveryService.class)
-        .register(URIScheme.createDiscoverable("unlisted-svc", captureService));
+        .register(URIScheme.createDiscoverable(unlistedInAllowlistService, captureService));
 
     AtomicInteger datasetCalls = new AtomicInteger();
     AtomicReference<String> capturedDatasetBody = new AtomicReference<>();
@@ -852,11 +882,12 @@ public class RuntimeServiceRoutingTest {
 
     try {
       String encodedPathUri = String.format(
-          "%s/runtime/namespaces/%s/apps/%s/versions/%s/%s/%s/runs/%s/services/unlisted-svc"
+          "%s/runtime/namespaces/%s/apps/%s/versions/%s/%s/%s/runs/%s/services/%s"
               + "/echo%%20path?secret=hidden",
           Constants.Gateway.INTERNAL_API_VERSION_3,
           runId.getNamespace(), runId.getApplication(), runId.getVersion(),
-          runId.getType().getCategoryName(), runId.getProgram(), runId.getRun());
+          runId.getType().getCategoryName(), runId.getProgram(), runId.getRun(),
+          unlistedInAllowlistService);
 
       // Enforcing mode: disallowed GET throws UnauthorizedException, counts, logs decoded path
       Map<String, Long> enforcingCounters = new HashMap<>();
@@ -874,7 +905,8 @@ public class RuntimeServiceRoutingTest {
       try {
         enforcingHandler.routeService(disallowedGet, responder,
             runId.getNamespace(), runId.getApplication(), runId.getVersion(),
-            runId.getType().getCategoryName(), runId.getProgram(), runId.getRun(), "unlisted-svc");
+            runId.getType().getCategoryName(), runId.getProgram(), runId.getRun(),
+            unlistedInAllowlistService);
         Assert.fail("Expected UnauthorizedException for disallowed GET");
       } catch (UnauthorizedException expected) {
         // expected
@@ -883,7 +915,7 @@ public class RuntimeServiceRoutingTest {
       Assert.assertEquals(Long.valueOf(1L),
           enforcingCounters.get(RuntimeValidationFailure.API_NOT_ALLOWED.getMetricName()));
       Mockito.verify(enforcingLogger).debug(Mockito.anyString(),
-          Mockito.eq("api_not_allowed"), Mockito.eq(runId), Mockito.eq("unlisted-svc"),
+          Mockito.eq("api_not_allowed"), Mockito.eq(runId), Mockito.eq(unlistedInAllowlistService),
           Mockito.eq("GET"), Mockito.eq("/echo path"), Mockito.eq(true));
 
       // Enforcing mode: disallowed POST via routeServiceWithBody throws UnauthorizedException
@@ -892,7 +924,8 @@ public class RuntimeServiceRoutingTest {
       try {
         enforcingHandler.routeServiceWithBody(disallowedPost, responder,
             runId.getNamespace(), runId.getApplication(), runId.getVersion(),
-            runId.getType().getCategoryName(), runId.getProgram(), runId.getRun(), "unlisted-svc");
+            runId.getType().getCategoryName(), runId.getProgram(), runId.getRun(),
+            unlistedInAllowlistService);
         Assert.fail("Expected UnauthorizedException for disallowed POST");
       } catch (UnauthorizedException expected) {
         // expected
@@ -901,7 +934,7 @@ public class RuntimeServiceRoutingTest {
       Assert.assertEquals(Long.valueOf(2L),
           enforcingCounters.get(RuntimeValidationFailure.API_NOT_ALLOWED.getMetricName()));
       Mockito.verify(enforcingLogger).debug(Mockito.anyString(),
-          Mockito.eq("api_not_allowed"), Mockito.eq(runId), Mockito.eq("unlisted-svc"),
+          Mockito.eq("api_not_allowed"), Mockito.eq(runId), Mockito.eq(unlistedInAllowlistService),
           Mockito.eq("POST"), Mockito.eq("/echo path"), Mockito.eq(true));
 
       // Enforcing mode: wrong-namespace dataset PUT via routeServiceWithBody throws 403 and logs
@@ -972,19 +1005,21 @@ public class RuntimeServiceRoutingTest {
 
       reportOnlyHandler.routeService(disallowedGet, responder,
           runId.getNamespace(), runId.getApplication(), runId.getVersion(),
-          runId.getType().getCategoryName(), runId.getProgram(), runId.getRun(), "unlisted-svc");
+          runId.getType().getCategoryName(), runId.getProgram(), runId.getRun(),
+          unlistedInAllowlistService);
       Assert.assertNotNull(capturedHeaders.get());
       Assert.assertEquals(Constants.Security.Authentication.RUNTIME_IDENTITY,
           capturedHeaders.get().get(Constants.Security.Headers.USER_ID.toLowerCase()));
       Assert.assertEquals(Long.valueOf(1L),
           reportOnlyCounters.get(RuntimeValidationFailure.API_NOT_ALLOWED.getMetricName()));
       Mockito.verify(reportOnlyLogger).debug(Mockito.anyString(),
-          Mockito.eq("api_not_allowed"), Mockito.eq(runId), Mockito.eq("unlisted-svc"),
+          Mockito.eq("api_not_allowed"), Mockito.eq(runId), Mockito.eq(unlistedInAllowlistService),
           Mockito.eq("GET"), Mockito.eq("/echo path"), Mockito.eq(false));
 
       BodyConsumer postConsumer = reportOnlyHandler.routeServiceWithBody(disallowedPost, responder,
           runId.getNamespace(), runId.getApplication(), runId.getVersion(),
-          runId.getType().getCategoryName(), runId.getProgram(), runId.getRun(), "unlisted-svc");
+          runId.getType().getCategoryName(), runId.getProgram(), runId.getRun(),
+          unlistedInAllowlistService);
       postConsumer.chunk(Unpooled.copiedBuffer("report-only-body", StandardCharsets.UTF_8),
           responder);
       postConsumer.finished(responder);
@@ -2547,6 +2582,8 @@ public class RuntimeServiceRoutingTest {
       };
       Codec<AccessToken> tokenCodec = valInjector.getInstance(
           Key.get(new TypeLiteral<Codec<AccessToken>>() { }));
+      InternalCallAuthorizer systemAuthorizer = allowedTiers ->
+          new VerifiedCaller.Builder(CallerTrustTier.SYSTEM, "system").build();
       DirectRuntimeRequestValidator realValidator = new DirectRuntimeRequestValidator(
           valConf,
           txRunner,
@@ -2555,7 +2592,8 @@ public class RuntimeServiceRoutingTest {
           valInjector.getInstance(AuthenticationContext.class),
           tokenManager,
           tokenCodec,
-          sharedReporter);
+          sharedReporter,
+          systemAuthorizer);
       RuntimeServiceRoutingHandler handler = new RuntimeServiceRoutingHandler(
           injector.getInstance(DiscoveryServiceClient.class),
           realValidator,
@@ -2926,22 +2964,37 @@ public class RuntimeServiceRoutingTest {
   public static final class ScopedServiceCaptureHandler extends AbstractHttpHandler {
 
     private final AtomicInteger calls;
+    @Nullable
+    private final AtomicReference<Map<String, String>> capturedHeaders;
 
     public ScopedServiceCaptureHandler(AtomicInteger calls) {
+      this(calls, null);
+    }
+
+    public ScopedServiceCaptureHandler(AtomicInteger calls,
+        @Nullable AtomicReference<Map<String, String>> capturedHeaders) {
       this.calls = calls;
+      this.capturedHeaders = capturedHeaders;
+    }
+
+    private void recordCall(HttpRequest req) {
+      calls.incrementAndGet();
+      if (capturedHeaders != null) {
+        capturedHeaders.set(copyHeaders(req.headers()));
+      }
     }
 
     @GET
     @Path("/v3/namespaces/{namespace}/securekeys/{name}")
     public void getSecret(HttpRequest req, HttpResponder responder) {
-      calls.incrementAndGet();
+      recordCall(req);
       responder.sendStatus(HttpResponseStatus.OK);
     }
 
     @GET
     @Path("/v3/namespaces/{namespace}/securekeys/{name}/metadata")
     public void getSecretMetadata(HttpRequest req, HttpResponder responder) {
-      calls.incrementAndGet();
+      recordCall(req);
       responder.sendStatus(HttpResponseStatus.OK);
     }
 
@@ -2949,7 +3002,7 @@ public class RuntimeServiceRoutingTest {
     @Path("/v3/namespaces/system/apps/pipeline/services/studio/methods/v1"
         + "/contexts/{namespace}/connections/{connection}")
     public void getConnection(HttpRequest req, HttpResponder responder) {
-      calls.incrementAndGet();
+      recordCall(req);
       responder.sendStatus(HttpResponseStatus.OK);
     }
 
@@ -2957,9 +3010,174 @@ public class RuntimeServiceRoutingTest {
     @Path("/v3/namespaces/system/apps/pipeline/services/studio/methods/v1"
         + "/oauth/provider/{provider}/credential/{credential}")
     public void getOauth(HttpRequest req, HttpResponder responder) {
-      calls.incrementAndGet();
+      recordCall(req);
       responder.sendStatus(HttpResponseStatus.OK);
     }
+  }
+
+  @Test
+  public void testDisallowedServiceRejectedWithForbidden() throws IOException, UnauthorizedException {
+    ProgramRunId programRunId = NamespaceId.DEFAULT.app("app", "1.0")
+        .workflow("workflow").run(RunIds.generate());
+    mockRemoteAuthenticatorProvider.setAuthenticator(new MockRemoteAuthenticator(programRunId));
+
+    RemoteClient remoteClient = injector.getInstance(RemoteClientFactory.class).createRemoteClient(
+        Constants.Service.RUNTIME,
+        DefaultHttpRequestConfig.DEFAULT,
+        Constants.Gateway.INTERNAL_API_VERSION_3 + "/runtime/namespaces");
+
+    for (String disallowedService : Arrays.asList(
+        "mock",
+        Constants.Service.DATASET_EXECUTOR,
+        Constants.Service.INTERNAL_ROUTER,
+        Constants.Service.RUNTIME,
+        Constants.Service.PREVIEW_HTTP,
+        ServiceDiscoverable.getName("default", "userApp", ProgramType.SERVICE, "userSvc"),
+        ServiceDiscoverable.getName("default", "userApp", ProgramType.SPARK, "userSpark"),
+        "svc.SYSTEM.pipeline.studio",
+        "svc.malformed")) {
+      io.cdap.common.http.HttpRequest request = remoteClient.requestBuilder(
+          HttpMethod.GET,
+          String.format("%s/apps/%s/versions/%s/%s/%s/runs/%s/services/%s/ping",
+              programRunId.getNamespace(), programRunId.getApplication(),
+              programRunId.getVersion(), programRunId.getType().getCategoryName(),
+              programRunId.getProgram(), programRunId.getRun(), disallowedService))
+          .build();
+      try {
+        remoteClient.execute(request);
+        Assert.fail("Expected UnauthorizedException (403) for disallowed service "
+            + disallowedService);
+      } catch (UnauthorizedException expected) {
+        // expected
+      }
+    }
+
+    // Real system-namespace ServiceDiscoverable names (svc.system.* & spk.system.*) MUST be allowed
+    DiscoveryService discoveryService = injector.getInstance(DiscoveryService.class);
+    String sysService = ServiceDiscoverable.getName(
+        "system", "pipeline", ProgramType.SERVICE, "studio");
+    String sysSpark = ServiceDiscoverable.getName(
+        "system", "pipeline", ProgramType.SPARK, "sparksvc");
+    Cancellable c1 = discoveryService.register(URIScheme.createDiscoverable(sysService, mockService));
+    Cancellable c2 = discoveryService.register(URIScheme.createDiscoverable(sysSpark, mockService));
+    try {
+      for (String allowedSys : Arrays.asList(sysService, sysSpark)) {
+        io.cdap.common.http.HttpRequest req = remoteClient.requestBuilder(
+            HttpMethod.GET,
+            String.format("%s/apps/%s/versions/%s/%s/%s/runs/%s/services/%s/ping",
+                programRunId.getNamespace(), programRunId.getApplication(),
+                programRunId.getVersion(), programRunId.getType().getCategoryName(),
+                programRunId.getProgram(), programRunId.getRun(), allowedSys))
+            .build();
+        Assert.assertEquals(200, remoteClient.execute(req).getResponseCode());
+      }
+    } finally {
+      c1.cancel();
+      c2.cancel();
+    }
+  }
+
+  /**
+   * Verifies that {@link RuntimeServiceRoutingHandler} mints a single-credential
+   * {@code oauth:<provider>/<credential>} claim onto the short-lived exchanged {@code RUNTIME}
+   * token ONLY when routing an allowlisted OAuth credential read, and omits it on non-OAuth
+   * callbacks (such as connection reads).
+   */
+  @Test
+  public void testExchangedRuntimeTokenCarriesOAuthClaimOnlyForOAuthCallbacks() throws Exception {
+    ProgramRunId runId = NamespaceId.DEFAULT.app("app", "1.0").workflow("wf")
+        .run(RunIds.generate());
+    TokenManager tokenManager = injector.getInstance(TokenManager.class);
+    boolean startedTokenManager = false;
+    if (!tokenManager.isRunning()) {
+      Services.startAndWait(tokenManager);
+      startedTokenManager = true;
+    }
+    Codec<AccessToken> accessTokenCodec = injector.getInstance(
+        Key.get(new TypeLiteral<Codec<AccessToken>>() { }));
+    TokenClaimsCodec claimsCodec = new TokenClaimsCodec();
+
+    AtomicInteger downstreamCalls = new AtomicInteger();
+    AtomicReference<Map<String, String>> capturedHeaders = new AtomicReference<>();
+    NettyHttpService studioHttp = NettyHttpService.builder(STUDIO_SERVICE)
+        .setHost(InetAddress.getLocalHost().getCanonicalHostName())
+        .setHttpHandlers(new ScopedServiceCaptureHandler(downstreamCalls, capturedHeaders))
+        .build();
+    studioHttp.start();
+    Cancellable studioReg = injector.getInstance(DiscoveryService.class)
+        .register(URIScheme.createDiscoverable(STUDIO_SERVICE, studioHttp));
+    try {
+      RuntimeCallbackAllowlist allowlist = new RuntimeCallbackAllowlist(CConfiguration.create());
+      RuntimeScopes scopes = new RuntimeScopes(
+          Collections.singleton("conn_1"),
+          Collections.singleton("github/cred-ok"),
+          Collections.emptySet(),
+          false);
+      RuntimeServiceRoutingHandler handler = new RuntimeServiceRoutingHandler(
+          injector.getInstance(DiscoveryServiceClient.class),
+          (id, req) -> ValidatedRuntimeRequest.runtimeToken(
+              new ProgramRunInfo(ProgramRunStatus.RUNNING), runId, scopes),
+          tokenManager,
+          accessTokenCodec,
+          allowlist,
+          createReporter(true, new HashMap<>(), Mockito.mock(Logger.class)));
+
+      // 1. OAuth callback: exchanged RUNTIME token carries exact oauth:github/cred-ok claim
+      String oauthUri = serviceUri(runId, STUDIO_SERVICE,
+          "/v3/namespaces/system/apps/pipeline/services/studio/methods/v1/oauth/provider/github"
+              + "/credential/cred-ok");
+      routeGet(handler, runId, STUDIO_SERVICE, oauthUri);
+      Assert.assertEquals(1, downstreamCalls.get());
+      UserIdentity oauthIdentity = decodeExchangedRuntimeToken(
+          capturedHeaders.get(), accessTokenCodec, tokenManager);
+      Assert.assertEquals(UserIdentity.IdentifierType.RUNTIME, oauthIdentity.getIdentifierType());
+      Assert.assertEquals(claimsCodec.encodeRuntimeUsername(runId), oauthIdentity.getUsername());
+      Assert.assertEquals(Collections.singletonList("oauth:github/cred-ok"),
+          oauthIdentity.getGroups());
+      Assert.assertEquals("github/cred-ok",
+          claimsCodec.parseClaims(oauthIdentity.getGroups()).getAllowedOAuthCredential().orElse(null));
+
+      // 2. Connection callback: exchanged RUNTIME token carries NO oauth: claim
+      capturedHeaders.set(null);
+      String connUri = serviceUri(runId, STUDIO_SERVICE,
+          "/v3/namespaces/system/apps/pipeline/services/studio/methods/v1/contexts/default"
+              + "/connections/conn-1");
+      routeGet(handler, runId, STUDIO_SERVICE, connUri);
+      Assert.assertEquals(2, downstreamCalls.get());
+      UserIdentity connIdentity = decodeExchangedRuntimeToken(
+          capturedHeaders.get(), accessTokenCodec, tokenManager);
+      Assert.assertEquals(UserIdentity.IdentifierType.RUNTIME, connIdentity.getIdentifierType());
+      Assert.assertTrue("Connection callback must not mint oauth: claims",
+          connIdentity.getGroups().isEmpty());
+
+      // 3. Out-of-scope OAuth callback: rejected before minting or forwarding
+      String deniedOauthUri = serviceUri(runId, STUDIO_SERVICE,
+          "/v3/namespaces/system/apps/pipeline/services/studio/methods/v1/oauth/provider/github"
+              + "/credential/cred-denied");
+      assertGetUnauthorized(handler, runId, STUDIO_SERVICE, deniedOauthUri,
+          "OAuth credential access is not allowed by runtime scopes", "cred-denied");
+      Assert.assertEquals(2, downstreamCalls.get());
+    } finally {
+      studioReg.cancel();
+      studioHttp.stop();
+      if (startedTokenManager) {
+        tokenManager.stopAsync().awaitTerminated();
+      }
+    }
+  }
+
+  private static UserIdentity decodeExchangedRuntimeToken(Map<String, String> headers,
+      Codec<AccessToken> accessTokenCodec, TokenManager tokenManager) throws Exception {
+    Assert.assertNotNull("Expected captured downstream headers", headers);
+    String rawHeader = headers.get(
+        Constants.Security.Headers.RUNTIME_TOKEN.toLowerCase(Locale.ROOT));
+    Assert.assertNotNull("Expected X-CDAP-Runtime-Token header", rawHeader);
+    String prefix = Credential.CREDENTIAL_TYPE_INTERNAL + " ";
+    Assert.assertTrue("Expected internal token prefix", rawHeader.startsWith(prefix));
+    byte[] decoded = Base64.getDecoder().decode(rawHeader.substring(prefix.length()));
+    AccessToken token = accessTokenCodec.decode(decoded);
+    tokenManager.validateSecret(token);
+    return token.getIdentifier();
   }
 
   /**

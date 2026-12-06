@@ -32,6 +32,9 @@ import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.io.Codec;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
+import io.cdap.cdap.common.security.auth.VerifiedCaller;
 import io.cdap.cdap.internal.app.runtime.ProgramOptionConstants;
 import io.cdap.cdap.internal.app.store.AppMetadataStore;
 import io.cdap.cdap.internal.app.store.RunRecordDetail;
@@ -59,20 +62,28 @@ import io.netty.handler.codec.http.HttpRequest;
 import java.io.IOException;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * A {@link RuntimeRequestValidator} implementation that reads from the runtime table directly.
+ * A {@link RuntimeRequestValidator} implementation that enforces verified caller trust tiers via
+ * {@link InternalCallAuthorizer} when internal auth is enabled, validates {@code RUNTIME} token
+ * run-binding and {@link RuntimeScopes}, and checks run liveness against the runtime metadata
+ * table.
  */
 public final class DirectRuntimeRequestValidator implements RuntimeRequestValidator {
 
   private static final Logger LOG = LoggerFactory.getLogger(DirectRuntimeRequestValidator.class);
   private static final Gson GSON = new Gson();
+  private static final Set<CallerTrustTier> ALLOWED_TIERS =
+      EnumSet.of(CallerTrustTier.SYSTEM, CallerTrustTier.RUNTIME);
 
   private final boolean internalAuthEnabled;
   private final TransactionRunner txRunner;
@@ -83,21 +94,38 @@ public final class DirectRuntimeRequestValidator implements RuntimeRequestValida
   private final TokenManager tokenManager;
   private final Codec<AccessToken> accessTokenCodec;
   private final RuntimeValidationReporter validationReporter;
+  private final InternalCallAuthorizer internalCallAuthorizer;
 
+  /**
+   * Constructs a {@link DirectRuntimeRequestValidator}.
+   *
+   * @param cConf cluster configuration
+   * @param txRunner transaction runner for reading local runtime metadata
+   * @param runRecordFetcher fallback remote run-record fetcher
+   * @param accessEnforcer access enforcer used when internal auth is disabled
+   * @param authenticationContext authentication context used when internal auth is disabled
+   * @param tokenManager token manager verifying {@code RUNTIME} access tokens
+   * @param accessTokenCodec exposed {@code Codec<AccessToken>}
+   * @param validationReporter reporter tracking runtime token validation failures
+   * @param internalCallAuthorizer authorizer enforcing {@code SYSTEM} or {@code RUNTIME} callers
+   */
   @Inject
   DirectRuntimeRequestValidator(CConfiguration cConf, TransactionRunner txRunner,
       ProgramRunRecordFetcher runRecordFetcher,
       AccessEnforcer accessEnforcer, AuthenticationContext authenticationContext,
       TokenManager tokenManager, Codec<AccessToken> accessTokenCodec,
-      RuntimeValidationReporter validationReporter) {
+      RuntimeValidationReporter validationReporter,
+      InternalCallAuthorizer internalCallAuthorizer) {
     this.internalAuthEnabled = SecurityUtil.isInternalAuthEnabled(cConf);
-    this.txRunner = txRunner;
-    this.runRecordFetcher = runRecordFetcher;
+    this.txRunner = Objects.requireNonNull(txRunner, "txRunner");
+    this.runRecordFetcher = Objects.requireNonNull(runRecordFetcher, "runRecordFetcher");
     this.accessEnforcer = accessEnforcer;
     this.authenticationContext = authenticationContext;
     this.tokenManager = tokenManager;
     this.accessTokenCodec = accessTokenCodec;
     this.validationReporter = validationReporter;
+    this.internalCallAuthorizer = Objects.requireNonNull(internalCallAuthorizer,
+        "internalCallAuthorizer");
 
     // Configure the cache with expiry the poll time.
     // This helps reduce the actual lookup for a burst of requests within one poll interval,
@@ -118,11 +146,24 @@ public final class DirectRuntimeRequestValidator implements RuntimeRequestValida
   @Override
   public ValidatedRuntimeRequest validate(ProgramRunId programRunId, HttpRequest request)
       throws BadRequestException, AccessException, GoneException {
-    AccessToken runtimeToken = internalAuthEnabled ? extractRuntimeToken(request) : null;
-    if (runtimeToken == null) {
-      return validateLegacyRequest(programRunId, request);
+    if (!internalAuthEnabled) {
+      accessEnforcer.enforce(programRunId, authenticationContext.getPrincipal(),
+          StandardPermission.GET);
+      RunLookupResult urlRunResult = lookupForRequest(programRunId);
+      ProgramRunInfo runInfo = requireActiveForRequest(programRunId, urlRunResult);
+      return ValidatedRuntimeRequest.legacy(runInfo);
     }
-    return validateRuntimeTokenRequest(programRunId, request, runtimeToken);
+
+    VerifiedCaller caller = internalCallAuthorizer.requireTier(ALLOWED_TIERS);
+    AccessToken runtimeToken = extractRuntimeToken(request);
+    if (runtimeToken != null) {
+      return validateRuntimeTokenRequest(programRunId, request, runtimeToken);
+    }
+    ProgramRunId boundRunId = caller.getBoundRunId().orElse(null);
+    if (caller.getTrustTier() == CallerTrustTier.RUNTIME && boundRunId != null) {
+      return validateVerifiedRuntimeRun(programRunId, request, boundRunId);
+    }
+    return validateLegacyRequest(programRunId, request);
   }
 
   @Override
@@ -157,16 +198,14 @@ public final class DirectRuntimeRequestValidator implements RuntimeRequestValida
     return Optional.ofNullable(loaded.getTopLevelRun());
   }
 
+  /**
+   * Validates a request authenticated via a legacy cutover token or {@code SYSTEM} caller when
+   * internal auth is enabled (after {@link InternalCallAuthorizer} has verified caller tier).
+   */
   private ValidatedRuntimeRequest validateLegacyRequest(ProgramRunId urlRunId, HttpRequest request)
       throws BadRequestException, AccessException, GoneException {
-    // Enforce access before any local or remote run-record lookup so unauthorized calls fail fast.
-    accessEnforcer.enforce(urlRunId, authenticationContext.getPrincipal(), StandardPermission.GET);
     RunLookupResult urlRunResult = lookupForRequest(urlRunId);
     ProgramRunInfo runInfo = requireActiveForRequest(urlRunId, urlRunResult);
-
-    if (!internalAuthEnabled) {
-      return ValidatedRuntimeRequest.legacy(runInfo);
-    }
 
     ProgramRunId topRun = urlRunResult.getTopLevelRun();
     boolean hasScopesArg = urlRunId.equals(topRun)
@@ -194,7 +233,16 @@ public final class DirectRuntimeRequestValidator implements RuntimeRequestValida
     if (tokenRunId == null) {
       throw new UnauthenticatedException("Runtime token identity is not a valid program run id");
     }
+    return validateVerifiedRuntimeRun(urlRunId, request, tokenRunId);
+  }
 
+  /**
+   * Validates run liveness, URL/inner-run ownership, and persisted {@link RuntimeScopes} for a
+   * cryptographically verified {@code RUNTIME} caller bound to {@code tokenRunId}.
+   */
+  private ValidatedRuntimeRequest validateVerifiedRuntimeRun(ProgramRunId urlRunId,
+      HttpRequest request, ProgramRunId tokenRunId)
+      throws BadRequestException, AccessException, GoneException {
     RunLookupResult tokenRunResult = lookupForRequest(tokenRunId);
     ProgramRunInfo tokenRunInfo = requireActiveForRequest(tokenRunId, tokenRunResult);
 

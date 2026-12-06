@@ -40,8 +40,10 @@ import io.cdap.cdap.common.internal.remote.NoOpRemoteAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.service.ServiceDiscoverable;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.gateway.handlers.PingHandler;
+import io.cdap.cdap.proto.ProgramType;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.spi.authenticator.RemoteAuthenticator;
@@ -73,7 +75,7 @@ public class InternalServiceRoutingHandlerTest {
   @ClassRule
   public static final TemporaryFolder TEMP_FOLDER = new TemporaryFolder();
 
-  private static final String MOCK_SERVICE = "mock";
+  private static final String MOCK_SERVICE = Constants.Service.APP_FABRIC_HTTP;
 
   private Injector injector;
   private InternalRouterService internalRouterService;
@@ -196,7 +198,7 @@ public class InternalServiceRoutingHandlerTest {
     URL url = remoteClient.resolve("mock");
     HttpResponse response = remoteClient.execute(request);
 
-    Assert.assertEquals(url.getPath(), "/v3Internal/router/services/mock/mock");
+    Assert.assertEquals(url.getPath(), "/v3Internal/router/services/" + MOCK_SERVICE + "/mock");
     Assert.assertEquals(status, response.getResponseCode());
   }
 
@@ -231,5 +233,56 @@ public class InternalServiceRoutingHandlerTest {
 
     HttpResponse response = remoteClient.execute(request);
     Assert.assertTrue(response.getResponseBodyAsString().contains("abc d"));
+  }
+
+  @Test
+  public void testDisallowedServiceRejectedWithForbidden() throws IOException, UnauthorizedException {
+    RemoteClient remoteClient = injector.getInstance(RemoteClientFactory.class)
+        .createRemoteClient(
+            Constants.Service.INTERNAL_ROUTER,
+            DefaultHttpRequestConfig.DEFAULT,
+            Constants.Gateway.INTERNAL_API_VERSION_3 + "/router");
+
+    for (String disallowedService : Arrays.asList(
+        "mock",
+        Constants.Service.DATASET_EXECUTOR,
+        Constants.Service.INTERNAL_ROUTER,
+        Constants.Service.RUNTIME,
+        ServiceDiscoverable.getName(
+            "default", "userApp", ProgramType.SERVICE, "userSvc"),
+        ServiceDiscoverable.getName(
+            "default", "userApp", ProgramType.SPARK, "userSpark"),
+        "svc.SYSTEM.pipeline.studio",
+        "svc.malformed")) {
+      HttpRequest request = remoteClient.requestBuilder(
+          HttpMethod.GET, String.format("services/%s/ping", disallowedService)).build();
+      try {
+        remoteClient.execute(request);
+        Assert.fail("Expected UnauthorizedException (403) for disallowed service "
+            + disallowedService);
+      } catch (UnauthorizedException expected) {
+        // expected
+      }
+    }
+
+    // Real system-namespace ServiceDiscoverable names (svc.system.* & spk.system.*) MUST be allowed
+    DiscoveryService discoveryService = injector.getInstance(DiscoveryService.class);
+    String sysService = ServiceDiscoverable.getName(
+        "system", "pipeline", ProgramType.SERVICE, "studio");
+    String sysSpark = ServiceDiscoverable.getName(
+        "system", "pipeline", ProgramType.SPARK, "sparksvc");
+    Cancellable c1 = discoveryService.register(URIScheme.createDiscoverable(sysService, mockService));
+    Cancellable c2 = discoveryService.register(URIScheme.createDiscoverable(sysSpark, mockService));
+    try {
+      Assert.assertEquals(200, remoteClient.execute(
+          remoteClient.requestBuilder(HttpMethod.GET,
+              String.format("services/%s/ping", sysService)).build()).getResponseCode());
+      Assert.assertEquals(200, remoteClient.execute(
+          remoteClient.requestBuilder(HttpMethod.GET,
+              String.format("services/%s/ping", sysSpark)).build()).getResponseCode());
+    } finally {
+      c1.cancel();
+      c2.cancel();
+    }
   }
 }
