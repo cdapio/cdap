@@ -22,7 +22,7 @@ import com.google.inject.Injector;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
+import io.cdap.cdap.common.encryption.DisabledCredentialCipherService;
 import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.internal.guice.AppFabricTestModule;
@@ -76,7 +76,7 @@ class RouterResource extends ExternalResource {
         new NettyRouter(cConf, sConf, InetAddresses.forString(hostname),
             new RouterServiceLookup(cConf, (DiscoveryServiceClient) discoveryService,
                 new RouterPathLookup()),
-            mockValidator, extractor, discoveryServiceClient, new NoOpAeadCipher());
+            mockValidator, extractor, discoveryServiceClient, new DisabledCredentialCipherService());
     Services.startAndWait(router);
   }
 

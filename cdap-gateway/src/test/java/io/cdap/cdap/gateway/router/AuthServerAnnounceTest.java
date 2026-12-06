@@ -25,7 +25,7 @@ import com.google.inject.Injector;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
+import io.cdap.cdap.common.encryption.DisabledCredentialCipherService;
 import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.internal.guava.reflect.TypeToken;
@@ -144,7 +144,7 @@ public class AuthServerAnnounceTest {
           new NettyRouter(cConf, sConfiguration, InetAddresses.forString(hostname),
               new RouterServiceLookup(cConf, (DiscoveryServiceClient) discoveryService,
                   new RouterPathLookup()),
-              validator, userIdentityExtractor, discoveryServiceClient, new NoOpAeadCipher());
+              validator, userIdentityExtractor, discoveryServiceClient, new DisabledCredentialCipherService());
       Services.startAndWait(router);
     }
 
