@@ -22,6 +22,8 @@ import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import java.util.Collections;
 import java.util.Map;
+import java.util.Objects;
+import java.util.function.Supplier;
 
 /**
  * Default implementation of {@link MetricsWriterContext}.
@@ -30,20 +32,45 @@ public class DefaultMetricsWriterContext implements MetricsWriterContext {
 
   private final MetricsContext metricsContext;
   private final Map<String, String> properties;
+  private final Supplier<Map<String, String>> tokenAuthHeadersSupplier;
 
   public DefaultMetricsWriterContext(MetricsContext metricsContext, CConfiguration cConf,
       String metricsWriterId) {
+    this(metricsContext, cConf, metricsWriterId, Collections::emptyMap);
+  }
+
+  /**
+   * Creates a {@link DefaultMetricsWriterContext} with a remote token-endpoint authentication
+   * header supplier.
+   *
+   * @param metricsContext           metrics context
+   * @param cConf                    cluster configuration
+   * @param metricsWriterId          metrics writer extension id
+   * @param tokenAuthHeadersSupplier supplier of HTTP authentication headers for remote
+   *                                 token-endpoint calls
+   */
+  public DefaultMetricsWriterContext(MetricsContext metricsContext, CConfiguration cConf,
+      String metricsWriterId, Supplier<Map<String, String>> tokenAuthHeadersSupplier) {
     this.metricsContext = metricsContext;
     String prefix = String.format("%s%s.", Constants.Metrics.METRICS_WRITER_PREFIX,
         metricsWriterId);
     this.properties = Collections.unmodifiableMap(cConf.getPropsWithPrefix(prefix));
+    this.tokenAuthHeadersSupplier = Objects.requireNonNull(
+        tokenAuthHeadersSupplier, "tokenAuthHeadersSupplier");
   }
 
+  @Override
   public MetricsContext getMetricsContext() {
     return metricsContext;
   }
 
+  @Override
   public Map<String, String> getProperties() {
     return properties;
+  }
+
+  @Override
+  public Map<String, String> getTokenEndpointAuthHeaders() {
+    return tokenAuthHeadersSupplier.get();
   }
 }

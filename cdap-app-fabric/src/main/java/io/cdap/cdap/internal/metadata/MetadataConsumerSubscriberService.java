@@ -29,6 +29,7 @@ import io.cdap.cdap.common.ConflictException;
 import io.cdap.cdap.common.app.RunIds;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.security.auth.TaskWorkerClientAuthHeaders;
 import io.cdap.cdap.common.service.RetryStrategies;
 import io.cdap.cdap.common.utils.ImmutablePair;
 import io.cdap.cdap.data2.metadata.lineage.field.EndPointField;
@@ -64,6 +65,7 @@ import java.util.Iterator;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import javax.annotation.Nullable;
@@ -92,6 +94,7 @@ public class MetadataConsumerSubscriberService extends AbstractMessagingSubscrib
   private final CConfiguration cConf;
   private final MetadataConsumerExtensionLoader provider;
   private final MetricsCollectionService metricsCollectionService;
+  private volatile Supplier<Map<String, String>> tokenAuthHeadersSupplier = Collections::emptyMap;
 
   private String conflictMessageId;
   private int conflictCount;
@@ -120,6 +123,17 @@ public class MetadataConsumerSubscriberService extends AbstractMessagingSubscrib
     this.cConf = cConf;
     this.provider = provider;
     this.metricsCollectionService = metricsCollectionService;
+  }
+
+  /**
+   * Optionally injects {@link TaskWorkerClientAuthHeaders} used to authenticate remote
+   * token-endpoint calls made by metadata consumer extensions.
+   *
+   * @param authHeaders remote token-endpoint authentication header supplier
+   */
+  @Inject(optional = true)
+  public void setTaskWorkerClientAuthHeaders(@Nullable TaskWorkerClientAuthHeaders authHeaders) {
+    this.tokenAuthHeadersSupplier = authHeaders != null ? authHeaders : Collections::emptyMap;
   }
 
   @Override
@@ -193,7 +207,8 @@ public class MetadataConsumerSubscriberService extends AbstractMessagingSubscrib
       MetadataMessageProcessor processor = processors.computeIfAbsent(message.getType(), type -> {
         if (type == MetadataMessage.Type.FIELD_LINEAGE) {
           return new FieldLineageProcessor(this.cConf, this.provider.loadMetadataConsumers(),
-                                           this.metricsCollectionService);
+                                           this.metricsCollectionService,
+                                           () -> tokenAuthHeadersSupplier.get());
         }
         return null;
       });
@@ -230,12 +245,15 @@ public class MetadataConsumerSubscriberService extends AbstractMessagingSubscrib
     private final CConfiguration cConf;
     private final Map<String, MetadataConsumer> consumers;
     private final MetricsCollectionService metricsCollectionService;
+    private final Supplier<Map<String, String>> tokenAuthHeadersSupplier;
 
     FieldLineageProcessor(CConfiguration cConf, Map<String, MetadataConsumer> consumers,
-                          MetricsCollectionService metricsCollectionService) {
+                          MetricsCollectionService metricsCollectionService,
+                          Supplier<Map<String, String>> tokenAuthHeadersSupplier) {
       this.cConf = cConf;
       this.consumers = consumers;
       this.metricsCollectionService = metricsCollectionService;
+      this.tokenAuthHeadersSupplier = tokenAuthHeadersSupplier;
     }
 
     @Override
@@ -276,7 +294,8 @@ public class MetadataConsumerSubscriberService extends AbstractMessagingSubscrib
       this.consumers.forEach((key, consumer) -> {
         DefaultMetadataConsumerContext metadataConsumerContext =
           new DefaultMetadataConsumerContext(cConf, consumer.getName(), this.metricsCollectionService,
-                                             run.getNamespace(), run.getApplication());
+                                             run.getNamespace(), run.getApplication(),
+                                             tokenAuthHeadersSupplier);
         MetadataConsumerMetrics metrics = metadataConsumerContext.getMetrics(Collections.emptyMap());
         try {
           metrics.increment("metadata.consumer.calls.attempted", 1);

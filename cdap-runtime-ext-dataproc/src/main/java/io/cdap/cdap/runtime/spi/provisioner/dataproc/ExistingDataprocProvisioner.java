@@ -55,7 +55,7 @@ public class ExistingDataprocProvisioner extends AbstractDataprocProvisioner {
   public void validateProperties(Map<String, String> properties) {
     validateNoSystemOnlyProperties(properties);
     // Creates the DataprocConf for validation
-    DataprocConf.create(properties);
+    createDataprocConf(properties);
 
     String clusterName = properties.get(CLUSTER_NAME);
     if (Strings.isNullOrEmpty(clusterName)) {
@@ -72,7 +72,7 @@ public class ExistingDataprocProvisioner extends AbstractDataprocProvisioner {
   public Cluster createCluster(ProvisionerContext context) throws Exception {
     rejectSshMonitorType(context);
     Map<String, String> contextProperties = createContextProperties(context);
-    DataprocConf conf = DataprocConf.create(contextProperties);
+    DataprocConf conf = createDataprocConf(contextProperties);
 
     String clusterName = contextProperties.get(CLUSTER_NAME);
     try (DataprocClient client = CLIENT_FACTORY.create(conf, context.getErrorCategory())) {
@@ -146,7 +146,7 @@ public class ExistingDataprocProvisioner extends AbstractDataprocProvisioner {
     if (cluster.getStatus() == ClusterStatus.CREATING) {
       return PollingStrategies.fixedInterval(0, TimeUnit.SECONDS);
     }
-    DataprocConf conf = DataprocConf.create(createContextProperties(context));
+    DataprocConf conf = createDataprocConf(createContextProperties(context));
     return PollingStrategies.fixedInterval(conf.getPollInterval(), TimeUnit.SECONDS);
   }
 }

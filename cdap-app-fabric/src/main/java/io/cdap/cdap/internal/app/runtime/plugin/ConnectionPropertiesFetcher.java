@@ -30,6 +30,7 @@ import io.cdap.cdap.common.service.ServiceDiscoverable;
 import io.cdap.cdap.proto.ProgramType;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.security.authorization.AuthorizationUtil;
+import io.cdap.cdap.security.spi.authentication.UnauthenticatedException;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.common.http.HttpMethod;
 import io.cdap.common.http.HttpRequest;
@@ -122,7 +123,8 @@ public class ConnectionPropertiesFetcher {
         HttpRequest request = remoteClient.requestBuilder(HttpMethod.GET, resource).build();
         return remoteClient.execute(request, Idempotency.NONE);
       });
-    } catch (ServiceUnavailableException | ServiceException | UnauthorizedException e) {
+    } catch (ServiceUnavailableException | ServiceException
+        | UnauthenticatedException | UnauthorizedException e) {
       throw new IOException("Failed to fetch connection '" + connectionName
           + "' in namespace '" + namespace + "'", e);
     }

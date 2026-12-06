@@ -41,7 +41,7 @@ import io.cdap.cdap.common.app.RunIds;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
-import io.cdap.cdap.common.encryption.AeadCipher;
+import io.cdap.cdap.common.encryption.CredentialCipherService;
 import io.cdap.cdap.common.namespace.NamespaceAdmin;
 import io.cdap.cdap.data2.datafabric.dataset.service.DatasetService;
 import io.cdap.cdap.data2.datafabric.dataset.service.executor.DatasetOpExecutorService;
@@ -116,7 +116,7 @@ public class PreviewJvmOptsTest {
         mock(MessagingService.class),
         mock(PreviewDataCleanupService.class),
         mock(MetricsCollectionService.class),
-        mock(AeadCipher.class)) {
+        mock(CredentialCipherService.class)) {
       @Override
       protected void startUp() {
         // no-op for unit test

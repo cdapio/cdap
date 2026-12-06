@@ -29,6 +29,7 @@ import io.cdap.cdap.common.service.Retries;
 import io.cdap.cdap.common.service.RetryStrategies;
 import io.cdap.cdap.common.service.RetryStrategy;
 import io.cdap.cdap.proto.id.ApplicationId;
+import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import java.io.IOException;
 import java.util.Optional;
@@ -123,6 +124,8 @@ public class PreviewRunnerService extends AbstractExecutionThreadService {
         // This is a system error not caused by the app, hence log an error
         LOG.error("Failed to execute preview", e);
         previewApp = null;
+      } finally {
+        SecurityRequestContext.reset();
       }
     }
   }

@@ -46,6 +46,7 @@ import io.cdap.cdap.common.logging.LogSamplers;
 import io.cdap.cdap.common.logging.Loggers;
 import io.cdap.cdap.common.logging.LoggingContext;
 import io.cdap.cdap.common.logging.LoggingContextAccessor;
+import io.cdap.cdap.common.security.auth.TaskWorkerClientAuthHeaders;
 import io.cdap.cdap.common.service.Retries;
 import io.cdap.cdap.common.service.RetryStrategies;
 import io.cdap.cdap.common.utils.ProjectInfo;
@@ -102,6 +103,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import org.apache.twill.common.Cancellable;
@@ -143,6 +145,7 @@ public class ProvisioningService extends AbstractIdleService {
   // Using this latch to ensure that the `initializeProvisionersAndExecutors` is completed before provision/deprovision
   // methods are called from other services.  
   private final CountDownLatch initializeLatch = new CountDownLatch(1);
+  private volatile Supplier<Map<String, String>> tokenAuthHeadersSupplier = Collections::emptyMap;
 
   @Inject
   ProvisioningService(CConfiguration cConf, ProvisionerProvider provisionerProvider,
@@ -171,6 +174,17 @@ public class ProvisioningService extends AbstractIdleService {
         LOG.error("Error cleaning up provisioning task {}", programRunId.toString(), e);
       }
     };
+  }
+
+  /**
+   * Optionally injects {@link TaskWorkerClientAuthHeaders} used to authenticate remote
+   * token-endpoint calls made by provisioner extensions.
+   *
+   * @param authHeaders remote token-endpoint authentication header supplier
+   */
+  @Inject(optional = true)
+  public void setTaskWorkerClientAuthHeaders(@Nullable TaskWorkerClientAuthHeaders authHeaders) {
+    this.tokenAuthHeadersSupplier = authHeaders != null ? authHeaders : Collections::emptyMap;
   }
 
   @Override
@@ -549,7 +563,7 @@ public class ProvisioningService extends AbstractIdleService {
       String provisionerName = provisionerEntry.getKey();
       Provisioner provisioner = provisionerEntry.getValue();
       ProvisionerSystemContext provisionerSystemContext = new DefaultSystemProvisionerContext(cConf,
-          provisionerName);
+          provisionerName, () -> tokenAuthHeadersSupplier.get());
       try {
         provisioner.initialize(provisionerSystemContext);
       } catch (RuntimeException e) {

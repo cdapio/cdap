@@ -25,6 +25,7 @@ import io.cdap.cdap.api.metrics.MetricsContext;
 import io.cdap.cdap.api.metrics.MetricsWriter;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.security.auth.TaskWorkerClientAuthHeaders;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.internal.io.DatumReaderFactory;
 import io.cdap.cdap.internal.io.SchemaGenerator;
@@ -33,10 +34,13 @@ import io.cdap.cdap.metrics.process.loader.MetricsWriterProvider;
 import io.cdap.cdap.metrics.store.MetricDatasetFactory;
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
+import javax.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -61,6 +65,7 @@ public class MessagingMetricsProcessorManagerService extends AbstractIdleService
   private final MetricsContext metricsContext;
   private final long metricsProcessIntervalMillis;
   private final Integer instanceId;
+  private volatile Supplier<Map<String, String>> tokenAuthHeadersSupplier = Collections::emptyMap;
 
   @Inject
   MessagingMetricsProcessorManagerService(CConfiguration cConf,
@@ -107,11 +112,22 @@ public class MessagingMetricsProcessorManagerService extends AbstractIdleService
     this.instanceId = instanceId;
   }
 
+  /**
+   * Optionally injects {@link TaskWorkerClientAuthHeaders} used to authenticate remote
+   * token-endpoint calls made by metrics writer extensions.
+   *
+   * @param authHeaders remote token-endpoint authentication header supplier
+   */
+  @Inject(optional = true)
+  public void setTaskWorkerClientAuthHeaders(@Nullable TaskWorkerClientAuthHeaders authHeaders) {
+    this.tokenAuthHeadersSupplier = authHeaders != null ? authHeaders : Collections::emptyMap;
+  }
+
   @Override
   protected void startUp() throws Exception {
     MetricStoreMetricsWriter metricsWriter = new MetricStoreMetricsWriter(metricStore);
     DefaultMetricsWriterContext context = new DefaultMetricsWriterContext(metricsContext,
-        cConf, metricsWriter.getID());
+        cConf, metricsWriter.getID(), () -> tokenAuthHeadersSupplier.get());
     metricsWriter.initialize(context);
     this.metricsWriters.add(metricsWriter);
 
@@ -121,7 +137,7 @@ public class MessagingMetricsProcessorManagerService extends AbstractIdleService
       this.metricsWriters.add(writer);
       DefaultMetricsWriterContext metricsWriterContext = new DefaultMetricsWriterContext(
           metricsContext,
-          cConf, writer.getID());
+          cConf, writer.getID(), () -> tokenAuthHeadersSupplier.get());
       initializeMetricWriter(writer, metricsWriterContext);
     }
 

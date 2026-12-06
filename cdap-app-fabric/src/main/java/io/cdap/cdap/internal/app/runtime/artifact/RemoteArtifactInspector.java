@@ -17,7 +17,6 @@
 package io.cdap.cdap.internal.app.runtime.artifact;
 
 import com.google.common.annotations.VisibleForTesting;
-import io.cdap.cdap.api.metrics.MetricsCollectionService;
 import io.cdap.cdap.api.plugin.PluginClass;
 import io.cdap.cdap.api.service.worker.RemoteExecutionException;
 import io.cdap.cdap.api.service.worker.RemoteTaskException;
@@ -26,10 +25,9 @@ import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.InvalidArtifactException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
-import io.cdap.cdap.common.encryption.AeadCipher;
 import io.cdap.cdap.common.id.Id;
-import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.internal.remote.RemoteTaskExecutor;
+import io.cdap.cdap.common.internal.remote.RemoteTaskExecutorFactory;
 import io.cdap.cdap.internal.app.worker.ArtifactInspectionTask;
 import io.cdap.cdap.proto.id.ArtifactId;
 import io.cdap.cdap.proto.id.NamespaceId;
@@ -63,12 +61,9 @@ final class RemoteArtifactInspector implements ArtifactInspector {
       ArtifactStore artifactStore,
       Impersonator impersonator,
       ArtifactInspector localInspector,
-      MetricsCollectionService metricsCollectionService,
-      RemoteClientFactory remoteClientFactory,
-      AeadCipher userEncryptionAeadCipher) {
+      RemoteTaskExecutorFactory remoteTaskExecutorFactory) {
     this(cConf, artifactStore, impersonator, localInspector,
-        createRemoteTaskExecutor(cConf, metricsCollectionService, remoteClientFactory,
-            userEncryptionAeadCipher));
+        createRemoteTaskExecutor(cConf, remoteTaskExecutorFactory));
   }
 
   @VisibleForTesting
@@ -86,16 +81,14 @@ final class RemoteArtifactInspector implements ArtifactInspector {
 
   private static RemoteTaskExecutor createRemoteTaskExecutor(
       CConfiguration cConf,
-      MetricsCollectionService metricsCollectionService,
-      RemoteClientFactory remoteClientFactory,
-      AeadCipher userEncryptionAeadCipher) {
+      RemoteTaskExecutorFactory remoteTaskExecutorFactory) {
     int connectTimeout = cConf.getInt(
         Constants.TaskWorker.CONFIGURATOR_HTTP_CLIENT_CONNECTION_TIMEOUT_MS);
     int readTimeout = cConf.getInt(
         Constants.TaskWorker.CONFIGURATOR_HTTP_CLIENT_READ_TIMEOUT_MS);
     HttpRequestConfig httpRequestConfig = new HttpRequestConfig(connectTimeout, readTimeout, false);
-    return new RemoteTaskExecutor(cConf, metricsCollectionService, remoteClientFactory,
-        RemoteTaskExecutor.Type.TASK_WORKER, httpRequestConfig, userEncryptionAeadCipher);
+    return remoteTaskExecutorFactory.create(
+        RemoteTaskExecutor.Type.TASK_WORKER, httpRequestConfig);
   }
 
   @Override
