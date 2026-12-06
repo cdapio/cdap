@@ -20,12 +20,12 @@ package io.cdap.cdap.security.auth;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Throwables;
 import com.google.common.util.concurrent.AbstractIdleService;
-import io.cdap.cdap.api.common.Bytes;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.io.Codec;
 import java.io.IOException;
 import java.security.InvalidKeyException;
+import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Random;
 import javax.crypto.KeyGenerator;
@@ -153,7 +153,7 @@ public abstract class AbstractKeyManager extends AbstractIdleService implements 
     try {
       byte[] newDigest = generateMAC(signedMessage.getKeyId(),
           codec.encode(signedMessage.getMessage()));
-      if (!Bytes.equals(signedMessage.getDigestBytes(), newDigest)) {
+      if (!MessageDigest.isEqual(signedMessage.getDigestBytes(), newDigest)) {
         throw new InvalidDigestException("Token signature is not valid!");
       }
     } catch (IOException ioe) {
@@ -164,6 +164,9 @@ public abstract class AbstractKeyManager extends AbstractIdleService implements 
   @Override
   public final DigestId generateMAC(byte[] message) throws InvalidKeyException {
     KeyIdentifier signingKey = currentKey;
+    if (signingKey == null) {
+      throw new IllegalStateException("KeyManager has not been started or has no active key.");
+    }
     byte[] digest = generateMAC(signingKey.getKey(), message);
     return new DigestId(signingKey.getKeyId(), digest);
   }
@@ -186,6 +189,9 @@ public abstract class AbstractKeyManager extends AbstractIdleService implements 
   }
 
   protected final byte[] generateMAC(SecretKey key, byte[] message) throws InvalidKeyException {
+    if (threadLocalMac == null) {
+      throw new IllegalStateException("KeyManager has not been started.");
+    }
     Mac mac = threadLocalMac.get();
     // TODO: should we only initialize when the key changes?
     mac.init(key);
