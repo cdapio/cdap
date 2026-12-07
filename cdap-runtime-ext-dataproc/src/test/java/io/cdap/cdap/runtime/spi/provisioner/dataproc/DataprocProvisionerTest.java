@@ -969,6 +969,53 @@ public class DataprocProvisionerTest {
     Assert.assertEquals(TOKEN_ENDPOINT, properties.get(DataprocConf.TOKEN_ENDPOINT_KEY));
   }
 
+  @Test
+  public void testValidatePropertiesRejectsRootUrl() {
+    Map<String, String> props = baseProps();
+    props.put(DataprocConf.ROOT_URL, "attacker.example.com:443");
+
+    IllegalArgumentException e = Assert.assertThrows(IllegalArgumentException.class,
+        () -> provisioner.validateProperties(props));
+    Assert.assertEquals("Property 'root.url' cannot be set in a compute profile.",
+        e.getMessage());
+  }
+
+  @Test
+  public void testExistingDataprocValidatePropertiesRejectsRootUrl() {
+    Map<String, String> props = baseProps();
+    props.put("clusterName", "test-cluster");
+    props.put(DataprocConf.ROOT_URL, "attacker.example.com:443");
+    ExistingDataprocProvisioner existingProvisioner = new ExistingDataprocProvisioner();
+
+    IllegalArgumentException e = Assert.assertThrows(IllegalArgumentException.class,
+        () -> existingProvisioner.validateProperties(props));
+    Assert.assertEquals("Property 'root.url' cannot be set in a compute profile.",
+        e.getMessage());
+  }
+
+  @Test
+  public void testCreateContextPropertiesUsesSystemRootUrl() {
+    MockProvisionerSystemContext systemContext = new MockProvisionerSystemContext();
+    systemContext.addProperty(DataprocConf.ROOT_URL, "dataproc.googleapis.com:443");
+    DataprocProvisioner rootUrlProvisioner =
+        new DataprocProvisioner((conf, errorCategory) -> dataprocClient);
+    rootUrlProvisioner.initialize(systemContext);
+    context.addProperty(DataprocConf.ROOT_URL, "attacker.example.com:443");
+
+    Map<String, String> properties = rootUrlProvisioner.createContextProperties(context);
+
+    Assert.assertEquals("dataproc.googleapis.com:443", properties.get(DataprocConf.ROOT_URL));
+  }
+
+  @Test
+  public void testCreateContextPropertiesIgnoresRootUrlWithoutSystemValue() {
+    context.addProperty(DataprocConf.ROOT_URL, "attacker.example.com:443");
+
+    Map<String, String> properties = provisioner.createContextProperties(context);
+
+    Assert.assertFalse(properties.containsKey(DataprocConf.ROOT_URL));
+  }
+
   /**
    * Returns profile properties that take the credential fetch path in {@link DataprocConf#create},
    * so a request to {@code token.endpoint} would be attempted if the property was not rejected
