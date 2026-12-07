@@ -20,10 +20,15 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.io.ByteStreams;
+import io.cdap.cdap.api.Config;
+import io.cdap.cdap.api.annotation.Description;
+import io.cdap.cdap.api.annotation.Macro;
 import io.cdap.cdap.api.annotation.Name;
 import io.cdap.cdap.api.annotation.Plugin;
+import io.cdap.cdap.api.app.AbstractApplication;
 import io.cdap.cdap.api.artifact.ApplicationClass;
 import io.cdap.cdap.api.artifact.ArtifactClasses;
+import io.cdap.cdap.api.data.schema.Schema;
 import io.cdap.cdap.api.dataset.lib.KeyValueTable;
 import io.cdap.cdap.api.dataset.table.Table;
 import io.cdap.cdap.api.plugin.PluginClass;
@@ -47,15 +52,19 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.jar.Attributes;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 import java.util.jar.Manifest;
+import javax.annotation.Nullable;
 import org.apache.twill.filesystem.LocalLocationFactory;
 import org.apache.twill.filesystem.Location;
 import org.junit.Assert;
@@ -66,8 +75,10 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 import org.objectweb.asm.AnnotationVisitor;
 import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.FieldVisitor;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
 
 /**
  *
@@ -493,6 +504,406 @@ public class DefaultArtifactInspectorTest {
             artifactId, artifactFile, Collections.emptyList(), Collections.emptySet()));
   }
 
+  @Test
+  public void testInspectPluginWithCanaryEnumAnnotationDoesNotExecuteClinit() throws Exception {
+    String canaryProp = "cdap.test.canary.plugin.enum." + System.nanoTime();
+    System.clearProperty(canaryProp);
+    try {
+      String enumInternal = "com/example/canary/CanaryEnum";
+      String annInternal = "com/example/canary/CanaryAnnotation";
+      String configInternal = "com/example/canary/CanaryPluginConfig";
+      final String pluginInternal = "com/example/canary/CanaryPlugin";
+
+      final byte[] enumBytes = generateCanaryEnumBytes(enumInternal, canaryProp, "TRIGGER");
+      final byte[] annBytes = generateCanaryAnnotationBytes(annInternal, enumInternal);
+
+      // PluginConfig with its own <clinit> and a field carrying @CanaryAnnotation(TRIGGER)
+      ClassWriter configCw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+      configCw.visit(Opcodes.V11, Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER,
+          configInternal, null, PluginConfig.class.getName().replace('.', '/'), null);
+      addCanaryClinit(configCw, canaryProp, "CONFIG_CLINIT");
+      FieldVisitor fv = configCw.visitField(Opcodes.ACC_PRIVATE, "rawField",
+          "Ljava/lang/String;", null, null);
+      AnnotationVisitor fieldNameAv = fv.visitAnnotation(Type.getDescriptor(Name.class), true);
+      fieldNameAv.visit("value", "secretProp");
+      fieldNameAv.visitEnd();
+      AnnotationVisitor fieldDescAv = fv.visitAnnotation(
+          Type.getDescriptor(Description.class), true);
+      fieldDescAv.visit("value", "canary field desc");
+      fieldDescAv.visitEnd();
+      fv.visitAnnotation(Type.getDescriptor(Macro.class), true).visitEnd();
+      fv.visitAnnotation(Type.getDescriptor(Nullable.class), true).visitEnd();
+      AnnotationVisitor fieldCanaryAv = fv.visitAnnotation("L" + annInternal + ";", true);
+      fieldCanaryAv.visitEnum("value", "L" + enumInternal + ";", "TRIGGER");
+      fieldCanaryAv.visitEnd();
+      fv.visitEnd();
+      addDefaultConstructor(configCw, PluginConfig.class.getName().replace('.', '/'));
+      configCw.visitEnd();
+
+      // @Plugin class carrying @CanaryAnnotation(TRIGGER) + its own <clinit>
+      ClassWriter pluginCw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+      pluginCw.visit(Opcodes.V11, Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER,
+          pluginInternal, null, "java/lang/Object", null);
+      addCanaryClinit(pluginCw, canaryProp, "PLUGIN_CLINIT");
+      AnnotationVisitor pluginAv = pluginCw.visitAnnotation(Type.getDescriptor(Plugin.class), true);
+      pluginAv.visit("type", "dummy");
+      pluginAv.visitEnd();
+      AnnotationVisitor nameAv = pluginCw.visitAnnotation(Type.getDescriptor(Name.class), true);
+      nameAv.visit("value", "canaryPlugin");
+      nameAv.visitEnd();
+      AnnotationVisitor canaryAv = pluginCw.visitAnnotation("L" + annInternal + ";", true);
+      canaryAv.visitEnum("value", "L" + enumInternal + ";", "TRIGGER");
+      canaryAv.visitEnd();
+      pluginCw.visitField(Opcodes.ACC_PRIVATE, "config", "L" + configInternal + ";", null, null)
+          .visitEnd();
+      addDefaultConstructor(pluginCw, "java/lang/Object");
+      pluginCw.visitEnd();
+
+      File jarFile = createCustomBundleJar(
+          new File(TMP_FOLDER.newFolder(), "CanaryPlugin-1.0.0.jar"), "com.example.canary",
+          ImmutableMap.of(
+              enumInternal + ".class", enumBytes,
+              annInternal + ".class", annBytes,
+              configInternal + ".class", configCw.toByteArray(),
+              pluginInternal + ".class", pluginCw.toByteArray()),
+          Collections.emptyMap());
+
+      Id.Artifact artifactId = Id.Artifact.from(Id.Namespace.DEFAULT, "CanaryPlugin", "1.0.0");
+      ArtifactClasses classes = artifactInspector.inspectArtifact(
+          artifactId, jarFile, Collections.emptyList(), Collections.emptySet())
+          .getArtifactClasses();
+
+      Assert.assertNull("Static initializer must never execute during plugin inspection",
+          System.getProperty(canaryProp));
+      PluginClass expected = PluginClass.builder()
+          .setName("canaryPlugin")
+          .setType("dummy")
+          .setDescription("")
+          .setClassName("com.example.canary.CanaryPlugin")
+          .setConfigFieldName("config")
+          .setProperties(ImmutableMap.of(
+              "secretProp",
+              new PluginPropertyField("secretProp", "canary field desc", "string", false, true)))
+          .build();
+      Assert.assertEquals(Collections.singleton(expected), classes.getPlugins());
+    } finally {
+      System.clearProperty(canaryProp);
+    }
+  }
+
+  @Test
+  public void testInspectApplicationAndConfigWithCanaryEnumDoesNotExecuteClinit() throws Exception {
+    String canaryProp = "cdap.test.canary.app.enum." + System.nanoTime();
+    System.clearProperty(canaryProp);
+    try {
+      String annEnumInternal = "com/example/canaryapp/AnnCanaryEnum";
+      String fieldEnumInternal = "com/example/canaryapp/FieldCanaryEnum";
+      String annInternal = "com/example/canaryapp/CanaryAnnotation";
+      String configInternal = "com/example/canaryapp/CanaryAppConfig";
+      final String appInternal = "com/example/canaryapp/CanaryApp";
+
+      final byte[] annEnumBytes = generateCanaryEnumBytes(annEnumInternal, canaryProp, "TRIGGER");
+      final byte[] fieldEnumBytes = generateCanaryEnumBytes(
+          fieldEnumInternal, canaryProp, "ALPHA", "BETA");
+      final byte[] annBytes = generateCanaryAnnotationBytes(annInternal, annEnumInternal);
+
+      // Config class with @CanaryAnnotation, <clinit>, String field, and FieldCanaryEnum field
+      ClassWriter configCw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+      configCw.visit(Opcodes.V11, Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER,
+          configInternal, null, Config.class.getName().replace('.', '/'), null);
+      addCanaryClinit(configCw, canaryProp, "APP_CONFIG_CLINIT");
+      AnnotationVisitor cfgCanaryAv = configCw.visitAnnotation("L" + annInternal + ";", true);
+      cfgCanaryAv.visitEnum("value", "L" + annEnumInternal + ";", "TRIGGER");
+      cfgCanaryAv.visitEnd();
+      configCw.visitField(Opcodes.ACC_PRIVATE, "host", "Ljava/lang/String;", null, null).visitEnd();
+      configCw.visitField(Opcodes.ACC_PRIVATE, "mode", "L" + fieldEnumInternal + ";", null, null)
+          .visitEnd();
+      addDefaultConstructor(configCw, Config.class.getName().replace('.', '/'));
+      configCw.visitEnd();
+
+      // Application class with @Requirements, @CanaryAnnotation, and <clinit>
+      String abstractAppInternal = AbstractApplication.class.getName().replace('.', '/');
+      ClassWriter appCw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+      appCw.visit(Opcodes.V11, Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER,
+          appInternal, "L" + abstractAppInternal + "<L" + configInternal + ";>;",
+          abstractAppInternal, null);
+      addCanaryClinit(appCw, canaryProp, "APP_CLINIT");
+      AnnotationVisitor reqAv = appCw.visitAnnotation(
+          Type.getDescriptor(io.cdap.cdap.api.annotation.Requirements.class), true);
+      AnnotationVisitor capsAv = reqAv.visitArray("capabilities");
+      capsAv.visit(null, "cdc");
+      capsAv.visitEnd();
+      reqAv.visitEnd();
+      AnnotationVisitor appCanaryAv = appCw.visitAnnotation("L" + annInternal + ";", true);
+      appCanaryAv.visitEnum("value", "L" + annEnumInternal + ";", "TRIGGER");
+      appCanaryAv.visitEnd();
+      addDefaultConstructor(appCw, abstractAppInternal);
+      MethodVisitor configureMv = appCw.visitMethod(
+          Opcodes.ACC_PUBLIC, "configure", "()V", null, null);
+      configureMv.visitCode();
+      configureMv.visitInsn(Opcodes.RETURN);
+      configureMv.visitMaxs(0, 1);
+      configureMv.visitEnd();
+      appCw.visitEnd();
+
+      Manifest manifest = new Manifest();
+      manifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
+      manifest.getMainAttributes().put(ManifestFields.MAIN_CLASS, "com.example.canaryapp.CanaryApp");
+      File jarFile = createJarWithManifest(
+          new File(TMP_FOLDER.newFolder(), "CanaryApp-1.0.0.jar"), manifest,
+          ImmutableMap.of(
+              annEnumInternal + ".class", annEnumBytes,
+              fieldEnumInternal + ".class", fieldEnumBytes,
+              annInternal + ".class", annBytes,
+              configInternal + ".class", configCw.toByteArray(),
+              appInternal + ".class", appCw.toByteArray()),
+          Collections.emptyMap());
+
+      Id.Artifact artifactId = Id.Artifact.from(Id.Namespace.DEFAULT, "CanaryApp", "1.0.0");
+      ArtifactClasses classes = artifactInspector.inspectArtifact(
+          artifactId, jarFile, Collections.emptyList(), Collections.emptySet())
+          .getArtifactClasses();
+
+      Assert.assertNull("Static initializer must never execute during application inspection",
+          System.getProperty(canaryProp));
+      Schema expectedSchema = Schema.recordOf(
+          "com.example.canaryapp.CanaryAppConfig",
+          Schema.Field.of("host", Schema.of(Schema.Type.STRING)),
+          Schema.Field.of("mode", Schema.enumWith("ALPHA", "BETA")));
+      ApplicationClass expectedApp = new ApplicationClass(
+          "com.example.canaryapp.CanaryApp", "", expectedSchema,
+          new Requirements(Collections.emptySet(), Collections.singleton("cdc")));
+      Assert.assertEquals(Collections.singleton(expectedApp), classes.getApps());
+    } finally {
+      System.clearProperty(canaryProp);
+    }
+  }
+
+  @Test
+  public void testInspectAdditionalPluginWithCanaryClinitDoesNotExecuteClinit() throws Exception {
+    String canaryProp = "cdap.test.canary.additional." + System.nanoTime();
+    System.clearProperty(canaryProp);
+    try {
+      String pluginInternal = "com/example/canaryadd/AdditionalCanaryPlugin";
+      ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+      cw.visit(Opcodes.V11, Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER,
+          pluginInternal, null, "java/lang/Object", null);
+      addCanaryClinit(cw, canaryProp, "ADDITIONAL_CLINIT");
+      addDefaultConstructor(cw, "java/lang/Object");
+      cw.visitEnd();
+
+      File jarFile = createCustomBundleJar(
+          new File(TMP_FOLDER.newFolder(), "AdditionalCanary-1.0.0.jar"), null,
+          ImmutableMap.of(pluginInternal + ".class", cw.toByteArray()),
+          Collections.emptyMap());
+      Id.Artifact artifactId = Id.Artifact.from(Id.Namespace.DEFAULT, "AdditionalCanary", "1.0.0");
+      PluginClass pluginClass = PluginClass.builder()
+          .setName("additionalCanary").setType("dummy").setDescription("")
+          .setClassName("com.example.canaryadd.AdditionalCanaryPlugin")
+          .setProperties(Collections.emptyMap()).build();
+
+      artifactInspector.inspectArtifact(
+          artifactId, jarFile, Collections.emptyList(), ImmutableSet.of(pluginClass));
+      Assert.assertNull("Static initializer must never execute for additionalPlugins",
+          System.getProperty(canaryProp));
+    } finally {
+      System.clearProperty(canaryProp);
+    }
+  }
+
+  @Test
+  public void testGetArtifactRequirementsDoesNotExecuteCanaryEnumClinit() {
+    Requirements reqs = artifactInspector.getArtifactRequirements(
+        CanaryRequirementsClass.class);
+    Assert.assertEquals(new Requirements(Collections.emptySet(), Collections.singleton("cdc")),
+        reqs);
+    Assert.assertFalse("Enum referenced by unrelated annotation must not be initialized",
+        REQUIREMENTS_CANARY_EXECUTED.get());
+  }
+
+  @Test
+  public void testInspectCircularHierarchyRejectedCleanly() throws Exception {
+    String cycleA = "com/example/cycle/CycleA";
+    String cycleB = "com/example/cycle/CycleB";
+    byte[] cycleFirstBytes = generateEmptyClassBytes(
+        Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER, cycleA, cycleB, null, null);
+    byte[] cycleSecondBytes = generateEmptyClassBytes(
+        Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER, cycleB, cycleA, null, null);
+
+    // 1. Circular Application main class
+    Manifest appManifest = new Manifest();
+    appManifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
+    appManifest.getMainAttributes().put(ManifestFields.MAIN_CLASS, "com.example.cycle.CycleA");
+    File appJar = createJarWithManifest(
+        new File(TMP_FOLDER.newFolder(), "CycleApp-1.0.0.jar"), appManifest,
+        ImmutableMap.of(cycleA + ".class", cycleFirstBytes, cycleB + ".class", cycleSecondBytes),
+        Collections.emptyMap());
+    InvalidArtifactException appThrown = Assert.assertThrows(
+        InvalidArtifactException.class,
+        () -> artifactInspector.inspectArtifact(
+            Id.Artifact.from(Id.Namespace.DEFAULT, "CycleApp", "1.0.0"),
+            appJar, Collections.emptyList(), Collections.emptySet()));
+    Assert.assertTrue("Expected ClassCircularityError cause, got: " + appThrown.getCause(),
+        appThrown.getCause() instanceof ClassCircularityError);
+
+    // 2. Circular @Plugin class
+    ClassWriter pluginCw = new ClassWriter(0);
+    pluginCw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER,
+        cycleA, null, cycleB, null);
+    AnnotationVisitor pluginAv = pluginCw.visitAnnotation(Type.getDescriptor(Plugin.class), true);
+    pluginAv.visit("type", "dummy");
+    pluginAv.visitEnd();
+    pluginCw.visitEnd();
+    File pluginJar = createCustomBundleJar(
+        new File(TMP_FOLDER.newFolder(), "CyclePlugin-1.0.0.jar"), "com.example.cycle",
+        ImmutableMap.of(cycleA + ".class", pluginCw.toByteArray(),
+            cycleB + ".class", cycleSecondBytes),
+        Collections.emptyMap());
+    InvalidArtifactException pluginThrown = Assert.assertThrows(
+        InvalidArtifactException.class,
+        () -> artifactInspector.inspectArtifact(
+            Id.Artifact.from(Id.Namespace.DEFAULT, "CyclePlugin", "1.0.0"),
+            pluginJar, Collections.emptyList(), Collections.emptySet()));
+    Assert.assertTrue("Expected ClassCircularityError cause, got: " + pluginThrown.getCause(),
+        pluginThrown.getCause() instanceof ClassCircularityError);
+  }
+
+  @Test
+  public void testInspectCorruptedAndProhibitedClassesRejectedCleanly() throws Exception {
+    byte[] garbageBytes = new byte[]{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
+    Manifest badMagicManifest = new Manifest();
+    badMagicManifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
+    badMagicManifest.getMainAttributes().put(ManifestFields.MAIN_CLASS,
+        "com.example.corrupt.CorruptApp");
+    File badMagicJar = createJarWithManifest(
+        new File(TMP_FOLDER.newFolder(), "CorruptApp-1.0.0.jar"), badMagicManifest,
+        ImmutableMap.of("com/example/corrupt/CorruptApp.class", garbageBytes),
+        Collections.emptyMap());
+    InvalidArtifactException corruptThrown = Assert.assertThrows(
+        InvalidArtifactException.class,
+        () -> artifactInspector.inspectArtifact(
+            Id.Artifact.from(Id.Namespace.DEFAULT, "CorruptApp", "1.0.0"),
+            badMagicJar, Collections.emptyList(), Collections.emptySet()));
+    Assert.assertTrue("Expected ClassFormatError cause, got: " + corruptThrown.getCause(),
+        corruptThrown.getCause() instanceof ClassFormatError);
+
+    // Prohibited java.* class in user jar
+    String fakeJavaInternal = "java/lang/FakeProhibitedApp";
+    byte[] fakeJavaBytes = generateEmptyClassBytes(
+        Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER, fakeJavaInternal,
+        AbstractApplication.class.getName().replace('.', '/'), null, null);
+    Manifest prohibitedManifest = new Manifest();
+    prohibitedManifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
+    prohibitedManifest.getMainAttributes().put(ManifestFields.MAIN_CLASS,
+        "java.lang.FakeProhibitedApp");
+    File prohibitedJar = createJarWithManifest(
+        new File(TMP_FOLDER.newFolder(), "ProhibitedApp-1.0.0.jar"), prohibitedManifest,
+        ImmutableMap.of(fakeJavaInternal + ".class", fakeJavaBytes),
+        Collections.emptyMap());
+    Assert.assertThrows(
+        InvalidArtifactException.class,
+        () -> artifactInspector.inspectArtifact(
+            Id.Artifact.from(Id.Namespace.DEFAULT, "ProhibitedApp", "1.0.0"),
+            prohibitedJar, Collections.emptyList(), Collections.emptySet()));
+  }
+
+  @Test
+  public void testInspectGenericApplicationAndPluginConfig() throws Exception {
+    Manifest manifest = new Manifest();
+    manifest.getMainAttributes().put(ManifestFields.EXPORT_PACKAGE,
+        GenericTestPlugin.class.getPackage().getName());
+    File jarFile = createJar(SubGenericApp.class,
+        new File(TMP_FOLDER.newFolder(), "GenericApp-1.0.0.jar"), manifest);
+    Id.Artifact artifactId = Id.Artifact.from(Id.Namespace.DEFAULT, "GenericApp", "1.0.0");
+
+    ArtifactClasses classes = artifactInspector.inspectArtifact(
+        artifactId, jarFile, Collections.emptyList(), Collections.emptySet())
+        .getArtifactClasses();
+
+    Schema expectedAppSchema = new ReflectionSchemaGenerator(false)
+        .generate(GenericAppConfig.class);
+    ApplicationClass expectedApp = new ApplicationClass(
+        SubGenericApp.class.getName(), "", expectedAppSchema, Requirements.EMPTY);
+    Assert.assertEquals(Collections.singleton(expectedApp), classes.getApps());
+
+    PluginClass genericPlugin = classes.getPlugins().stream()
+        .filter(p -> "genericPlugin".equals(p.getName()))
+        .findFirst()
+        .orElseThrow(() -> new AssertionError("Expected genericPlugin to be inspected"));
+    Assert.assertEquals(
+        new PluginPropertyField("typedValue", "", "int", false, false),
+        genericPlugin.getProperties().get("typedValue"));
+    Assert.assertEquals(
+        new PluginPropertyField("items", "", "string[]", true, false),
+        genericPlugin.getProperties().get("items"));
+
+    // Unresolved parameterized Application config must be rejected
+    File unresolvedJar = createJar(UnresolvedParamApp.class,
+        new File(TMP_FOLDER.newFolder(), "UnresolvedApp-1.0.0.jar"), new Manifest());
+    Assert.assertThrows(
+        InvalidArtifactException.class,
+        () -> artifactInspector.inspectArtifact(
+            Id.Artifact.from(Id.Namespace.DEFAULT, "UnresolvedApp", "1.0.0"),
+            unresolvedJar, Collections.emptyList(), Collections.emptySet()));
+  }
+
+  private static void addDefaultConstructor(ClassWriter cw, String superInternalName) {
+    MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+    mv.visitCode();
+    mv.visitVarInsn(Opcodes.ALOAD, 0);
+    mv.visitMethodInsn(Opcodes.INVOKESPECIAL, superInternalName, "<init>", "()V", false);
+    mv.visitInsn(Opcodes.RETURN);
+    mv.visitMaxs(1, 1);
+    mv.visitEnd();
+  }
+
+  private static void addCanaryClinit(ClassWriter cw, String propKey, String propValue) {
+    MethodVisitor clinit = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+    clinit.visitCode();
+    clinit.visitLdcInsn(propKey);
+    clinit.visitLdcInsn(propValue);
+    clinit.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "setProperty",
+        "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", false);
+    clinit.visitInsn(Opcodes.POP);
+    clinit.visitTypeInsn(Opcodes.NEW, "java/lang/RuntimeException");
+    clinit.visitInsn(Opcodes.DUP);
+    clinit.visitLdcInsn("CANARY_CLINIT_EXECUTED:" + propValue);
+    clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/RuntimeException", "<init>",
+        "(Ljava/lang/String;)V", false);
+    clinit.visitInsn(Opcodes.ATHROW);
+    clinit.visitMaxs(3, 0);
+    clinit.visitEnd();
+  }
+
+  private static byte[] generateCanaryEnumBytes(String enumInternal, String canaryProp,
+      String... constantNames) {
+    ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+    cw.visit(Opcodes.V11, Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL | Opcodes.ACC_SUPER
+            | Opcodes.ACC_ENUM,
+        enumInternal, "Ljava/lang/Enum<L" + enumInternal + ";>;", "java/lang/Enum", null);
+    for (String constant : constantNames) {
+      cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL | Opcodes.ACC_ENUM,
+          constant, "L" + enumInternal + ";", null, null).visitEnd();
+    }
+    addCanaryClinit(cw, canaryProp, "ENUM_CLINIT:" + enumInternal);
+    cw.visitEnd();
+    return cw.toByteArray();
+  }
+
+  private static byte[] generateCanaryAnnotationBytes(String annInternal, String enumInternal) {
+    ClassWriter cw = new ClassWriter(0);
+    cw.visit(Opcodes.V11,
+        Opcodes.ACC_PUBLIC | Opcodes.ACC_ABSTRACT | Opcodes.ACC_INTERFACE | Opcodes.ACC_ANNOTATION,
+        annInternal, null, "java/lang/Object", new String[]{"java/lang/annotation/Annotation"});
+    AnnotationVisitor retAv = cw.visitAnnotation(Type.getDescriptor(Retention.class), true);
+    retAv.visitEnum("value", Type.getDescriptor(RetentionPolicy.class), "RUNTIME");
+    retAv.visitEnd();
+    cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_ABSTRACT, "value",
+        "()L" + enumInternal + ";", null, null).visitEnd();
+    cw.visitEnd();
+    return cw.toByteArray();
+  }
+
   private static void assertUnsupportedClassVersion(InvalidArtifactException thrown,
       String className) {
     Assert.assertTrue(
@@ -630,6 +1041,96 @@ public class DefaultArtifactInspectorTest {
   @Plugin(type = "dummy")
   @Name("brokenSubclass")
   public static class BrokenPluginSubclass extends OmittedPluginSuperclass {
+  }
+
+  private static final AtomicBoolean REQUIREMENTS_CANARY_EXECUTED = new AtomicBoolean(false);
+
+  /**
+   * Enum whose static initializer records execution in {@link #REQUIREMENTS_CANARY_EXECUTED}.
+   */
+  public enum RequirementsCanaryEnum {
+    TRIGGER;
+
+    static {
+      REQUIREMENTS_CANARY_EXECUTED.set(true);
+    }
+  }
+
+  /**
+   * Runtime annotation referencing {@link RequirementsCanaryEnum}.
+   */
+  @Retention(RetentionPolicy.RUNTIME)
+  public @interface RequirementsCanaryAnnotation {
+    RequirementsCanaryEnum value();
+  }
+
+  /**
+   * Class annotated with both {@link io.cdap.cdap.api.annotation.Requirements} and a custom
+   * annotation referencing {@link RequirementsCanaryEnum}.
+   */
+  @io.cdap.cdap.api.annotation.Requirements(capabilities = "cdc")
+  @RequirementsCanaryAnnotation(RequirementsCanaryEnum.TRIGGER)
+  public static class CanaryRequirementsClass {
+  }
+
+  /**
+   * Config for testing multi-level generic Application inspection.
+   */
+  public static class GenericAppConfig extends Config {
+    @SuppressWarnings("unused")
+    private String name;
+  }
+
+  /**
+   * Intermediate generic base application.
+   */
+  public abstract static class BaseGenericApp<X, C extends Config> extends AbstractApplication<C> {
+    @Override
+    public void configure() {
+    }
+  }
+
+  /**
+   * Concrete application resolving its Config type through multiple generic levels.
+   */
+  public static class SubGenericApp extends BaseGenericApp<String, GenericAppConfig> {
+  }
+
+  /**
+   * Application whose Config type parameter remains unresolved.
+   */
+  public static class UnresolvedParamApp<C extends GenericAppConfig>
+      extends AbstractApplication<C> {
+    @Override
+    public void configure() {
+    }
+  }
+
+  /**
+   * Generic base plugin config.
+   */
+  public abstract static class BaseGenericPluginConfig<T> extends PluginConfig {
+    @Nullable
+    @SuppressWarnings("unused")
+    private T typedValue;
+  }
+
+  /**
+   * Concrete plugin config binding {@code T} to {@link Integer} and declaring an array field.
+   */
+  public static class ConcreteGenericPluginConfig extends BaseGenericPluginConfig<Integer> {
+    @SuppressWarnings("unused")
+    private String[] items;
+  }
+
+  /**
+   * Plugin using a generic {@link PluginConfig} hierarchy.
+   */
+  @Plugin(type = "dummy")
+  @Name("genericPlugin")
+  public static class GenericTestPlugin {
+    @SuppressWarnings("unused")
+    private ConcreteGenericPluginConfig config;
   }
 
   private File getAppFile() throws IOException {

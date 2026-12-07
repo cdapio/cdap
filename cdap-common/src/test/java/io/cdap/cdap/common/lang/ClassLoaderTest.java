@@ -65,7 +65,7 @@ public class ClassLoaderTest {
   public static final TemporaryFolder TMP_FOLDER = new TemporaryFolder();
 
   @Test
-  public void testPackageFilter() throws ClassNotFoundException {
+  public void testPackageFilter() throws ClassNotFoundException, IOException {
     ClassLoader classLoader = new PackageFilterClassLoader(getClass().getClassLoader(),
                                                            input -> input.startsWith("io.cdap.cdap.api."));
 
@@ -99,6 +99,16 @@ public class ClassLoaderTest {
     Assert.assertSame(Class.forName("org.ietf.jgss.GSSManager"),
         classLoader.loadClass("org.ietf.jgss.GSSManager"));
     Assert.assertNotNull(classLoader.getResource("java/sql/Driver.class"));
+
+    // Exact package match must work for both loadClass and getResource on .class resources.
+    try (PackageFilterClassLoader exactLoader = new PackageFilterClassLoader(
+        getClass().getClassLoader(), Application.class.getPackage().getName()::equals)) {
+      String allowedResource = Application.class.getName().replace('.', '/') + ".class";
+      Assert.assertNotNull(exactLoader.getResource(allowedResource));
+      Assert.assertEquals(getClass().getClassLoader().getResource(allowedResource),
+          exactLoader.getResource(allowedResource));
+      Assert.assertNull(exactLoader.getResource(Beta.class.getName().replace('.', '/') + ".class"));
+    }
   }
 
   @Test

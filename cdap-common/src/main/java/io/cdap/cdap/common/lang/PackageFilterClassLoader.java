@@ -117,17 +117,16 @@ public class PackageFilterClassLoader extends ClassLoader implements Closeable {
   }
 
   /**
-   * Returns the package name of the given resource name representing a class.
+   * Returns the package name of the given resource name representing a class, or {@code null} if
+   * the class is in the default package.
    *
    * @param classResource Resource name of the class.
    */
+  @Nullable
   private String getResourcePackage(String classResource) {
-    String packageName = classResource.substring(0, classResource.length() - ".class".length())
-        .replace('/', '.');
-    if (packageName.startsWith("/")) {
-      return packageName.substring(1);
-    }
-    return packageName;
+    String normalized = classResource.startsWith("/") ? classResource.substring(1) : classResource;
+    int idx = normalized.lastIndexOf('/');
+    return idx < 0 ? null : normalized.substring(0, idx).replace('/', '.');
   }
 
   @Override

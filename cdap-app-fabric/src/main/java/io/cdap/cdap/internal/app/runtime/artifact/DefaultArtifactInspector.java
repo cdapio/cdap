@@ -1,5 +1,5 @@
 /*
- * Copyright © 2015-2021 Cask Data, Inc.
+ * Copyright © 2015-2026 Cask Data, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you may not
  * use this file except in compliance with the License. You may obtain a copy of
@@ -18,17 +18,9 @@ package io.cdap.cdap.internal.app.runtime.artifact;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Throwables;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
-import com.google.common.primitives.Primitives;
-import com.google.common.reflect.TypeToken;
 import io.cdap.cdap.api.Config;
-import io.cdap.cdap.api.annotation.Category;
-import io.cdap.cdap.api.annotation.Description;
-import io.cdap.cdap.api.annotation.Macro;
-import io.cdap.cdap.api.annotation.Metadata;
-import io.cdap.cdap.api.annotation.MetadataProperty;
-import io.cdap.cdap.api.annotation.Name;
-import io.cdap.cdap.api.annotation.Plugin;
 import io.cdap.cdap.api.app.Application;
 import io.cdap.cdap.api.artifact.ApplicationClass;
 import io.cdap.cdap.api.artifact.ArtifactClasses;
@@ -52,9 +44,14 @@ import io.cdap.cdap.common.io.Locations;
 import io.cdap.cdap.common.lang.jar.BundleJarUtil;
 import io.cdap.cdap.common.lang.jar.ClassLoaderFolder;
 import io.cdap.cdap.common.utils.DirUtils;
+import io.cdap.cdap.internal.app.runtime.artifact.ArtifactBytecodeInspector.BoundType;
+import io.cdap.cdap.internal.app.runtime.artifact.ArtifactBytecodeInspector.ClassInfo;
+import io.cdap.cdap.internal.app.runtime.artifact.ArtifactBytecodeInspector.FieldInfo;
+import io.cdap.cdap.internal.app.runtime.artifact.ArtifactBytecodeInspector.GenericType;
+import io.cdap.cdap.internal.app.runtime.artifact.ArtifactBytecodeInspector.MetadataInfo;
+import io.cdap.cdap.internal.app.runtime.artifact.ArtifactBytecodeInspector.RequirementsInfo;
 import io.cdap.cdap.internal.app.runtime.plugin.PluginClassLoader;
 import io.cdap.cdap.internal.app.runtime.plugin.PluginInstantiator;
-import io.cdap.cdap.internal.io.ReflectionSchemaGenerator;
 import io.cdap.cdap.metadata.MetadataValidator;
 import io.cdap.cdap.proto.id.PluginId;
 import io.cdap.cdap.security.impersonation.EntityImpersonator;
@@ -63,15 +60,10 @@ import io.cdap.cdap.spi.metadata.MetadataMutation;
 import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
-import java.lang.annotation.Annotation;
-import java.lang.reflect.Field;
-import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -90,24 +82,42 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipException;
 import javax.annotation.Nullable;
 import org.apache.twill.filesystem.Location;
-import org.objectweb.asm.AnnotationVisitor;
-import org.objectweb.asm.ClassReader;
-import org.objectweb.asm.ClassVisitor;
-import org.objectweb.asm.Opcodes;
-import org.objectweb.asm.Type;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Inspects a jar file to determine metadata about the artifact.
+ * Inspects a jar file to determine metadata about the artifact using static bytecode analysis so
+ * that untrusted user classes are never loaded or initialized in the JVM.
  */
 final class DefaultArtifactInspector implements ArtifactInspector {
 
   private static final Logger LOG = LoggerFactory.getLogger(DefaultArtifactInspector.class);
 
+  private static final String APPLICATION_INTERNAL_NAME =
+      Application.class.getName().replace('.', '/');
+  private static final String CONFIG_INTERNAL_NAME =
+      Config.class.getName().replace('.', '/');
+  private static final String PLUGIN_CONFIG_INTERNAL_NAME =
+      PluginConfig.class.getName().replace('.', '/');
+  private static final String OBJECT_INTERNAL_NAME = "java/lang/Object";
+  private static final GenericType.ClassType CONFIG_TYPE =
+      GenericType.ClassType.raw(CONFIG_INTERNAL_NAME);
+
+  private static final Map<String, String> BOXED_PRIMITIVE_NAMES =
+      ImmutableMap.<String, String>builder()
+          .put("java/lang/Boolean", "boolean")
+          .put("java/lang/Byte", "byte")
+          .put("java/lang/Character", "char")
+          .put("java/lang/Double", "double")
+          .put("java/lang/Float", "float")
+          .put("java/lang/Integer", "int")
+          .put("java/lang/Long", "long")
+          .put("java/lang/Short", "short")
+          .put("java/lang/Void", "void")
+          .build();
+
   private final CConfiguration cConf;
   private final ArtifactClassLoaderFactory artifactClassLoaderFactory;
-  private final ReflectionSchemaGenerator schemaGenerator;
   private final MetadataValidator metadataValidator;
   private final Impersonator impersonator;
 
@@ -116,7 +126,6 @@ final class DefaultArtifactInspector implements ArtifactInspector {
       Impersonator impersonator) {
     this.cConf = cConf;
     this.artifactClassLoaderFactory = artifactClassLoaderFactory;
-    this.schemaGenerator = new ReflectionSchemaGenerator(false);
     this.metadataValidator = new MetadataValidator(cConf);
     this.impersonator = impersonator;
   }
@@ -148,6 +157,7 @@ final class DefaultArtifactInspector implements ArtifactInspector {
         impersonator);
 
     Path stageDir = Files.createTempDirectory(tmpDir, artifactFile.getName());
+    ArtifactBytecodeInspector bytecodeInspector = new ArtifactBytecodeInspector();
     try (
         ClassLoaderFolder clFolder = BundleJarUtil.prepareClassLoaderFolder(
             artifactLocation,
@@ -163,10 +173,10 @@ final class DefaultArtifactInspector implements ArtifactInspector {
                 parentClassLoader != null)) {
       pluginInstantiator.addArtifact(artifactLocation, artifactId.toArtifactId());
       ArtifactClasses.Builder builder = inspectApplications(artifactId, ArtifactClasses.builder(),
-          artifactLocation, artifactClassLoader);
+          artifactLocation, artifactClassLoader, bytecodeInspector);
       List<MetadataMutation> mutations = new ArrayList<>();
       inspectPlugins(builder, artifactFile, artifactId.toEntityId(), pluginInstantiator,
-          additionalPlugins, mutations);
+          additionalPlugins, mutations, bytecodeInspector);
       return new ArtifactClassesWithMetadata(builder.build(), mutations);
     } catch (EOFException | ZipException e) {
       throw new InvalidArtifactException("Artifact " + artifactId + " is not a valid zip file.", e);
@@ -206,7 +216,8 @@ final class DefaultArtifactInspector implements ArtifactInspector {
   private ArtifactClasses.Builder inspectApplications(Id.Artifact artifactId,
       ArtifactClasses.Builder builder,
       Location artifactLocation,
-      ClassLoader artifactClassLoader) throws IOException,
+      ClassLoader artifactClassLoader,
+      ArtifactBytecodeInspector bytecodeInspector) throws IOException,
       InvalidArtifactException {
 
     // right now we force users to include the application main class as an attribute in their manifest,
@@ -234,26 +245,27 @@ final class DefaultArtifactInspector implements ArtifactInspector {
     }
 
     try {
-      Class<?> mainClass = artifactClassLoader.loadClass(mainClassName);
-      if (!(Application.class.isAssignableFrom(mainClass))) {
+      ClassInfo mainClassInfo = bytecodeInspector.resolveClass(artifactClassLoader, mainClassName);
+      if (!bytecodeInspector.isAssignableFrom(APPLICATION_INTERNAL_NAME, mainClassInfo)) {
         // we don't want to error here, just don't record an application class.
         // possible for 3rd party plugin artifacts to have the main class set
         return builder;
       }
 
-      //If it's application assignable class, then ensure it has a public no-arg constructor
-      try {
-        mainClass.getConstructor();
-      } catch (NoSuchMethodException e) {
+      // If it's application assignable class, then ensure it has a public no-arg constructor
+      if (!mainClassInfo.hasPublicNoArgConstructor()) {
         throw new InvalidArtifactException(String.format(
-          "Application class %s in artifact %s must have a public no-arg constructor.", mainClassName, artifactId));
+            "Application class %s in artifact %s must have a public no-arg constructor.",
+            mainClassName, artifactId));
       }
 
-      java.lang.reflect.Type configType;
+      GenericType configType;
       // if the user parameterized their application, like 'xyz extends Application<T>',
       // we can deserialize the config into that object. Otherwise it'll just be a Config
       try {
-        configType = Artifacts.getConfigType(mainClass);
+        configType = resolveApplicationConfigType(bytecodeInspector, mainClassInfo);
+      } catch (IOException e) {
+        throw e;
       } catch (Exception e) {
         throw new InvalidArtifactException(String.format(
             "Could not resolve config type for Application class %s in artifact %s. "
@@ -261,15 +273,22 @@ final class DefaultArtifactInspector implements ArtifactInspector {
             artifactId));
       }
 
-      Schema configSchema =
-          configType == Config.class ? null : schemaGenerator.generate(configType);
+      boolean isBaseConfig = configType instanceof GenericType.ClassType
+          && CONFIG_INTERNAL_NAME.equals(((GenericType.ClassType) configType).getInternalName());
+      Schema configSchema = isBaseConfig ? null
+          : new BytecodeSchemaGenerator(bytecodeInspector, false)
+              .generate(configType, mainClassInfo.getDefiningClassLoader());
       builder.addApp(new ApplicationClass(mainClassName, "", configSchema,
-          getArtifactRequirements(mainClass)));
+          getArtifactRequirements(mainClassInfo)));
     } catch (ClassNotFoundException e) {
       throw new InvalidArtifactException(String.format(
           "Could not find Application main class %s in artifact %s.", mainClassName, artifactId));
     } catch (LinkageError e) {
       throw createLinkageErrorException(mainClassName, artifactId, e);
+    } catch (SecurityException e) {
+      throw new InvalidArtifactException(String.format(
+          "Class %s in artifact %s is in a prohibited package: %s", mainClassName, artifactId,
+          e.getMessage()), e);
     } catch (UnsupportedTypeException e) {
       throw new InvalidArtifactException(String.format(
           "Config for Application %s in artifact %s has an unsupported schema. "
@@ -280,16 +299,54 @@ final class DefaultArtifactInspector implements ArtifactInspector {
     return builder;
   }
 
+  private GenericType resolveApplicationConfigType(ArtifactBytecodeInspector bytecodeInspector,
+      ClassInfo mainClassInfo) throws IOException {
+    BoundType appType = bytecodeInspector.resolveSupertype(
+        bytecodeInspector.createRootBoundType(mainClassInfo), APPLICATION_INTERNAL_NAME);
+    if (appType == null) {
+      throw new IllegalArgumentException(
+          "The given class : " + mainClassInfo.getClassName()
+              + " is not supported. Type must be a child class of Application");
+    }
+    GenericType configType = appType.getTypeArgument(0);
+    if (configType == null) {
+      return CONFIG_TYPE;
+    }
+    if (configType.isResolved()) {
+      if (configType instanceof GenericType.ClassType) {
+        GenericType.ClassType classType = (GenericType.ClassType) configType;
+        ClassLoader loader = classType.getOriginClassLoader() != null
+            ? classType.getOriginClassLoader() : mainClassInfo.getDefiningClassLoader();
+        ClassInfo configClassInfo =
+            bytecodeInspector.resolveClassOrLinkageError(loader, classType.getInternalName());
+        if (bytecodeInspector.isAssignableFrom(CONFIG_INTERNAL_NAME, configClassInfo)) {
+          return configType;
+        }
+      }
+      return CONFIG_TYPE;
+    }
+
+    GenericType rawType = configType.getErasure();
+    if (!(rawType instanceof GenericType.ClassType)
+        || !CONFIG_INTERNAL_NAME.equals(((GenericType.ClassType) rawType).getInternalName())) {
+      throw new IllegalArgumentException(
+          "Application config type " + configType + " not supported. "
+              + "Type must extend Config and cannot be parameterized.");
+    }
+    return CONFIG_TYPE;
+  }
+
   /**
    * Inspects the plugin file and extracts plugin classes information.
    */
   private void inspectPlugins(ArtifactClasses.Builder builder, File artifactFile,
       io.cdap.cdap.proto.id.ArtifactId artifactId, PluginInstantiator pluginInstantiator,
-      Set<PluginClass> additionalPlugins, List<MetadataMutation> mutations)
+      Set<PluginClass> additionalPlugins, List<MetadataMutation> mutations,
+      ArtifactBytecodeInspector bytecodeInspector)
       throws IOException, InvalidArtifactException {
     ArtifactId artifact = artifactId.toApiArtifactId();
     PluginClassLoader pluginClassLoader = pluginInstantiator.getArtifactClassLoader(artifact);
-    inspectAdditionalPlugins(artifact, additionalPlugins, pluginClassLoader);
+    inspectAdditionalPlugins(artifact, additionalPlugins, pluginClassLoader, bytecodeInspector);
 
     // See if there are export packages. Plugins should be in those packages
     Set<String> exportPackages = getExportPackages(artifactFile);
@@ -298,34 +355,36 @@ final class DefaultArtifactInspector implements ArtifactInspector {
     }
 
     try {
-      for (Class<?> cls : getPluginClasses(exportPackages, pluginClassLoader)) {
-        Plugin pluginAnnotation = cls.getAnnotation(Plugin.class);
-        if (pluginAnnotation == null) {
+      for (ClassInfo classInfo : getPluginClasses(exportPackages, pluginClassLoader,
+          bytecodeInspector)) {
+        String pluginType = classInfo.getPluginType();
+        if (pluginType == null) {
           continue;
         }
         Map<String, PluginPropertyField> pluginProperties = Maps.newHashMap();
         try {
-          String configField = getProperties(TypeToken.of(cls), pluginProperties);
-          String pluginName = getPluginName(cls);
+          String configField = getProperties(bytecodeInspector, classInfo, pluginProperties);
+          String pluginName = getPluginName(classInfo);
           PluginId pluginId = new PluginId(artifactId.getNamespace(), artifactId.getArtifact(),
-              artifactId.getVersion(), pluginName, pluginAnnotation.type());
-          MetadataMutation mutation = getMetadataMutation(pluginId, cls);
+              artifactId.getVersion(), pluginName, pluginType);
+          MetadataMutation mutation = getMetadataMutation(pluginId, classInfo);
           if (mutation != null) {
             mutations.add(mutation);
           }
           PluginClass pluginClass = PluginClass.builder()
               .setName(pluginName)
-              .setType(pluginAnnotation.type())
-              .setCategory(getPluginCategory(cls))
-              .setClassName(cls.getName())
+              .setType(pluginType)
+              .setCategory(getPluginCategory(classInfo))
+              .setClassName(classInfo.getClassName())
               .setConfigFieldName(configField)
               .setProperties(pluginProperties)
-              .setRequirements(getArtifactRequirements(cls))
-              .setDescription(getPluginDescription(cls))
+              .setRequirements(getArtifactRequirements(classInfo))
+              .setDescription(getPluginDescription(classInfo))
               .build();
           builder.addPlugin(pluginClass);
         } catch (UnsupportedTypeException e) {
-          LOG.warn("Plugin configuration type not supported. Plugin ignored. {}", cls, e);
+          LOG.warn("Plugin configuration type not supported. Plugin ignored. {}",
+              classInfo.getClassName(), e);
         }
       }
     } catch (Throwable t) {
@@ -338,13 +397,14 @@ final class DefaultArtifactInspector implements ArtifactInspector {
   }
 
   private void inspectAdditionalPlugins(ArtifactId artifactId, Set<PluginClass> additionalPlugins,
-      ClassLoader pluginClassLoader) throws InvalidArtifactException {
+      ClassLoader pluginClassLoader, ArtifactBytecodeInspector bytecodeInspector)
+      throws IOException, InvalidArtifactException {
     if (additionalPlugins != null) {
       for (PluginClass pluginClass : additionalPlugins) {
         try {
-          // Make sure additional plugin classes can be loaded. This is to ensure that plugin artifacts without
-          // plugin classes are not deployed.
-          pluginClassLoader.loadClass(pluginClass.getClassName());
+          // Make sure additional plugin classes exist and have a valid class hierarchy without
+          // loading or initializing them in the JVM.
+          bytecodeInspector.resolveClass(pluginClassLoader, pluginClass.getClassName());
         } catch (ClassNotFoundException e) {
           throw new InvalidArtifactException(
               String.format("Artifact %s with version %s and scope %s does not have class %s.",
@@ -354,6 +414,11 @@ final class DefaultArtifactInspector implements ArtifactInspector {
           throw createLinkageErrorException(pluginClass.getClassName(),
               String.format("%s with version %s and scope %s", artifactId.getName(),
                   artifactId.getVersion(), artifactId.getScope().name()), e);
+        } catch (SecurityException e) {
+          throw new InvalidArtifactException(String.format(
+              "Class %s in artifact %s with version %s and scope %s is in a prohibited package: %s",
+              pluginClass.getClassName(), artifactId.getName(), artifactId.getVersion(),
+              artifactId.getScope().name(), e.getMessage()), e);
         }
       }
     }
@@ -391,36 +456,38 @@ final class DefaultArtifactInspector implements ArtifactInspector {
   }
 
   /**
-   * Returns an {@link Iterable} of class name that are under the given list of package names that
-   * are loadable through the plugin ClassLoader.
+   * Returns a list of parsed {@link ClassInfo} for classes under the given package names that are
+   * annotated with {@link io.cdap.cdap.api.annotation.Plugin} and have valid class hierarchies.
    */
-  private Iterable<Class<?>> getPluginClasses(Collection<String> packages,
-      PluginClassLoader pluginClassLoader) {
+  private List<ClassInfo> getPluginClasses(Collection<String> packages,
+      PluginClassLoader pluginClassLoader, ArtifactBytecodeInspector bytecodeInspector)
+      throws IOException {
     Predicate<String> nameCheckPredicate = getClassNameCheckPredicate(packages);
+    List<ClassInfo> pluginClasses = new ArrayList<>();
     try (JarFile jarFile = new JarFile(pluginClassLoader.getTopLevelJar())) {
-      return jarFile
+      List<String> candidateInternalNames = jarFile
           .stream()
           .filter(entry -> !entry.isDirectory())
           .map(ZipEntry::getName)
           .filter(nameCheckPredicate)
-          .map(fileName -> fileName
-              //nameCheckPredicate ensures filename ends with .class
-              .substring(0, fileName.length() - ".class".length())
-              .replace('/', '.'))
-          .filter(className -> isPlugin(className, pluginClassLoader))
-          .map(className -> {
-            try {
-              return pluginClassLoader.loadClass(className);
-            } catch (ClassNotFoundException | NoClassDefFoundError e) {
-              // Cannot happen, since the class name is from the list of the class files under the classloader.
-              throw Throwables.propagate(e);
-            }
-          })
+          .map(fileName -> fileName.substring(0, fileName.length() - ".class".length()))
           .collect(Collectors.toList());
-    } catch (IOException e) {
-      // Cannot happen
-      throw Throwables.propagate(e);
+
+      for (String internalName : candidateInternalNames) {
+        ClassInfo classInfo;
+        try {
+          classInfo = bytecodeInspector.readSingleClass(pluginClassLoader, internalName);
+        } catch (ClassNotFoundException e) {
+          continue;
+        }
+        if (!classInfo.isPlugin()) {
+          continue;
+        }
+        bytecodeInspector.resolveHierarchy(classInfo);
+        pluginClasses.add(classInfo);
+      }
     }
+    return pluginClasses;
   }
 
   /**
@@ -443,15 +510,15 @@ final class DefaultArtifactInspector implements ArtifactInspector {
   /**
    * Extracts and returns name of the plugin.
    */
-  private String getPluginName(Class<?> cls) {
-    Name annotation = cls.getAnnotation(Name.class);
-    return annotation == null || annotation.value().isEmpty() ? cls.getName() : annotation.value();
+  private String getPluginName(ClassInfo classInfo) {
+    String name = classInfo.getNameAnnotation();
+    return name == null || name.isEmpty() ? classInfo.getClassName() : name;
   }
 
   @Nullable
-  private String getPluginCategory(Class<?> cls) {
-    Category category = cls.getAnnotation(Category.class);
-    return category == null || category.value().isEmpty() ? null : category.value();
+  private String getPluginCategory(ClassInfo classInfo) {
+    String category = classInfo.getCategoryAnnotation();
+    return category == null || category.isEmpty() ? null : category;
   }
 
   /**
@@ -465,26 +532,36 @@ final class DefaultArtifactInspector implements ArtifactInspector {
    */
   @VisibleForTesting
   Requirements getArtifactRequirements(Class<?> cls) {
-    io.cdap.cdap.api.annotation.Requirements annotation =
-        cls.getAnnotation(io.cdap.cdap.api.annotation.Requirements.class);
+    ArtifactBytecodeInspector inspector = new ArtifactBytecodeInspector();
+    try {
+      ClassInfo classInfo = inspector.readSingleClass(
+          cls.getClassLoader(), cls.getName().replace('.', '/'));
+      return getArtifactRequirements(classInfo);
+    } catch (IOException | ClassNotFoundException e) {
+      throw Throwables.propagate(e);
+    }
+  }
+
+  private Requirements getArtifactRequirements(ClassInfo classInfo) {
+    RequirementsInfo annotation = classInfo.getRequirementsAnnotation();
     if (annotation == null) {
       return Requirements.EMPTY;
     }
-    return new Requirements(getAnnotationValues(annotation.datasetTypes()),
-        getAnnotationValues(annotation.capabilities()));
+    return new Requirements(getAnnotationValues(annotation.getDatasetTypes()),
+        getAnnotationValues(annotation.getCapabilities()));
   }
 
-  private Set<String> getAnnotationValues(String[] field) {
-    return Arrays.stream(field).map(String::trim).map(String::toLowerCase).filter(Objects::nonNull)
+  private Set<String> getAnnotationValues(Collection<String> field) {
+    return field.stream().filter(Objects::nonNull).map(String::trim).map(String::toLowerCase)
         .filter(s -> !s.isEmpty()).collect(Collectors.toSet());
   }
 
   /**
    * Returns description for the plugin.
    */
-  private String getPluginDescription(Class<?> cls) {
-    Description annotation = cls.getAnnotation(Description.class);
-    return annotation == null ? "" : annotation.value();
+  private String getPluginDescription(ClassInfo classInfo) {
+    String description = classInfo.getDescriptionAnnotation();
+    return description == null ? "" : description;
   }
 
   /**
@@ -492,18 +569,15 @@ final class DefaultArtifactInspector implements ArtifactInspector {
    * return {@code null} if no metadata annotation is there.
    */
   @Nullable
-  private MetadataMutation getMetadataMutation(PluginId pluginId, Class<?> cls)
+  private MetadataMutation getMetadataMutation(PluginId pluginId, ClassInfo classInfo)
       throws InvalidMetadataException {
-    Metadata annotation = cls.getAnnotation(Metadata.class);
+    MetadataInfo annotation = classInfo.getMetadataAnnotation();
     if (annotation == null) {
       return null;
     }
 
-    Set<String> tags = new HashSet<>(Arrays.asList(annotation.tags()));
-    MetadataProperty[] metadataProperties = annotation.properties();
-    Map<String, String> properties = new HashMap<>();
-    Arrays.asList(metadataProperties)
-        .forEach(property -> properties.put(property.key(), property.value()));
+    Set<String> tags = new HashSet<>(annotation.getTags());
+    Map<String, String> properties = new HashMap<>(annotation.getProperties());
 
     // if both tags and properties are empty, this means no actual metadata will need to be created
     if (tags.isEmpty() && properties.isEmpty()) {
@@ -519,30 +593,35 @@ final class DefaultArtifactInspector implements ArtifactInspector {
   }
 
   /**
-   * Constructs the fully qualified class name based on the package name and the class file name.
-   */
-  private String getClassName(String packageName, String classFileName) {
-    return packageName + "." + classFileName.substring(0,
-        classFileName.length() - ".class".length());
-  }
-
-  /**
    * Gets all config properties for the given plugin.
    *
    * @return the name of the config field in the plugin class or {@code null} if the plugin doesn't
    *     have a config field
    */
   @Nullable
-  private String getProperties(TypeToken<?> pluginType,
-      Map<String, PluginPropertyField> result) throws UnsupportedTypeException {
+  private String getProperties(ArtifactBytecodeInspector bytecodeInspector,
+      ClassInfo pluginClassInfo,
+      Map<String, PluginPropertyField> result) throws UnsupportedTypeException, IOException {
     // Get the config field
-    for (TypeToken<?> type : pluginType.getTypes().classes()) {
-      for (Field field : type.getRawType().getDeclaredFields()) {
-        TypeToken<?> fieldType = TypeToken.of(field.getGenericType());
-        if (PluginConfig.class.isAssignableFrom(fieldType.getRawType())) {
-          // Pick up all config properties
-          inspectConfigField(fieldType, result, true);
-          return field.getName();
+    for (BoundType type : bytecodeInspector.getClassHierarchy(
+        bytecodeInspector.createRootBoundType(pluginClassInfo))) {
+      for (FieldInfo field : type.getClassInfo().getFields()) {
+        GenericType fieldType = bytecodeInspector.resolveType(type, field.getType());
+        GenericType erasedType = fieldType.getErasure();
+        if (erasedType instanceof GenericType.ClassType) {
+          GenericType.ClassType rawClassType = (GenericType.ClassType) erasedType;
+          ClassLoader fieldLoader = rawClassType.getOriginClassLoader() != null
+              ? rawClassType.getOriginClassLoader() : type.getClassInfo().getDefiningClassLoader();
+          ClassInfo fieldClassInfo = bytecodeInspector.resolveClassOrLinkageError(
+              fieldLoader, rawClassType.getInternalName());
+          if (bytecodeInspector.isAssignableFrom(PLUGIN_CONFIG_INTERNAL_NAME, fieldClassInfo)) {
+            BoundType configBound = fieldType instanceof GenericType.ClassType
+                ? bytecodeInspector.createBoundType((GenericType.ClassType) fieldType, fieldLoader)
+                : bytecodeInspector.createRootBoundType(fieldClassInfo);
+            // Pick up all config properties
+            inspectConfigField(bytecodeInspector, configBound, result, true);
+            return field.getName();
+          }
         }
       }
     }
@@ -552,33 +631,35 @@ final class DefaultArtifactInspector implements ArtifactInspector {
   /**
    * Inspects the plugin config class and build up a map for {@link PluginPropertyField}.
    *
+   * @param bytecodeInspector bytecode inspector for resolving class metadata
    * @param configType type of the config class
    * @param result map for storing the result
    * @param inspectNested boolean flag to inspect the config which is a {@link PluginConfig}
    * @throws UnsupportedTypeException if a field type in the config class is not supported
    */
-  private void inspectConfigField(TypeToken<?> configType,
+  private void inspectConfigField(ArtifactBytecodeInspector bytecodeInspector,
+      BoundType configType,
       Map<String, PluginPropertyField> result,
-      boolean inspectNested) throws UnsupportedTypeException {
-    for (TypeToken<?> type : configType.getTypes().classes()) {
-      if (PluginConfig.class.equals(type.getRawType())) {
+      boolean inspectNested) throws UnsupportedTypeException, IOException {
+    for (BoundType type : bytecodeInspector.getClassHierarchy(configType)) {
+      String internalName = type.getClassInfo().getInternalName();
+      if (PLUGIN_CONFIG_INTERNAL_NAME.equals(internalName)
+          || OBJECT_INTERNAL_NAME.equals(internalName)) {
         break;
       }
 
-      for (Field field : type.getRawType().getDeclaredFields()) {
-        int modifiers = field.getModifiers();
-        if (Modifier.isTransient(modifiers) || Modifier.isStatic(modifiers)
-            || field.isSynthetic()) {
+      for (FieldInfo field : type.getClassInfo().getFields()) {
+        if (field.isTransient() || field.isStatic() || field.isSynthetic()) {
           continue;
         }
 
-        Collection<PluginPropertyField> properties = createPluginProperties(field, type,
-            inspectNested);
+        Collection<PluginPropertyField> properties = createPluginProperties(
+            bytecodeInspector, field, type, inspectNested);
         properties.forEach(pluginPropertyField -> {
           if (result.containsKey(pluginPropertyField.getName())) {
             throw new IllegalArgumentException(
                 "Plugin config with name " + pluginPropertyField.getName()
-                    + " already defined in " + configType.getRawType());
+                    + " already defined in " + configType.getClassInfo().getClassName());
           }
           result.put(pluginPropertyField.getName(), pluginPropertyField);
         });
@@ -590,82 +671,87 @@ final class DefaultArtifactInspector implements ArtifactInspector {
    * Creates a collection of {@link PluginPropertyField} based on the given field.
    */
   private Collection<PluginPropertyField> createPluginProperties(
-      Field field, TypeToken<?> resolvingType, boolean inspectNested)
-      throws UnsupportedTypeException {
-    TypeToken<?> fieldType = resolvingType.resolveType(field.getGenericType());
-    Class<?> rawType = fieldType.getRawType();
+      ArtifactBytecodeInspector bytecodeInspector,
+      FieldInfo field, BoundType resolvingType, boolean inspectNested)
+      throws UnsupportedTypeException, IOException {
+    GenericType fieldType = bytecodeInspector.resolveType(resolvingType, field.getType());
+    GenericType erasedType = fieldType.getErasure();
 
-    Name nameAnnotation = field.getAnnotation(Name.class);
-    Description descAnnotation = field.getAnnotation(Description.class);
-    String name = nameAnnotation == null ? field.getName() : nameAnnotation.value();
-    String description = descAnnotation == null ? "" : descAnnotation.value();
+    String name = field.getNameAnnotation() == null ? field.getName() : field.getNameAnnotation();
+    String description =
+        field.getDescriptionAnnotation() == null ? "" : field.getDescriptionAnnotation();
+    boolean macroSupported = field.hasMacroAnnotation();
 
-    Macro macroAnnotation = field.getAnnotation(Macro.class);
-    boolean macroSupported = macroAnnotation != null;
-    if (rawType.isPrimitive()) {
+    if (erasedType instanceof GenericType.PrimitiveType) {
       return Collections.singleton(new PluginPropertyField(name, description,
-          rawType.getName(), true, macroSupported));
+          ((GenericType.PrimitiveType) erasedType).getName(), true, macroSupported));
     }
 
-    rawType = Primitives.unwrap(rawType);
-
-    boolean required = true;
-    for (Annotation annotation : field.getAnnotations()) {
-      if (annotation.annotationType().getName().endsWith(".Nullable")) {
-        required = false;
-        break;
-      }
-    }
-
+    boolean required = !field.hasNullableAnnotation();
     Map<String, PluginPropertyField> properties = new HashMap<>();
-    if (PluginConfig.class.isAssignableFrom(rawType)) {
-      if (!inspectNested) {
-        throw new IllegalArgumentException("Plugin config with name " + name
-            + " is a subclass of PluginGroupConfig and can "
-            + "only be defined within PluginConfig.");
+    String typeName;
+
+    if (erasedType instanceof GenericType.ClassType) {
+      GenericType.ClassType rawClassType = (GenericType.ClassType) erasedType;
+      String rawInternalName = rawClassType.getInternalName();
+      String unwrappedPrimitive = BOXED_PRIMITIVE_NAMES.get(rawInternalName);
+      if (unwrappedPrimitive != null) {
+        typeName = unwrappedPrimitive;
+      } else {
+        ClassLoader fieldLoader = rawClassType.getOriginClassLoader() != null
+            ? rawClassType.getOriginClassLoader()
+            : resolvingType.getClassInfo().getDefiningClassLoader();
+        ClassInfo rawClassInfo = bytecodeInspector.resolveClassOrLinkageError(
+            fieldLoader, rawInternalName);
+        if (bytecodeInspector.isAssignableFrom(PLUGIN_CONFIG_INTERNAL_NAME, rawClassInfo)) {
+          if (!inspectNested) {
+            throw new IllegalArgumentException("Plugin config with name " + name
+                + " is a subclass of PluginGroupConfig and can "
+                + "only be defined within PluginConfig.");
+          }
+          BoundType nestedBound = fieldType instanceof GenericType.ClassType
+              ? bytecodeInspector.createBoundType((GenericType.ClassType) fieldType, fieldLoader)
+              : bytecodeInspector.createRootBoundType(rawClassInfo);
+          // don't inspect if the field is already nested
+          inspectConfigField(bytecodeInspector, nestedBound, properties, false);
+        }
+        typeName = rawClassInfo.getSimpleName().toLowerCase();
       }
-      // don't inspect if the field is already nested
-      inspectConfigField(fieldType, properties, false);
+    } else if (erasedType instanceof GenericType.ArrayType) {
+      typeName = resolveArraySimpleName(bytecodeInspector, (GenericType.ArrayType) erasedType,
+          resolvingType.getClassInfo().getDefiningClassLoader()).toLowerCase();
+    } else {
+      typeName = "object";
     }
+
     PluginPropertyField curField = new PluginPropertyField(name, description,
-        rawType.getSimpleName().toLowerCase(),
-        required, macroSupported, false,
+        typeName, required, macroSupported, false,
         new HashSet<>(properties.keySet()));
     properties.put(name, curField);
     return properties.values();
   }
 
-  /**
-   * Detects if a class is annotated with {@link Plugin} without loading the class.
-   *
-   * @param className name of the class
-   * @param classLoader ClassLoader for loading the class file of the given class
-   * @return true if the given class is annotated with {@link Plugin}
-   */
-  private boolean isPlugin(String className, ClassLoader classLoader) {
-    try (InputStream is = classLoader.getResourceAsStream(className.replace('.', '/') + ".class")) {
-      if (is == null) {
-        return false;
-      }
-
-      // Use ASM to inspect the class bytecode to see if it is annotated with @Plugin
-      final boolean[] isPlugin = new boolean[1];
-      ClassReader cr = new ClassReader(is);
-      cr.accept(new ClassVisitor(Opcodes.ASM7) {
-        @Override
-        public AnnotationVisitor visitAnnotation(String desc, boolean visible) {
-          if (Plugin.class.getName().equals(Type.getType(desc).getClassName()) && visible) {
-            isPlugin[0] = true;
-          }
-          return super.visitAnnotation(desc, visible);
-        }
-      }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
-
-      return isPlugin[0];
-    } catch (IOException e) {
-      // If failed to open the class file, then it cannot be a plugin
-      LOG.warn("Failed to open class file for {}", className, e);
-      return false;
+  private String resolveArraySimpleName(ArtifactBytecodeInspector bytecodeInspector,
+      GenericType.ArrayType arrayType, ClassLoader fallbackLoader) throws IOException {
+    StringBuilder brackets = new StringBuilder();
+    GenericType component = arrayType;
+    while (component instanceof GenericType.ArrayType) {
+      brackets.append("[]");
+      component = ((GenericType.ArrayType) component).getComponentType();
     }
+    String baseName;
+    if (component instanceof GenericType.PrimitiveType) {
+      baseName = ((GenericType.PrimitiveType) component).getName();
+    } else if (component instanceof GenericType.ClassType) {
+      GenericType.ClassType classType = (GenericType.ClassType) component;
+      ClassLoader loader = classType.getOriginClassLoader() != null
+          ? classType.getOriginClassLoader() : fallbackLoader;
+      ClassInfo componentInfo = bytecodeInspector.resolveClassOrLinkageError(
+          loader, classType.getInternalName());
+      baseName = componentInfo.getSimpleName();
+    } else {
+      baseName = "Object";
+    }
+    return baseName + brackets;
   }
 }
