@@ -21,6 +21,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.gson.JsonParseException;
+import com.sun.net.httpserver.HttpServer;
 import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
 import io.cdap.cdap.api.metadata.MetadataEntity;
@@ -30,7 +31,9 @@ import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.io.Closeables;
 import io.cdap.cdap.common.metadata.Cursor;
 import io.cdap.cdap.common.metadata.MetadataConflictException;
+import io.cdap.cdap.common.metadata.MetadataStorageException;
 import io.cdap.cdap.common.security.KeyStores;
+import io.cdap.cdap.common.utils.Tasks;
 import io.cdap.cdap.spi.metadata.Metadata;
 import io.cdap.cdap.spi.metadata.MetadataChange;
 import io.cdap.cdap.spi.metadata.MetadataKind;
@@ -47,12 +50,17 @@ import io.cdap.cdap.spi.metadata.SearchRequest;
 import io.cdap.cdap.spi.metadata.SearchResponse;
 import jakarta.json.JsonException;
 import jakarta.json.JsonReader;
+import jakarta.json.JsonString;
 import jakarta.json.stream.JsonParser;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.StringReader;
+import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.util.ArrayList;
@@ -61,6 +69,7 @@ import java.util.Base64;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
@@ -68,6 +77,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import javax.net.ssl.KeyManagerFactory;
@@ -75,6 +86,7 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLException;
 import org.apache.hc.core5.http.HttpHost;
 import org.eclipse.parsson.JsonProviderImpl;
+import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.BeforeClass;
@@ -85,6 +97,7 @@ import org.opensearch.client.opensearch.OpenSearchClient;
 import org.opensearch.client.opensearch._types.OpenSearchException;
 import org.opensearch.client.opensearch._types.Refresh;
 import org.opensearch.client.opensearch.core.bulk.BulkOperation;
+import org.opensearch.client.opensearch.indices.IndexTemplate;
 import org.opensearch.client.transport.httpclient5.ApacheHttpClient5Transport;
 import org.opensearch.client.transport.httpclient5.ApacheHttpClient5TransportBuilder;
 import org.slf4j.Logger;
@@ -118,6 +131,20 @@ public class ElasticsearchMetadataStorageTest extends MetadataStorageTest {
     SConfiguration sConf = SConfiguration.create();
     elasticStore = new ElasticsearchMetadataStorage(cConf, sConf);
     elasticStore.createIndex();
+  }
+
+  @After
+  @Override
+  public void ensureCleanUp() throws Exception {
+    // Asynchronous writes reach searches only after the index was refreshed
+    Tasks.waitFor(true, () -> {
+      try {
+        super.ensureCleanUp();
+        return true;
+      } catch (AssertionError e) {
+        return false;
+      }
+    }, 10, TimeUnit.SECONDS);
   }
 
   @AfterClass
@@ -447,6 +474,15 @@ public class ElasticsearchMetadataStorageTest extends MetadataStorageTest {
   }
 
   @Test
+  public void testRefreshPolicy() {
+    // An asynchronous write leaves the refresh to the periodic one
+    Assert.assertEquals(Refresh.False, ElasticsearchMetadataStorage.getRefreshPolicy(
+        MutationOptions.builder().setAsynchronous(true).build()));
+    Assert.assertEquals(Refresh.WaitFor,
+        ElasticsearchMetadataStorage.getRefreshPolicy(MutationOptions.DEFAULT));
+  }
+
+  @Test
   public void testBatchDropOfMissingEntities() throws IOException {
     MetadataStorage mds = getMetadataStorage();
     MetadataEntity e1 = MetadataEntity.ofDataset("ns", "missing1");
@@ -463,12 +499,44 @@ public class ElasticsearchMetadataStorageTest extends MetadataStorageTest {
   public void testReadFromMissingIndexFails() throws IOException {
     String indexName = "idxmissing" + new Random().nextInt(Integer.MAX_VALUE);
     try (ElasticsearchMetadataStorage store = newStore(indexName)) {
-      // A missing index must not be mistaken for a missing document
-      store.read(new Read(MetadataEntity.ofDataset("ns", "ds")));
-      Assert.fail("Expected reading from a missing index to fail");
-    } catch (IOException e) {
-      Assert.assertTrue(e.getMessage(), e.getMessage().contains("index_not_found_exception"));
-      Assert.assertTrue(String.valueOf(e.getCause()), e.getCause() instanceof OpenSearchException);
+      deleteIndexAfterCreation(store, indexName);
+      try {
+        // A missing index must not be mistaken for a missing document
+        store.read(new Read(MetadataEntity.ofDataset("ns", "ds")));
+        Assert.fail("Expected reading from a missing index to fail");
+      } catch (IOException e) {
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("index_not_found_exception"));
+        Assert.assertTrue(String.valueOf(e.getCause()), e.getCause() instanceof OpenSearchException);
+      }
+      // The next request creates the index again
+      Assert.assertEquals(Metadata.EMPTY, store.read(new Read(MetadataEntity.ofDataset("ns", "ds"))));
+      Assert.assertTrue(store.isRebuildRequired());
+      store.dropIndex();
+    }
+  }
+
+  @Test
+  public void testIndexCreatedAgainDuringRebuildKeepsRecord() throws IOException {
+    String indexName = "idxrecreated" + new Random().nextInt(Integer.MAX_VALUE);
+    try (ElasticsearchMetadataStorage store = newStore(indexName)) {
+      store.createIndex();
+      // A rebuild starts
+      Assert.assertTrue(store.isRebuildRequired());
+      deleteIndexAfterCreation(store, indexName);
+      try {
+        store.read(new Read(MetadataEntity.ofDataset("ns", "ds")));
+        Assert.fail("Expected reading from a missing index to fail");
+      } catch (IOException e) {
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("index_not_found_exception"));
+      }
+      // The next request creates the index again while the rebuild runs
+      Assert.assertEquals(Metadata.EMPTY, store.read(new Read(MetadataEntity.ofDataset("ns", "ds"))));
+      store.markRebuilt();
+      Assert.assertTrue(store.isRebuildRequired());
+      // A rebuild that started on the current index records that it is complete
+      store.markRebuilt();
+      Assert.assertFalse(store.isRebuildRequired());
+      store.dropIndex();
     }
   }
 
@@ -476,17 +544,21 @@ public class ElasticsearchMetadataStorageTest extends MetadataStorageTest {
   public void testBatchOnMissingIndexFails() throws IOException {
     String indexName = "idxmissingbatch" + new Random().nextInt(Integer.MAX_VALUE);
     try (ElasticsearchMetadataStorage store = newStore(indexName)) {
-      // A batch of several entities reads them with one multi-get request
-      store.batch(Arrays.asList(
-          new Update(MetadataEntity.ofDataset("ns", "ds1"), Metadata.EMPTY),
-          new Update(MetadataEntity.ofDataset("ns", "ds2"), Metadata.EMPTY)),
-          MutationOptions.DEFAULT);
-      Assert.fail("Expected a batch on a missing index to fail");
-    } catch (IOException e) {
-      // The multi-get reports the missing index for each document
-      Assert.assertTrue(e.getMessage(), e.getMessage().startsWith(
-          "Failed to read from index for entity " + MetadataEntity.ofDataset("ns", "ds1") + ": "));
-      Assert.assertTrue(e.getMessage(), e.getMessage().contains("index_not_found_exception"));
+      deleteIndexAfterCreation(store, indexName);
+      try {
+        // A batch of several entities reads them with one multi-get request
+        store.batch(Arrays.asList(
+            new Update(MetadataEntity.ofDataset("ns", "ds1"), Metadata.EMPTY),
+            new Update(MetadataEntity.ofDataset("ns", "ds2"), Metadata.EMPTY)),
+            MutationOptions.DEFAULT);
+        Assert.fail("Expected a batch on a missing index to fail");
+      } catch (IOException e) {
+        // The multi-get reports the missing index for each document
+        Assert.assertTrue(e.getMessage(), e.getMessage().startsWith(
+            "Failed to read from index for entity " + MetadataEntity.ofDataset("ns", "ds1") + ": "));
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("index_not_found_exception"));
+      }
+      store.dropIndex();
     }
   }
 
@@ -494,11 +566,29 @@ public class ElasticsearchMetadataStorageTest extends MetadataStorageTest {
   public void testSearchOnMissingIndexFails() throws IOException {
     String indexName = "idxmissingsearch" + new Random().nextInt(Integer.MAX_VALUE);
     try (ElasticsearchMetadataStorage store = newStore(indexName)) {
-      store.search(SearchRequest.of("*").build());
-      Assert.fail("Expected a search on a missing index to fail");
-    } catch (IOException e) {
-      Assert.assertTrue(e.getMessage(), e.getMessage().contains("index_not_found_exception"));
-      Assert.assertTrue(String.valueOf(e.getCause()), e.getCause() instanceof OpenSearchException);
+      deleteIndexAfterCreation(store, indexName);
+      try {
+        store.search(SearchRequest.of("*").build());
+        Assert.fail("Expected a search on a missing index to fail");
+      } catch (IOException e) {
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("index_not_found_exception"));
+        Assert.assertTrue(String.valueOf(e.getCause()), e.getCause() instanceof OpenSearchException);
+      }
+      store.dropIndex();
+    }
+  }
+
+  /**
+   * Creates the index of the store, and then deletes it with another client, so that the store
+   * still assumes that the index exists.
+   */
+  private static void deleteIndexAfterCreation(ElasticsearchMetadataStorage store,
+      String indexName) throws IOException {
+    store.createIndex();
+    try (ApacheHttpClient5Transport transport = newTransport()) {
+      OpenSearchClient client = new OpenSearchClient(transport);
+      client.indices().delete(d -> d.index(indexName));
+      client.indices().deleteIndexTemplate(d -> d.name(indexName));
     }
   }
 
@@ -613,6 +703,94 @@ public class ElasticsearchMetadataStorageTest extends MetadataStorageTest {
   }
 
   @Test
+  public void testRebuildRequiredFlag() throws IOException {
+    String indexName = "idxrebuild" + new Random().nextInt(Integer.MAX_VALUE);
+    try (ElasticsearchMetadataStorage store = newStore(indexName);
+         ElasticsearchMetadataStorage other = newStore(indexName);
+         ApacheHttpClient5Transport transport = newTransport()) {
+      try {
+        // A new index records that a rebuild is required
+        Assert.assertTrue(store.isRebuildRequired());
+        store.markRebuilt();
+        Assert.assertFalse(store.isRebuildRequired());
+        // An existing index keeps its record and its version
+        Assert.assertFalse(other.isRebuildRequired());
+        Assert.assertNotNull(other.getVersionInfo());
+      } finally {
+        store.dropIndex();
+        new OpenSearchClient(transport).indices().deleteIndexTemplate(d -> d.name(indexName));
+      }
+    }
+  }
+
+  @Test
+  public void testIndexTemplate() throws IOException {
+    String indexName = "idxtemplate" + new Random().nextInt(Integer.MAX_VALUE);
+    MetadataEntity entity = MetadataEntity.ofDataset("ns", "ds");
+    try (ElasticsearchMetadataStorage store = newStore(indexName);
+         ElasticsearchMetadataStorage other = newStore(indexName);
+         ApacheHttpClient5Transport transport = newTransport()) {
+      OpenSearchClient client = new OpenSearchClient(transport);
+      try {
+        store.createIndex();
+        // A second storage finds the template and does not write it again
+        other.createIndex();
+        IndexTemplate template = client.indices().getIndexTemplate(g -> g.name(indexName))
+            .indexTemplates().get(0).indexTemplate();
+        Assert.assertEquals(Collections.singletonList(indexName), template.indexPatterns());
+        Assert.assertEquals("true", getString(template.template().mappings().meta(),
+            Config.MAPPING_REBUILD_REQUIRED));
+
+        // A write after the index was deleted creates it with the mappings of CDAP
+        client.indices().delete(d -> d.index(indexName));
+        client.index(i -> i.index(indexName).id(ElasticsearchMetadataStorage.toDocumentId(entity))
+            .document(JsonData.of(Collections.singletonMap("name", "ds"))));
+        Map<String, JsonData> meta = ElasticsearchMetadataStorage.getIndexMeta(client, indexName);
+        Assert.assertEquals("true", getString(meta, Config.MAPPING_REBUILD_REQUIRED));
+        Assert.assertNotNull(meta.get(Config.MAPPING_CDAP_VERSION));
+        Assert.assertEquals(ElasticsearchMetadataStorage.createMappings().properties().keySet(),
+            client.indices().getMapping(g -> g.index(indexName)).get(indexName).mappings()
+                .properties().keySet());
+        try (ElasticsearchMetadataStorage restarted = newStore(indexName)) {
+          Assert.assertTrue(restarted.isRebuildRequired());
+        }
+      } finally {
+        store.dropIndex();
+        client.indices().deleteIndexTemplate(d -> d.name(indexName));
+      }
+    }
+  }
+
+  @Test
+  public void testDeletedIndexIsCreatedAgain() throws IOException {
+    String indexName = "idxdeleted" + new Random().nextInt(Integer.MAX_VALUE);
+    MetadataEntity entity = MetadataEntity.ofDataset("ns", "ds");
+    Metadata metadata = new Metadata(MetadataScope.USER, tags("t1"), props());
+    try (ElasticsearchMetadataStorage store = newStore(indexName);
+         ApacheHttpClient5Transport transport = newTransport()) {
+      OpenSearchClient client = new OpenSearchClient(transport);
+      try {
+        store.createIndex();
+        store.markRebuilt();
+        client.indices().delete(d -> d.index(indexName));
+        try {
+          store.read(new Read(entity));
+          Assert.fail("Expected reading from a deleted index to fail");
+        } catch (IOException e) {
+          Assert.assertTrue(e.getMessage(), e.getMessage().contains("index_not_found_exception"));
+        }
+        // The storage creates the index again, without a restart
+        Assert.assertTrue(store.isRebuildRequired());
+        store.apply(new Update(entity, metadata), MutationOptions.DEFAULT);
+        Assert.assertEquals(metadata, store.read(new Read(entity)));
+      } finally {
+        store.dropIndex();
+        client.indices().deleteIndexTemplate(d -> d.name(indexName));
+      }
+    }
+  }
+
+  @Test
   public void testBulkWithMissingDeleteAndConflict() throws IOException {
     String indexName = "idxbulk" + new Random().nextInt(Integer.MAX_VALUE);
     MetadataEntity missing = MetadataEntity.ofDataset("ns", "missing");
@@ -646,6 +824,160 @@ public class ElasticsearchMetadataStorageTest extends MetadataStorageTest {
       } finally {
         store.dropIndex();
       }
+    }
+  }
+
+  @Test
+  public void testBulkErrorCarriesHttpStatus() throws IOException {
+    String indexName = "idxstatus";
+    MetadataEntity entity = MetadataEntity.ofDataset("ns", "ds");
+    String docId = ElasticsearchMetadataStorage.toDocumentId(entity);
+    AtomicInteger responseStatus = new AtomicInteger(429);
+    AtomicReference<String> responseBody = new AtomicReference<>(
+        "{\"error\":{\"type\":\"es_rejected_execution_exception\",\"reason\":\"throttled\"},"
+            + "\"status\":429}");
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext("/", exchange -> {
+      byte[] body = responseBody.get().getBytes(StandardCharsets.UTF_8);
+      exchange.getResponseHeaders().add("Content-Type", "application/json");
+      exchange.sendResponseHeaders(responseStatus.get(), body.length);
+      try (OutputStream output = exchange.getResponseBody()) {
+        output.write(body);
+      }
+      exchange.close();
+    });
+    server.start();
+    try {
+      CConfiguration cConf = CConfiguration.create();
+      cConf.set(Config.CONF_ELASTIC_INDEX_NAME, indexName);
+      cConf.set(Config.CONF_ELASTIC_HOSTS, "http://127.0.0.1:" + server.getAddress().getPort());
+      List<BulkOperation> ops = Collections.singletonList(BulkOperation.of(b -> b.index(i -> i
+          .index(indexName).id(docId).document(JsonData.of(Collections.emptyMap())))));
+      try (ElasticsearchMetadataStorage store = new ElasticsearchMetadataStorage(cConf,
+          SConfiguration.create())) {
+        try {
+          store.executeBulk(ops, MutationOptions.DEFAULT, new HashSet<>(Collections.singleton(entity)));
+          Assert.fail("Expected 429 bulk failure");
+        } catch (IOException e) {
+          Assert.assertTrue("Expected MetadataStorageException, got " + e,
+              e instanceof MetadataStorageException);
+          Assert.assertEquals(429, ((MetadataStorageException) e).getStatusCode());
+        }
+
+        // Per-item 400 rejection in a 200 bulk response
+        responseStatus.set(200);
+        responseBody.set("{\"took\":1,\"errors\":true,\"items\":[{\"index\":{\"_index\":\""
+            + indexName + "\",\"_id\":\"" + docId + "\",\"status\":400,"
+            + "\"error\":{\"type\":\"mapper_parsing_exception\",\"reason\":\"bad field\"}}}]}");
+        try {
+          store.executeBulk(ops, MutationOptions.DEFAULT, new HashSet<>(Collections.singleton(entity)));
+          Assert.fail("Expected per-item 400 bulk failure");
+        } catch (IOException e) {
+          Assert.assertTrue("Expected MetadataStorageException, got " + e,
+              e instanceof MetadataStorageException);
+          Assert.assertEquals(400, ((MetadataStorageException) e).getStatusCode());
+        }
+
+        // Mixed per-item 400 and 403 must report 403 (not 400) so callers abort instead of skipping
+        MetadataEntity second = MetadataEntity.ofDataset("ns", "ds2");
+        String docId2 = ElasticsearchMetadataStorage.toDocumentId(second);
+        responseBody.set("{\"took\":1,\"errors\":true,\"items\":["
+            + "{\"index\":{\"_index\":\"" + indexName + "\",\"_id\":\"" + docId
+            + "\",\"status\":400,\"error\":{\"type\":\"mapper_parsing_exception\",\"reason\":\"bad\"}}},"
+            + "{\"index\":{\"_index\":\"" + indexName + "\",\"_id\":\"" + docId2
+            + "\",\"status\":403,\"error\":{\"type\":\"cluster_block_exception\",\"reason\":\"ro\"}}}]}");
+        try {
+          store.executeBulk(ops, MutationOptions.DEFAULT,
+              new HashSet<>(Arrays.asList(entity, second)));
+          Assert.fail("Expected mixed 400/403 bulk failure");
+        } catch (IOException e) {
+          Assert.assertTrue("Expected MetadataStorageException, got " + e,
+              e instanceof MetadataStorageException);
+          Assert.assertEquals(403, ((MetadataStorageException) e).getStatusCode());
+        }
+      }
+    } finally {
+      server.stop(0);
+    }
+  }
+
+  @Test
+  public void testPutIndexTemplatePermissionDeniedStillCreatesIndex() throws IOException {
+    String indexName = "idxtpl403" + new Random().nextInt(Integer.MAX_VALUE);
+    AtomicInteger templateDenials = new AtomicInteger();
+    // Proxy that returns 403 for _index_template requests and forwards all other calls to OpenSearch
+    HttpServer proxy = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    proxy.createContext("/", exchange -> {
+      ByteArrayOutputStream reqBody = new ByteArrayOutputStream();
+      byte[] buf = new byte[4096];
+      int n;
+      while ((n = exchange.getRequestBody().read(buf)) != -1) {
+        reqBody.write(buf, 0, n);
+      }
+      if (exchange.getRequestURI().getPath().startsWith("/_index_template/")) {
+        templateDenials.incrementAndGet();
+        byte[] body = ("{\"error\":{\"type\":\"security_exception\",\"reason\":\"denied\"},"
+            + "\"status\":403}").getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().add("Content-Type", "application/json");
+        exchange.sendResponseHeaders(403, body.length);
+        try (OutputStream out = exchange.getResponseBody()) {
+          out.write(body);
+        }
+        exchange.close();
+        return;
+      }
+      URL target = new URL("http://localhost:" + getElasticPort() + exchange.getRequestURI());
+      HttpURLConnection conn = (HttpURLConnection) target.openConnection();
+      conn.setRequestMethod(exchange.getRequestMethod());
+      String contentType = exchange.getRequestHeaders().getFirst("Content-Type");
+      if (contentType != null) {
+        conn.setRequestProperty("Content-Type", contentType);
+      }
+      if (reqBody.size() > 0) {
+        conn.setDoOutput(true);
+        try (OutputStream out = conn.getOutputStream()) {
+          reqBody.writeTo(out);
+        }
+      }
+      int status = conn.getResponseCode();
+      InputStream respStream = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+      ByteArrayOutputStream respBody = new ByteArrayOutputStream();
+      if (respStream != null) {
+        try (InputStream in = respStream) {
+          while ((n = in.read(buf)) != -1) {
+            respBody.write(buf, 0, n);
+          }
+        }
+      }
+      if (conn.getContentType() != null) {
+        exchange.getResponseHeaders().add("Content-Type", conn.getContentType());
+      }
+      exchange.sendResponseHeaders(status,
+          "HEAD".equals(exchange.getRequestMethod()) ? -1 : respBody.size());
+      if (!"HEAD".equals(exchange.getRequestMethod())) {
+        try (OutputStream out = exchange.getResponseBody()) {
+          respBody.writeTo(out);
+        }
+      }
+      exchange.close();
+    });
+    proxy.start();
+    try {
+      CConfiguration cConf = CConfiguration.create();
+      cConf.set(Config.CONF_ELASTIC_INDEX_NAME, indexName);
+      cConf.set(Config.CONF_ELASTIC_HOSTS, "http://127.0.0.1:" + proxy.getAddress().getPort());
+      try (ElasticsearchMetadataStorage store = new ElasticsearchMetadataStorage(cConf,
+          SConfiguration.create())) {
+        store.createIndex();
+        try {
+          Assert.assertEquals(1, templateDenials.get());
+          Assert.assertTrue(store.isRebuildRequired());
+        } finally {
+          store.dropIndex();
+        }
+      }
+    } finally {
+      proxy.stop(0);
     }
   }
 
@@ -695,6 +1027,11 @@ public class ElasticsearchMetadataStorageTest extends MetadataStorageTest {
     List<String> authorizations = Collections.synchronizedList(new ArrayList<>());
     server.createContext("/", exchange -> {
       authorizations.add(exchange.getRequestHeaders().getFirst("Authorization"));
+      // Drain the request body so the client can reuse the connection for the next request
+      byte[] buf = new byte[1024];
+      while (exchange.getRequestBody().read(buf) != -1) {
+        // discard
+      }
       if ("HEAD".equals(exchange.getRequestMethod())) {
         // The index does not exist
         exchange.sendResponseHeaders(404, -1);
@@ -795,6 +1132,16 @@ public class ElasticsearchMetadataStorageTest extends MetadataStorageTest {
     cConf.set(Config.CONF_ELASTIC_INDEX_NAME, indexName);
     cConf.set(Config.CONF_ELASTIC_HOSTS, "localhost:" + getElasticPort());
     return new ElasticsearchMetadataStorage(cConf, SConfiguration.create());
+  }
+
+  private static String getString(Map<String, JsonData> meta, String key) {
+    return ((JsonString) meta.get(key).toJson()).getString();
+  }
+
+  private static ApacheHttpClient5Transport newTransport() {
+    return ApacheHttpClient5TransportBuilder
+        .builder(new HttpHost("http", "localhost", Integer.parseInt(getElasticPort())))
+        .setMapper(new JsonbJsonpMapper()).build();
   }
 
   @Override

@@ -122,6 +122,8 @@ public class DataSetsModules extends RuntimeModule {
 
         bind(MetadataStorage.class).annotatedWith(Names.named(SPI_BASE_IMPL))
             .toProvider(MetadataStorageProvider.class).in(Scopes.SINGLETON);
+        // The rebuild of the system metadata writes to the base storage, without audit messages
+        expose(MetadataStorage.class).annotatedWith(Names.named(SPI_BASE_IMPL));
         bind(MetadataStorage.class).to(AuditMetadataStorage.class).in(Scopes.SINGLETON);
         expose(MetadataStorage.class);
 

@@ -18,7 +18,9 @@ package io.cdap.cdap.metadata.elastic;
 
 import static java.net.HttpURLConnection.HTTP_BAD_REQUEST;
 import static java.net.HttpURLConnection.HTTP_CONFLICT;
+import static java.net.HttpURLConnection.HTTP_FORBIDDEN;
 import static java.net.HttpURLConnection.HTTP_NOT_FOUND;
+import static java.net.HttpURLConnection.HTTP_UNAUTHORIZED;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Charsets;
@@ -40,6 +42,7 @@ import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.io.Closeables;
 import io.cdap.cdap.common.metadata.Cursor;
 import io.cdap.cdap.common.metadata.MetadataConflictException;
+import io.cdap.cdap.common.metadata.MetadataStorageException;
 import io.cdap.cdap.common.metadata.MetadataUtil;
 import io.cdap.cdap.common.service.Retries;
 import io.cdap.cdap.common.service.RetryStrategies;
@@ -71,6 +74,7 @@ import jakarta.json.stream.JsonParser;
 import jakarta.json.stream.JsonParserFactory;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.io.Reader;
 import java.io.StringReader;
 import java.net.URL;
@@ -136,6 +140,7 @@ import org.opensearch.client.opensearch.indices.CreateIndexResponse;
 import org.opensearch.client.opensearch.indices.DeleteIndexResponse;
 import org.opensearch.client.opensearch.indices.IndexSettings;
 import org.opensearch.client.opensearch.indices.IndexState;
+import org.opensearch.client.opensearch.indices.PutIndexTemplateResponse;
 import org.opensearch.client.opensearch.indices.PutMappingResponse;
 import org.opensearch.client.opensearch.indices.get_mapping.IndexMappingRecord;
 import org.opensearch.client.transport.httpclient5.ApacheHttpClient5Transport;
@@ -156,6 +161,9 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
   private static final Logger LOG = LoggerFactory.getLogger(ElasticsearchMetadataStorage.class);
 
   private static final String SETTING_MAX_RESULT_WINDOW = "max_result_window";
+  // Above the priority of templates that apply to all indexes
+  private static final int TEMPLATE_PRIORITY = 1000;
+  private static final String INDEX_NOT_FOUND = "index_not_found_exception";
 
   @VisibleForTesting
   static final String MAPPING_RESOURCE = "index.mapping.json";
@@ -223,6 +231,9 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
   private volatile boolean closed;
 
   private volatile boolean created;
+  // The index that required a rebuild when isRebuildRequired() was last called, so that
+  // markRebuilt() does not clear the record of an index that was created again meanwhile
+  private volatile String rebuildIndexUuid;
   private volatile int maxWindowSize = Config.DEFAULT_MAX_RESULT_WINDOW;
 
   // sleep 100 ms for at most 50 times
@@ -271,7 +282,10 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
         return;
       }
       OpenSearchClient client = getClients().client;
-      createIndexIfAbsent(client, indexName, createSettings());
+      // A new index records that the metadata of all entities must be written to it
+      TypeMapping mappings = createMappings().toBuilder()
+          .meta(Config.MAPPING_REBUILD_REQUIRED, JsonData.of("true")).build();
+      createIndexIfAbsent(client, indexName, createSettings(), mappings);
       IndexState state;
       try {
         state = client.indices().getSettings(g -> g.index(indexName)).get(indexName);
@@ -298,6 +312,7 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
         throw new IOException("Index " + indexName + " was not created by this version of CDAP,"
             + " for example it was created by Elasticsearch 6.x", e);
       }
+      putIndexTemplate(client, mappings);
 
       // For some unknown reason, multi-get fails immediately after creating an index
       // However, performing one regular read appears to fix that, perhaps it waits until the index is ready?
@@ -311,13 +326,12 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
    * Creates the index with default cluster shard/replica settings if it does not already exist.
    */
   static void createIndexIfAbsent(OpenSearchClient client, String indexName) throws IOException {
-    createIndexIfAbsent(client, indexName, createSettings(null, null, null));
+    createIndexIfAbsent(client, indexName, createSettings(null, null, null), createMappings());
   }
 
   private static void createIndexIfAbsent(OpenSearchClient client, String indexName,
-      IndexSettings settings) throws IOException {
+      IndexSettings settings, TypeMapping mappings) throws IOException {
     if (!indexExists(client, indexName)) {
-      TypeMapping mappings = createMappings();
       LOG.info("Creating index '{}' with settings: {}", indexName, settings.toJsonString());
       try {
         CreateIndexResponse response = client.indices().create(c -> c
@@ -346,6 +360,57 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
   }
 
   /**
+   * Writes an index template for the index, so that a write that creates the index after it was
+   * deleted gives it the settings and mappings of CDAP and the record that a rebuild is required.
+   * Writes the template only if it is missing or was written for other mappings, so that starting
+   * a service usually only reads it. Never fails: without the template, the request that creates
+   * the index still has the same settings and mappings.
+   */
+  private void putIndexTemplate(OpenSearchClient client, TypeMapping mappings) {
+    String checksum = getMetaValue(mappings.meta(), Config.MAPPING_MAPPING_CHECKSUM);
+    try {
+      if (checksum.equals(getIndexTemplateChecksum(client))) {
+        return;
+      }
+      PutIndexTemplateResponse response = client.indices().putIndexTemplate(p -> p
+          .name(indexName).indexPatterns(indexName).priority(TEMPLATE_PRIORITY)
+          .template(t -> t.settings(createSettings()).mappings(mappings)));
+      if (!response.acknowledged()) {
+        LOG.warn("Index template request for index {} was not acknowledged", indexName);
+      }
+    } catch (IOException | RuntimeException e) {
+      if (e instanceof InterruptedIOException || e.getCause() instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
+      int status = getStatus(e);
+      LOG.warn("Unable to write the index template for index {}{}. An index that a write creates "
+          + "will not have the mappings of CDAP.", indexName,
+          status == HTTP_UNAUTHORIZED || status == HTTP_FORBIDDEN ? ", it is not permitted" : "",
+          e);
+    }
+  }
+
+  /**
+   * Returns the mapping checksum of the index template of the index, or null if there is none.
+   */
+  @Nullable
+  private String getIndexTemplateChecksum(OpenSearchClient client) throws IOException {
+    try {
+      return client.indices().getIndexTemplate(g -> g.name(indexName)).indexTemplates().stream()
+          .map(item -> item.indexTemplate().template())
+          .filter(t -> t != null && t.mappings() != null
+              && t.mappings().meta().containsKey(Config.MAPPING_MAPPING_CHECKSUM))
+          .map(t -> getMetaValue(t.mappings().meta(), Config.MAPPING_MAPPING_CHECKSUM))
+          .findFirst().orElse(null);
+    } catch (OpenSearchException e) {
+      if (getStatus(e) == HTTP_NOT_FOUND) {
+        return null;
+      }
+      throw e;
+    }
+  }
+
+  /**
    * The only way to store metadata for an index is to create a mapping for "_meta". We do this to
    * store the version of CDAP that creates the index.
    */
@@ -361,6 +426,72 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
       throw new IllegalArgumentException(
           "Unable to extract version info from index mappings: " + meta, e);
     }
+  }
+
+  @Override
+  public boolean isRebuildRequired() throws IOException {
+    createIndex();
+    try {
+      OpenSearchClient client = getClients().client;
+      String uuid = getIndexUuid(client);
+      boolean required = isTrue(getIndexMeta(client, indexName)
+          .get(Config.MAPPING_REBUILD_REQUIRED));
+      rebuildIndexUuid = required ? uuid : null;
+      return required;
+    } catch (IOException e) {
+      checkIndexNotFound(e);
+      throw e;
+    }
+  }
+
+  /**
+   * Returns whether a value in "_meta" is true, either as a boolean or as a string.
+   */
+  private static boolean isTrue(@Nullable JsonData value) {
+    if (value == null) {
+      return false;
+    }
+    JsonValue json = value.toJson();
+    return json == JsonValue.TRUE
+        || (json.getValueType() == JsonValue.ValueType.STRING
+            && Boolean.parseBoolean(((JsonString) json).getString()));
+  }
+
+  @Override
+  public void markRebuilt() throws IOException {
+    try {
+      OpenSearchClient client = getClients().client;
+      String expectedUuid = rebuildIndexUuid;
+      if (expectedUuid != null && !expectedUuid.equals(getIndexUuid(client))) {
+        // The index was created again during the rebuild, so it misses the metadata written before
+        LOG.warn("Index {} was created again while the metadata of all entities was written. "
+            + "Keeping the record that this is required.", indexName);
+        return;
+      }
+      setRebuildRequired(client, indexName, false);
+      rebuildIndexUuid = null;
+    } catch (IOException e) {
+      checkIndexNotFound(e);
+      throw e;
+    }
+  }
+
+  /**
+   * Returns the unique id that the cluster gave the index when it created it.
+   */
+  @Nullable
+  private String getIndexUuid(OpenSearchClient client) throws IOException {
+    IndexState state;
+    try {
+      state = client.indices().getSettings(g -> g.index(indexName)).get(indexName);
+    } catch (OpenSearchException e) {
+      throw new IOException("Unable to obtain settings for index " + indexName, e);
+    }
+    IndexSettings settings = state == null ? null : state.settings();
+    if (settings != null && settings.index() != null) {
+      settings = settings.index();
+    }
+    return settings == null ? null : settings.uuid();
   }
 
   @VisibleForTesting
@@ -385,6 +516,11 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
   static void setRebuildRequired(OpenSearchClient client, String indexName, boolean required)
       throws IOException {
     Map<String, JsonData> meta = new LinkedHashMap<>(getIndexMeta(client, indexName));
+    if (required ? isTrue(meta.get(Config.MAPPING_REBUILD_REQUIRED))
+        : !meta.containsKey(Config.MAPPING_REBUILD_REQUIRED)) {
+      // Nothing to change, so avoid a cluster state update.
+      return;
+    }
     if (required) {
       meta.put(Config.MAPPING_REBUILD_REQUIRED, JsonData.of("true"));
     } else {
@@ -575,7 +711,7 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
         }
       } catch (OpenSearchException e) {
         // Another process can delete the index after the check above
-        if (!"index_not_found_exception".equals(e.error().type())) {
+        if (!INDEX_NOT_FOUND.equals(e.error().type())) {
           throw new IOException("Unable to drop index " + indexName, e);
         }
       }
@@ -598,6 +734,8 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
   @Override
   public MetadataChange apply(MetadataMutation mutation, MutationOptions options)
       throws IOException {
+    // Creates the index again if it was found missing, for example because it was deleted
+    createIndex();
     MetadataEntity entity = mutation.getEntity();
     try {
       // repeatedly try to read current metadata, apply the mutation and reindex, until there is no conflict
@@ -623,6 +761,7 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
     if (mutations.isEmpty()) {
       return Collections.emptyList();
     }
+    createIndex();
     if (mutations.size() == 1) {
       return Collections.singletonList(apply(mutations.get(0), options));
     }
@@ -691,8 +830,9 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
     MgetResponse<JsonData> multiGetResponse;
     try {
       multiGetResponse = getClients().client.mget(m -> m.index(indexName).ids(ids), JsonData.class);
-    } catch (OpenSearchException e) {
-      throw new IOException("Failed to read from index for entities " + mutations.keySet() + ": "
+    } catch (IOException | OpenSearchException e) {
+      checkIndexNotFound(e);
+      throw withStatus("Failed to read from index for entities " + mutations.keySet() + ": "
           + e.getMessage(), e);
     }
     if (multiGetResponse.docs().size() != mutations.size()) {
@@ -704,8 +844,13 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
     for (Map.Entry<MetadataEntity, MetadataMutation> entry : mutations.entrySet()) {
       MultiGetResponseItem<JsonData> itemResponse = multiGetResponse.docs().get(index++);
       if (itemResponse.isFailure()) {
-        throw new IOException("Failed to read from index for entity " + entry.getKey() + ": "
-            + describe(itemResponse.failure().error()));
+        ErrorCause error = itemResponse.failure().error();
+        checkIndexNotFound(error);
+        String message = "Failed to read from index for entity " + entry.getKey() + ": "
+            + describe(error);
+        throw INDEX_NOT_FOUND.equals(error.type())
+            ? new MetadataStorageException(message, null, HTTP_NOT_FOUND)
+            : new IOException(message);
       }
       IndexedMetadata before;
       try {
@@ -724,6 +869,7 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
 
   @Override
   public Metadata read(Read read) throws IOException {
+    createIndex();
     Metadata metadata = readFromIndex(read.getEntity()).getMetadata();
     return filterMetadata(metadata, KEEP, read.getKinds(), read.getScopes(), read.getSelection());
   }
@@ -731,6 +877,7 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
   @Override
   public io.cdap.cdap.spi.metadata.SearchResponse search(SearchRequest request)
       throws IOException {
+    createIndex();
     return request.getCursor() != null && !request.getCursor().isEmpty()
         ? doScroll(request) : doSearch(request);
   }
@@ -899,7 +1046,8 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
       if (e.getCause() instanceof InterruptedException) {
         Thread.currentThread().interrupt();
       }
-      throw new IOException("Failed to read from index for entity " + entity + ": "
+      checkIndexNotFound(e);
+      throw withStatus("Failed to read from index for entity " + entity + ": "
           + e.getMessage(), e);
     }
   }
@@ -991,8 +1139,9 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
     try {
       response = getClients().client.bulk(BulkRequest.of(b -> b.operations(operations)
           .refresh(getRefreshPolicy(options))));
-    } catch (OpenSearchException e) {
-      throw new IOException("Bulk request unsuccessful: " + e.getMessage(), e);
+    } catch (IOException | OpenSearchException e) {
+      checkIndexNotFound(e);
+      throw withStatus("Bulk request unsuccessful: " + e.getMessage(), e);
     }
     if (!response.errors()) {
       return;
@@ -1004,6 +1153,7 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
       entitiesByDocumentId.put(toDocumentId(entity), entity);
     }
     IOException ioe = null;
+    List<Integer> failedStatuses = new ArrayList<>();
     List<MetadataEntity> conflictEntities = new ArrayList<>();
     for (BulkResponseItem itemResponse : response.items()) {
       MetadataEntity entityId = entitiesByDocumentId.get(itemResponse.id());
@@ -1011,6 +1161,7 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
         LOG.warn("Bulk response has document id {} that was not in the request",
             itemResponse.id());
         if (itemResponse.error() != null) {
+          failedStatuses.add(itemResponse.status());
           ioe = addFailure(ioe, String.format("%s request unsuccessful for document %s: %s",
               itemResponse.operationType().jsonValue(), itemResponse.id(),
               describe(itemResponse.error())));
@@ -1030,11 +1181,13 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
         continue;
       }
       // not a conflict -> true failure
+      checkIndexNotFound(itemResponse.error());
+      failedStatuses.add(itemResponse.status());
       ioe = addFailure(ioe, String.format("%s request unsuccessful for entity %s: %s",
           itemResponse.operationType().jsonValue(), entityId, describe(itemResponse.error())));
     }
     if (ioe != null) {
-      throw ioe;
+      throw new MetadataStorageException(ioe.getMessage(), ioe, getBulkStatus(failedStatuses));
     }
     if (!conflictEntities.isEmpty()) {
       LOG.debug("Encountered conflicts in batch mutation for entities {}", conflictEntities);
@@ -1056,6 +1209,54 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
   }
 
   /**
+   * Returns the status for a bulk request whose items failed: a status that allows a retry if an
+   * item has one, 400 if all items are invalid, and otherwise the status of the first failed item.
+   */
+  private static int getBulkStatus(List<Integer> statuses) {
+    for (int status : statuses) {
+      if (status == 408 || status == 429 || status >= 500) {
+        return status;
+      }
+    }
+    for (int status : statuses) {
+      if (status != HTTP_BAD_REQUEST) {
+        return status;
+      }
+    }
+    return HTTP_BAD_REQUEST;
+  }
+
+  /**
+   * Returns an exception for a failed request that has the HTTP status of the failure, if it has
+   * one.
+   */
+  private static IOException withStatus(String message, Exception failure) {
+    int status = getStatus(failure);
+    return status == 0 ? new IOException(message, failure)
+        : new MetadataStorageException(message, failure, status);
+  }
+
+  /**
+   * Records that the index must be created again if the given failure says that it does not
+   * exist, for example because it was deleted. The next call of {@link #createIndex()} then
+   * creates it again, with the record that a rebuild is required.
+   */
+  private void checkIndexNotFound(@Nullable Throwable failure) {
+    for (Throwable t = failure; t != null; t = t.getCause()) {
+      if (t instanceof OpenSearchException) {
+        checkIndexNotFound(((OpenSearchException) t).error());
+        return;
+      }
+    }
+  }
+
+  private void checkIndexNotFound(@Nullable ErrorCause error) {
+    if (error != null && INDEX_NOT_FOUND.equals(error.type())) {
+      created = false;
+    }
+  }
+
+  /**
    * Returns the type of an error, followed by its reason if it has one.
    */
   private static String describe(ErrorCause error) {
@@ -1063,24 +1264,31 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
   }
 
   /**
-   * Returns the HTTP status of an error response, or 0 if it does not have one.
+   * Returns the HTTP status of an error response, or 0 if it does not have one. Walks the cause
+   * chain because the transport wraps some HTTP responses (such as 401/403) in an IOException.
    */
-  private static int getStatus(Exception e) {
-    if (e instanceof ResponseException) {
-      return ((ResponseException) e).status();
+  private static int getStatus(Throwable e) {
+    for (Throwable t = e; t != null; t = t.getCause()) {
+      if (t instanceof ResponseException) {
+        return ((ResponseException) t).status();
+      }
+      if (t instanceof OpenSearchException) {
+        Integer status = ((OpenSearchException) t).response().status();
+        return status == null ? 0 : status;
+      }
     }
-    Integer status = e instanceof OpenSearchException
-        ? ((OpenSearchException) e).response().status() : null;
-    return status == null ? 0 : status;
+    return 0;
   }
 
   /**
    * Returns the refresh policy for a write request. If {@link MutationOptions#isAsynchronous()} is
-   * true, write requests will return immediately after the request is acknowledged; otherwise, they
-   * will only return after they are confirmed to be applied to the index.
+   * true, write requests will return immediately after the request is acknowledged, and the writes
+   * become visible to searches with the next periodic refresh of the index; otherwise, they will
+   * only return after they are confirmed to be applied to the index.
    */
-  private static Refresh getRefreshPolicy(MutationOptions options) {
-    return options.isAsynchronous() ? Refresh.True : Refresh.WaitFor;
+  @VisibleForTesting
+  static Refresh getRefreshPolicy(MutationOptions options) {
+    return options.isAsynchronous() ? Refresh.False : Refresh.WaitFor;
   }
 
   /**
@@ -1179,6 +1387,7 @@ public class ElasticsearchMetadataStorage implements MetadataStorage {
     try {
       searchResponse = getClients().client.search(searchRequest, JsonData.class);
     } catch (OpenSearchException e) {
+      checkIndexNotFound(e);
       throw new IOException("Search request unsuccessful: " + e.getMessage(), e);
     }
     return createSearchResponse(request, searchResponse, computeCursor(searchResponse, request),

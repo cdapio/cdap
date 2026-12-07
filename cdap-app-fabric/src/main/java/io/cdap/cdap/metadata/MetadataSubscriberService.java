@@ -16,6 +16,7 @@
 
 package io.cdap.cdap.metadata;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
@@ -84,11 +85,18 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import org.apache.tephra.TxConstants;
+import org.apache.twill.common.Threads;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -108,6 +116,9 @@ public class MetadataSubscriberService extends AbstractMessagingSubscriberServic
       .create();
 
   private static final String BACKFILL_SUBSCRIBER_NAME = "metadata.backfill";
+  private static final long REBUILD_RETRY_DELAY_MILLIS = TimeUnit.MINUTES.toMillis(1);
+  private static final long MAX_REBUILD_RETRY_DELAY_MILLIS = TimeUnit.MINUTES.toMillis(30);
+  private static final long REBUILD_CHECK_INTERVAL_MILLIS = TimeUnit.MINUTES.toMillis(5);
 
   private final CConfiguration cConf;
   private final MetadataStorage metadataStorage;
@@ -115,18 +126,37 @@ public class MetadataSubscriberService extends AbstractMessagingSubscriberServic
   private final TransactionRunner transactionRunner;
   private final int maxRetriesOnConflict;
   private final MetricsCollectionService metricsCollectionService;
+  private final SystemMetadataRebuilder systemMetadataRebuilder;
+  private final long rebuildCheckIntervalMillis;
 
   private String conflictMessageId;
   private int conflictCount;
 
   private boolean didBackfill;
   private int backfillAttempts;
+  private long nextRebuildCheckMillis;
+  private long rebuildRetryDelayMillis = REBUILD_RETRY_DELAY_MILLIS;
+  // Runs the rebuild, which can take long, so that it does not stop the processing of messages
+  private ExecutorService rebuildExecutor;
+  private Future<?> rebuild;
 
   @Inject
   MetadataSubscriberService(CConfiguration cConf, MessagingService messagingService,
       MetricsCollectionService metricsCollectionService,
       MetadataStorage metadataStorage,
-      TransactionRunner transactionRunner) {
+      TransactionRunner transactionRunner,
+      SystemMetadataRebuilder systemMetadataRebuilder) {
+    this(cConf, messagingService, metricsCollectionService, metadataStorage, transactionRunner,
+        systemMetadataRebuilder, REBUILD_CHECK_INTERVAL_MILLIS);
+  }
+
+  @VisibleForTesting
+  MetadataSubscriberService(CConfiguration cConf, MessagingService messagingService,
+      MetricsCollectionService metricsCollectionService,
+      MetadataStorage metadataStorage,
+      TransactionRunner transactionRunner,
+      SystemMetadataRebuilder systemMetadataRebuilder,
+      long rebuildCheckIntervalMillis) {
     super(
         NamespaceId.SYSTEM.topic(cConf.get(Constants.Metadata.MESSAGING_TOPIC)),
         cConf.getInt(Constants.Metadata.MESSAGING_FETCH_SIZE),
@@ -147,6 +177,8 @@ public class MetadataSubscriberService extends AbstractMessagingSubscriberServic
     this.transactionRunner = transactionRunner;
     this.maxRetriesOnConflict = cConf.getInt(Constants.Metadata.MESSAGING_RETRIES_ON_CONFLICT);
     this.metricsCollectionService = metricsCollectionService;
+    this.systemMetadataRebuilder = systemMetadataRebuilder;
+    this.rebuildCheckIntervalMillis = rebuildCheckIntervalMillis;
   }
 
   @Override
@@ -194,6 +226,74 @@ public class MetadataSubscriberService extends AbstractMessagingSubscriberServic
 
   @Override
   protected void preProcess() {
+    rebuildSystemMetadataIfRequired();
+    backfillPluginMetadata();
+  }
+
+  /**
+   * Writes the system metadata of all entities again if the metadata storage lost metadata, for
+   * example because its index was created again. Does this check after the start, and then every 5
+   * minutes, so that an index that is lost while the service runs is rebuilt. After a failure,
+   * tries again after a delay. The rebuild runs in the background, so that messages are processed
+   * while it runs.
+   */
+  private void rebuildSystemMetadataIfRequired() {
+    if (rebuild != null) {
+      if (!rebuild.isDone()) {
+        return;
+      }
+      Future<?> completed = rebuild;
+      rebuild = null;
+      try {
+        completed.get();
+        nextRebuildCheckMillis = System.currentTimeMillis() + rebuildCheckIntervalMillis;
+        rebuildRetryDelayMillis = REBUILD_RETRY_DELAY_MILLIS;
+      } catch (ExecutionException | CancellationException e) {
+        // The storage keeps its record that a rebuild is required, so try again later. Do not
+        // try in every run: this method runs before each batch of messages.
+        nextRebuildCheckMillis = System.currentTimeMillis() + rebuildRetryDelayMillis;
+        LOG.warn("Failed to check or rebuild the system metadata of all entities. Will try again "
+            + "in {} seconds.", TimeUnit.MILLISECONDS.toSeconds(rebuildRetryDelayMillis),
+            e.getCause() == null ? e : e.getCause());
+        rebuildRetryDelayMillis = getNextRebuildRetryDelay(rebuildRetryDelayMillis);
+      } catch (InterruptedException e) {
+        // Cannot happen for a completed future. Check again later.
+        Thread.currentThread().interrupt();
+        nextRebuildCheckMillis = System.currentTimeMillis() + rebuildRetryDelayMillis;
+      }
+    }
+    if (System.currentTimeMillis() < nextRebuildCheckMillis) {
+      return;
+    }
+    if (rebuildExecutor == null) {
+      rebuildExecutor = Executors.newSingleThreadExecutor(
+          Threads.createDaemonThreadFactory("system-metadata-rebuild"));
+    }
+    rebuild = rebuildExecutor.submit(() -> {
+      systemMetadataRebuilder.rebuildIfRequired();
+      return null;
+    });
+  }
+
+  /**
+   * Returns the delay before the next attempt to rebuild after another failure: twice the given
+   * delay, up to 30 minutes, so that a lasting outage of the storage does not cause a full
+   * rebuild every minute.
+   */
+  @VisibleForTesting
+  static long getNextRebuildRetryDelay(long delayMillis) {
+    return Math.min(delayMillis * 2, MAX_REBUILD_RETRY_DELAY_MILLIS);
+  }
+
+  /**
+   * Returns whether a rebuild of the system metadata runs in the background.
+   */
+  @VisibleForTesting
+  boolean isRebuildRunning() {
+    return rebuild != null && !rebuild.isDone();
+  }
+
+  private void backfillPluginMetadata() {
     if (didBackfill) {
       return;
     }
@@ -246,6 +346,19 @@ public class MetadataSubscriberService extends AbstractMessagingSubscriberServic
           (TxRunnable) context -> AppMetadataStore.create(context)
               .persistSubscriberState(getTopicId().getTopic(), BACKFILL_SUBSCRIBER_NAME, "true"));
     }
+  }
+
+  @Override
+  protected void doShutdown() throws Exception {
+    if (rebuildExecutor != null) {
+      // Interrupts a running rebuild. It stops without recording that it completed, so that it
+      // runs again after the next start.
+      rebuildExecutor.shutdownNow();
+      if (!rebuildExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
+        LOG.warn("The rebuild of the system metadata did not stop within 10 seconds.");
+      }
+    }
+    super.doShutdown();
   }
 
   @Override

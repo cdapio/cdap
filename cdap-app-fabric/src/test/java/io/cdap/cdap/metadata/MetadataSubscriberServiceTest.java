@@ -62,6 +62,7 @@ import io.cdap.cdap.data2.registry.UsageRegistry;
 import io.cdap.cdap.data2.registry.UsageWriter;
 import io.cdap.cdap.internal.app.deploy.Specifications;
 import io.cdap.cdap.internal.app.runtime.SystemArguments;
+import io.cdap.cdap.internal.app.runtime.artifact.ArtifactStore;
 import io.cdap.cdap.internal.app.runtime.schedule.ProgramSchedule;
 import io.cdap.cdap.internal.app.runtime.schedule.trigger.TimeTrigger;
 import io.cdap.cdap.internal.app.runtime.workflow.BasicWorkflowToken;
@@ -95,6 +96,7 @@ import io.cdap.cdap.proto.id.WorkflowId;
 import io.cdap.cdap.proto.metadata.lineage.ProgramRunOperations;
 import io.cdap.cdap.proto.profile.Profile;
 import io.cdap.cdap.scheduler.ProgramScheduleService;
+import io.cdap.cdap.spi.data.transaction.TransactionRunner;
 import io.cdap.cdap.spi.metadata.Metadata;
 import io.cdap.cdap.spi.metadata.MetadataConstants;
 import io.cdap.cdap.spi.metadata.MetadataMutation;
@@ -102,6 +104,8 @@ import io.cdap.cdap.spi.metadata.MetadataStorage;
 import io.cdap.cdap.spi.metadata.MutationOptions;
 import io.cdap.cdap.spi.metadata.Read;
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -113,6 +117,8 @@ import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.annotation.Nullable;
 import org.junit.Assert;
 import org.junit.BeforeClass;
@@ -676,6 +682,55 @@ public class MetadataSubscriberServiceTest extends AppFabricTestBase {
     // Verify the workflow profile metadata is removed because of the publish app deletion message
     Tasks.waitFor(true, () -> mds.read(new Read(workflowId.toMetadataEntity())).isEmpty(),
                   10, TimeUnit.SECONDS, 100, TimeUnit.MILLISECONDS);
+  }
+
+  @Test
+  public void testRebuildRequiredWhileRunningIsRebuilt() throws Exception {
+    Injector injector = getInjector();
+    MetadataStorage mds = injector.getInstance(MetadataStorage.class);
+    AtomicBoolean rebuildRequired = new AtomicBoolean(false);
+    AtomicInteger rebuilds = new AtomicInteger();
+    MetadataStorage flaggedStorage = (MetadataStorage) Proxy.newProxyInstance(
+        getClass().getClassLoader(), new Class<?>[]{MetadataStorage.class},
+        (proxy, method, args) -> {
+          switch (method.getName()) {
+            case "isRebuildRequired":
+              return rebuildRequired.get();
+            case "markRebuilt":
+              rebuilds.incrementAndGet();
+              rebuildRequired.set(false);
+              return null;
+            default:
+              try {
+                return method.invoke(mds, args);
+              } catch (InvocationTargetException e) {
+                throw e.getCause();
+              }
+          }
+        });
+    TransactionRunner transactionRunner = injector.getInstance(TransactionRunner.class);
+    MetricsCollectionService metrics = injector.getInstance(MetricsCollectionService.class);
+    SystemMetadataRebuilder rebuilder = new SystemMetadataRebuilder(flaggedStorage,
+        transactionRunner, injector.getInstance(ArtifactStore.class), metrics);
+    // Check the flag in every run, rather than every few minutes
+    MetadataSubscriberService subscriber = new MetadataSubscriberService(
+        injector.getInstance(CConfiguration.class), injector.getInstance(MessagingService.class),
+        metrics, flaggedStorage, transactionRunner, rebuilder, 0L);
+
+    try {
+      subscriber.preProcess();
+      Tasks.waitFor(false, subscriber::isRebuildRunning, 60, TimeUnit.SECONDS);
+      Assert.assertEquals(0, rebuilds.get());
+
+      // The index is lost while the service runs
+      rebuildRequired.set(true);
+      subscriber.preProcess();
+      Tasks.waitFor(false, subscriber::isRebuildRunning, 60, TimeUnit.SECONDS);
+      Assert.assertFalse(rebuildRequired.get());
+      Assert.assertEquals(1, rebuilds.get());
+    } finally {
+      subscriber.doShutdown();
+    }
   }
 
   /**
