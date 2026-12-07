@@ -42,6 +42,7 @@ import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
 import io.cdap.cdap.internal.app.runtime.artifact.ArtifactDescriptor;
 import io.cdap.cdap.internal.app.runtime.artifact.ArtifactDetail;
 import io.cdap.cdap.internal.app.runtime.artifact.ArtifactRepository;
+import io.cdap.cdap.internal.app.runtime.artifact.ArtifactStore;
 import io.cdap.cdap.internal.app.runtime.artifact.PluginEntry;
 import io.cdap.cdap.internal.app.runtime.artifact.RequirementsCodec;
 import io.cdap.cdap.internal.app.runtime.plugin.PluginNotExistsException;
@@ -103,13 +104,28 @@ public class ArtifactHttpHandlerInternal extends AbstractHttpHandler {
 
   private final ArtifactRepository artifactRepository;
   private final NamespaceQueryAdmin namespaceQueryAdmin;
+  @Nullable
+  private final ArtifactStore artifactStore;
 
-  @Inject
+  /**
+   * Creates an {@link ArtifactHttpHandlerInternal} without artifact staging support for tests.
+   */
   @VisibleForTesting
   public ArtifactHttpHandlerInternal(ArtifactRepository artifactRepository,
       NamespaceQueryAdmin namespaceQueryAdmin) {
+    this(artifactRepository, namespaceQueryAdmin, null);
+  }
+
+  /**
+   * Creates an {@link ArtifactHttpHandlerInternal} with artifact repository and staging support.
+   */
+  @Inject
+  public ArtifactHttpHandlerInternal(ArtifactRepository artifactRepository,
+      NamespaceQueryAdmin namespaceQueryAdmin,
+      ArtifactStore artifactStore) {
     this.artifactRepository = artifactRepository;
     this.namespaceQueryAdmin = namespaceQueryAdmin;
+    this.artifactStore = artifactStore;
   }
 
   @GET
@@ -158,6 +174,37 @@ public class ArtifactHttpHandlerInternal extends AbstractHttpHandler {
       responder.sendStatus(HttpResponseStatus.NOT_MODIFIED, headers);
       return;
     }
+    responder.sendContent(HttpResponseStatus.OK, new LocationBodyProducer(location), headers);
+  }
+
+  /**
+   * Streams a staged artifact jar that has not yet been committed to the artifact store so a task
+   * worker can inspect it in an isolated pod.
+   */
+  @GET
+  @Path("/namespaces/{namespace-id}/artifact-staging/{staging-id}/download")
+  public void getStagedArtifactBytes(HttpRequest request, HttpResponder responder,
+      @PathParam("namespace-id") String namespaceId,
+      @PathParam("staging-id") String stagingId) throws Exception {
+    if (artifactStore == null) {
+      throw new NotFoundException("Artifact staging is not configured");
+    }
+    NamespaceId namespace = Ids.namespace(namespaceId);
+    if (NamespaceId.SYSTEM.equals(namespace)) {
+      throw new BadRequestException("System namespace does not support artifact staging");
+    }
+    validateAndGetScopedNamespace(namespace, ArtifactScope.USER);
+    Location location;
+    try {
+      location = artifactStore.getStagedArtifactLocation(namespace, stagingId);
+    } catch (IllegalArgumentException e) {
+      throw new BadRequestException("Invalid staging id " + stagingId, e);
+    }
+    if (!location.exists()) {
+      throw new NotFoundException("Staged artifact " + stagingId + " not found");
+    }
+    HttpHeaders headers = new DefaultHttpHeaders()
+        .add(HttpHeaderNames.CONTENT_TYPE, HttpHeaderValues.APPLICATION_OCTET_STREAM);
     responder.sendContent(HttpResponseStatus.OK, new LocationBodyProducer(location), headers);
   }
 

@@ -27,7 +27,7 @@ import java.util.Set;
 /**
  * Inspects a jar file to determine metadata about the artifact.
  */
-interface ArtifactInspector {
+public interface ArtifactInspector {
 
   /**
    * Inspect the given artifact to determine the classes contained in the artifact.

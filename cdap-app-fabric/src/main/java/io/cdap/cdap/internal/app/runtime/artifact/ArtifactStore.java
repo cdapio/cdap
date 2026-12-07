@@ -82,6 +82,7 @@ import java.util.Set;
 import java.util.SortedMap;
 import java.util.Spliterators;
 import java.util.TreeMap;
+import java.util.UUID;
 import java.util.function.BinaryOperator;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -176,6 +177,7 @@ import org.apache.twill.filesystem.LocationFactory;
 public class ArtifactStore {
 
   private static final String ARTIFACTS_PATH = "artifacts";
+  private static final String ARTIFACT_STAGING_PATH = "artifact-staging";
 
   private static final Gson GSON = new GsonBuilder()
       .registerTypeAdapter(Schema.class, new SchemaTypeAdapter())
@@ -190,8 +192,11 @@ public class ArtifactStore {
   private final Set<String> requirementBlacklist;
   private final TransactionRunner transactionRunner;
 
+  /**
+   * Creates an {@link ArtifactStore}.
+   */
   @Inject
-  ArtifactStore(CConfiguration cConf,
+  public ArtifactStore(CConfiguration cConf,
       NamespacePathLocator namespacePathLocator,
       LocationFactory locationFactory,
       Impersonator impersonator,
@@ -820,6 +825,93 @@ public class ArtifactStore {
   }
 
   /**
+   * Stages an uploaded artifact jar in shared storage so a task worker can download and inspect it
+   * before the artifact is committed to the store.
+   *
+   * @param artifactId the artifact being staged
+   * @param artifactContent the local artifact jar file
+   * @param entityImpersonator impersonator for the artifact entity
+   * @return an opaque UUID staging identifier
+   * @throws IOException if writing the staged artifact fails
+   */
+  public String stageArtifact(Id.Artifact artifactId, File artifactContent,
+      EntityImpersonator entityImpersonator) throws IOException {
+    String stagingId = UUID.randomUUID().toString();
+    try {
+      entityImpersonator.impersonate(() -> {
+        Location stagingDir = namespacePathLocator.get(artifactId.getNamespace().toEntityId())
+            .append(ARTIFACT_STAGING_PATH);
+        Locations.mkdirsIfNotExists(stagingDir);
+        Location stagedLocation = stagingDir.append(stagingId + ".jar");
+        try (OutputStream out = stagedLocation.getOutputStream()) {
+          Files.copy(artifactContent.toPath(), out);
+        }
+        return null;
+      });
+      return stagingId;
+    } catch (Exception e) {
+      Throwables.propagateIfInstanceOf(e, IOException.class);
+      throw Throwables.propagate(e);
+    }
+  }
+
+  /**
+   * Returns the {@link Location} for a previously staged artifact jar.
+   *
+   * @param namespace the namespace of the staged artifact
+   * @param stagingId the UUID staging identifier returned by {@link #stageArtifact}
+   * @return the staged artifact location
+   * @throws IllegalArgumentException if {@code stagingId} is not a valid canonical UUID
+   * @throws IOException if resolving the location fails
+   */
+  public Location getStagedArtifactLocation(NamespaceId namespace, String stagingId)
+      throws IOException {
+    validateStagingId(stagingId);
+    try {
+      return impersonator.doAs(namespace, () ->
+          namespacePathLocator.get(namespace).append(ARTIFACT_STAGING_PATH)
+              .append(stagingId + ".jar"));
+    } catch (Exception e) {
+      Throwables.propagateIfInstanceOf(e, IOException.class);
+      throw Throwables.propagate(e);
+    }
+  }
+
+  /**
+   * Deletes a previously staged artifact jar.
+   *
+   * @param namespace the namespace of the staged artifact
+   * @param stagingId the UUID staging identifier returned by {@link #stageArtifact}
+   * @param entityImpersonator impersonator for the artifact entity
+   * @throws IllegalArgumentException if {@code stagingId} is not a valid canonical UUID
+   * @throws IOException if deleting the staged artifact fails
+   */
+  public void deleteStagedArtifact(NamespaceId namespace, String stagingId,
+      EntityImpersonator entityImpersonator) throws IOException {
+    validateStagingId(stagingId);
+    try {
+      entityImpersonator.impersonate(() -> {
+        namespacePathLocator.get(namespace).append(ARTIFACT_STAGING_PATH)
+            .append(stagingId + ".jar").delete();
+        return null;
+      });
+    } catch (Exception e) {
+      Throwables.propagateIfInstanceOf(e, IOException.class);
+      throw Throwables.propagate(e);
+    }
+  }
+
+  private static void validateStagingId(String stagingId) {
+    if (stagingId == null) {
+      throw new IllegalArgumentException("Staging id cannot be null.");
+    }
+    UUID parsed = UUID.fromString(stagingId);
+    if (!parsed.toString().equals(stagingId)) {
+      throw new IllegalArgumentException("Invalid staging id: " + stagingId);
+    }
+  }
+
+  /**
    * Delete the specified artifact. Programs that use the artifact will no longer be able to start.
    *
    * @param artifactId the id of the artifact to delete
@@ -853,6 +945,7 @@ public class ArtifactStore {
   void clear(final NamespaceId namespace) throws IOException {
     final Id.Namespace namespaceId = Id.Namespace.fromEntityId(namespace);
     namespacePathLocator.get(namespace).append(ARTIFACTS_PATH).delete(true);
+    namespacePathLocator.get(namespace).append(ARTIFACT_STAGING_PATH).delete(true);
 
     TransactionRunners.run(transactionRunner, context -> {
       // delete all rows about artifacts in the namespace
