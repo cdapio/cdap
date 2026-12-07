@@ -37,6 +37,7 @@ import io.cdap.cdap.common.utils.Tasks;
 import io.cdap.cdap.features.Feature;
 import io.cdap.cdap.proto.BasicThrowable;
 import io.cdap.common.http.HttpRequest;
+import io.cdap.common.http.HttpRequestConfig;
 import io.cdap.common.http.HttpRequests;
 import io.cdap.common.http.HttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
@@ -624,9 +625,11 @@ public class TaskWorkerServiceTest {
   public void testCapacityRejectionReportsRunning() throws Exception {
     CConfiguration cConf = createTaskWorkerManagerCConf();
     cConf.setInt(Constants.TaskWorker.CONTAINER_KILL_AFTER_REQUEST_COUNT, 10);
+    // With the task worker manager, isolation no longer forces one task at a time.
+    cConf.setInt(TaskWorker.REQUEST_LIMIT, 1);
     TaskWorkerService service = startService(cConf);
     try {
-      // Isolation runs one task at a time, so one of two concurrent tasks is rejected.
+      // One slot, so one of two concurrent tasks is rejected.
       List<Callable<HttpResponse>> calls = new ArrayList<>();
       for (int i = 0; i < 2; i++) {
         calls.add(() -> runTask(service, "1000"));
@@ -653,6 +656,7 @@ public class TaskWorkerServiceTest {
     // The restart is scheduled after a whole number of seconds drawn from [(int) 3.6, (int) 4.4),
     // so 3s in, while the long task below still runs.
     cConf.setInt(Constants.TaskWorker.CONTAINER_KILL_AFTER_DURATION_SECOND, 4);
+    cConf.setInt(TaskWorker.REQUEST_LIMIT, 1);
     TaskWorkerService service = startService(cConf);
 
     Future<HttpResponse> longTask =
