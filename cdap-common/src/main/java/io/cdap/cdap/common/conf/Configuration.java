@@ -48,6 +48,7 @@ import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 import java.util.stream.StreamSupport;
 import javax.annotation.Nullable;
+import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
 import javax.xml.parsers.ParserConfigurationException;
@@ -146,6 +147,8 @@ public class Configuration implements Iterable<Map.Entry<String, String>> {
    * resource.
    */
   static final String UNKNOWN_RESOURCE = "Unknown";
+
+  private static final String VALUE_TAG = "value";
 
   /**
    * List of configuration parameters marked <b>final</b>.
@@ -1668,51 +1671,94 @@ public class Configuration implements Iterable<Map.Entry<String, String>> {
     }
   }
 
+  private static DocumentBuilderFactory createSecureDocumentBuilderFactory()
+      throws ParserConfigurationException {
+    DocumentBuilderFactory docBuilderFactory = DocumentBuilderFactory.newInstance();
+    docBuilderFactory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
+    docBuilderFactory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+    docBuilderFactory.setFeature("http://xml.org/sax/features/external-general-entities", false);
+    docBuilderFactory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+    docBuilderFactory.setFeature(
+        "http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+    docBuilderFactory.setXIncludeAware(false);
+    docBuilderFactory.setExpandEntityReferences(false);
+    setAttributeIfSupported(docBuilderFactory, XMLConstants.ACCESS_EXTERNAL_DTD, "");
+    setAttributeIfSupported(docBuilderFactory, XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
+    return docBuilderFactory;
+  }
+
+  private static void setAttributeIfSupported(
+      DocumentBuilderFactory factory, String attribute, Object value) {
+    try {
+      factory.setAttribute(attribute, value);
+    } catch (IllegalArgumentException e) {
+      LOG.debug("DocumentBuilderFactory {} does not recognize attribute {}", factory, attribute, e);
+    }
+  }
+
+  private static void setAttributeIfSupported(
+      TransformerFactory factory, String attribute, Object value) {
+    try {
+      factory.setAttribute(attribute, value);
+    } catch (IllegalArgumentException e) {
+      LOG.debug("TransformerFactory {} does not recognize attribute {}", factory, attribute, e);
+    }
+  }
+
+  @Nullable
+  private static String getTextContent(Element element) {
+    StringBuilder sb = null;
+    for (Node child = element.getFirstChild(); child != null; child = child.getNextSibling()) {
+      if (child instanceof Text) {
+        if (sb == null) {
+          sb = new StringBuilder();
+        }
+        sb.append(((Text) child).getData());
+      } else if (child instanceof Element) {
+        return null;
+      }
+    }
+    return sb == null ? null : sb.toString();
+  }
+
   private void loadResource(Properties properties, Object name, boolean quiet) {
     try {
-      DocumentBuilderFactory docBuilderFactory
-          = DocumentBuilderFactory.newInstance();
-      //ignore all comments inside the xml file
-      docBuilderFactory.setIgnoringComments(true);
-
-      //allow includes in the xml file
-      docBuilderFactory.setNamespaceAware(true);
-      try {
-        docBuilderFactory.setXIncludeAware(true);
-      } catch (UnsupportedOperationException e) {
-        LOG.error("Failed to set setXIncludeAware(true) for parser "
-                + docBuilderFactory
-                + ":" + e,
-            e);
-      }
-      DocumentBuilder builder = docBuilderFactory.newDocumentBuilder();
       Document doc = null;
       Element root = null;
 
-      if (name instanceof URL) {                  // an URL resource
-        URL url = (URL) name;
-        if (url != null) {
-          if (!quiet) {
-            LOG.info("parsing " + url);
-          }
-          doc = builder.parse(url.toString());
-        }
-      } else if (name instanceof String) {        // a CLASSPATH resource
-        URL url = getResource((String) name);
-        if (url != null) {
-          if (!quiet) {
-            LOG.info("parsing " + url);
-          }
-          doc = builder.parse(url.toString());
-        }
-      } else if (name instanceof InputStream) {
-        try {
-          doc = builder.parse((InputStream) name);
-        } finally {
-          ((InputStream) name).close();
-        }
-      } else if (name instanceof Element) {
+      if (name instanceof Element) {
         root = (Element) name;
+      } else {
+        DocumentBuilderFactory docBuilderFactory = createSecureDocumentBuilderFactory();
+        // ignore all comments inside the xml file
+        docBuilderFactory.setIgnoringComments(true);
+        docBuilderFactory.setNamespaceAware(true);
+        docBuilderFactory.setCoalescing(true);
+        DocumentBuilder builder = docBuilderFactory.newDocumentBuilder();
+
+        if (name instanceof URL) {                  // an URL resource
+          URL url = (URL) name;
+          if (url != null) {
+            if (!quiet) {
+              LOG.info("parsing " + url);
+            }
+            doc = builder.parse(url.toString());
+          }
+        } else if (name instanceof String) {        // a CLASSPATH resource
+          URL url = getResource((String) name);
+          if (url != null) {
+            if (!quiet) {
+              LOG.info("parsing " + url);
+            }
+            doc = builder.parse(url.toString());
+          }
+        } else if (name instanceof InputStream) {
+          try {
+            doc = builder.parse((InputStream) name);
+          } finally {
+            ((InputStream) name).close();
+          }
+        }
       }
 
       if (doc == null && root == null) {
@@ -1747,6 +1793,7 @@ public class Configuration implements Iterable<Map.Entry<String, String>> {
         String value = null;
         boolean finalParameter = false;
         Activation activation = null;
+        boolean invalidActivation = false;
 
         for (int j = 0; j < fields.getLength(); j++) {
           Node fieldNode = fields.item(j);
@@ -1754,14 +1801,17 @@ public class Configuration implements Iterable<Map.Entry<String, String>> {
             continue;
           }
           Element field = (Element) fieldNode;
-          if ("name".equals(field.getTagName()) && field.hasChildNodes()) {
-            attr = ((Text) field.getFirstChild()).getData().trim();
+          if ("name".equals(field.getTagName())) {
+            String nameText = getTextContent(field);
+            if (nameText != null) {
+              attr = nameText.trim();
+            }
           }
-          if ("value".equals(field.getTagName()) && field.hasChildNodes()) {
-            value = ((Text) field.getFirstChild()).getData();
+          if (VALUE_TAG.equals(field.getTagName())) {
+            value = getTextContent(field);
           }
-          if ("final".equals(field.getTagName()) && field.hasChildNodes()) {
-            finalParameter = "true".equals(((Text) field.getFirstChild()).getData());
+          if ("final".equals(field.getTagName())) {
+            finalParameter = "true".equals(getTextContent(field));
           }
           if ("activation".equals(field.getTagName()) && field.hasChildNodes()) {
             NodeList activationChildren = field.getChildNodes();
@@ -1771,16 +1821,23 @@ public class Configuration implements Iterable<Map.Entry<String, String>> {
                 continue;
               }
               Element element = (Element) node;
-              if (element.hasChildNodes()) {
-                activation = new Activation(element.getTagName(),
-                    ((Text) element.getFirstChild()).getData().trim());
+              String activationText = getTextContent(element);
+              if (activationText != null) {
+                activation = new Activation(element.getTagName(), activationText.trim());
+              } else {
+                invalidActivation = true;
               }
             }
           }
         }
 
+        if (invalidActivation) {
+          LOG.warn("Ignoring property '{}' in {} due to invalid <activation> element", attr, name);
+          continue;
+        }
+
         // Ignore this parameter if it has already been marked as 'final'
-        if (attr != null) {
+        if (attr != null && !attr.isEmpty()) {
           if (isActivate(activation)) {
             if (activation != null) {
               activatedProperties.put(attr, new ActivationProperty(attr, value, activation));
@@ -1846,10 +1903,13 @@ public class Configuration implements Iterable<Map.Entry<String, String>> {
     Document doc = asXmlDocument();
 
     try {
+      TransformerFactory transFactory = TransformerFactory.newInstance();
+      transFactory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
+      setAttributeIfSupported(transFactory, XMLConstants.ACCESS_EXTERNAL_DTD, "");
+      setAttributeIfSupported(transFactory, XMLConstants.ACCESS_EXTERNAL_STYLESHEET, "");
+      Transformer transformer = transFactory.newTransformer();
       DOMSource source = new DOMSource(doc);
       StreamResult result = new StreamResult(out);
-      TransformerFactory transFactory = TransformerFactory.newInstance();
-      Transformer transformer = transFactory.newTransformer();
 
       // Important to not hold Configuration log while writing result, since
       // 'out' may be an HDFS stream which needs to lock this configuration
@@ -1866,8 +1926,7 @@ public class Configuration implements Iterable<Map.Entry<String, String>> {
   private synchronized Document asXmlDocument() throws IOException {
     Document doc;
     try {
-      doc =
-          DocumentBuilderFactory.newInstance().newDocumentBuilder().newDocument();
+      doc = createSecureDocumentBuilderFactory().newDocumentBuilder().newDocument();
     } catch (ParserConfigurationException pe) {
       throw new IOException(pe);
     }
@@ -1899,7 +1958,7 @@ public class Configuration implements Iterable<Map.Entry<String, String>> {
         nameNode.appendChild(doc.createTextNode(name));
         propNode.appendChild(nameNode);
 
-        Element valueNode = doc.createElement("value");
+        Element valueNode = doc.createElement(VALUE_TAG);
         valueNode.appendChild(doc.createTextNode(value));
         propNode.appendChild(valueNode);
       }
@@ -2113,7 +2172,7 @@ public class Configuration implements Iterable<Map.Entry<String, String>> {
       nameNode.appendChild(doc.createTextNode(name));
       element.appendChild(nameNode);
 
-      Element valueNode = doc.createElement("value");
+      Element valueNode = doc.createElement(VALUE_TAG);
       valueNode.appendChild(doc.createTextNode(value));
       element.appendChild(valueNode);
 
