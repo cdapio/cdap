@@ -569,6 +569,14 @@ public final class Constants {
     public static final String PORT = "task.worker.manager.bind.port";
     public static final String BOSS_THREADS = "task.worker.manager.boss.threads";
     public static final String WORKER_THREADS = "task.worker.manager.worker.threads";
+    public static final String CONTAINER_MEMORY_MB = "task.worker.manager.container.memory.mb";
+    public static final String CONTAINER_CORES = "task.worker.manager.container.num.cores";
+    public static final String CONTAINER_JVM_OPTS = "task.worker.manager.container.jvm.opts";
+    public static final String POOL_CHECK_INTERVAL = "task.worker.manager.pool.check.interval";
+    // Probes and Twill runtime config for the task worker manager.
+    public static final String PROBE_ENABLED = "task.worker.manager.probe.enabled";
+    public static final String PROBE_PREFIX = "task.worker.manager.probe.";
+    public static final String TWILL_CONFIG_PREFIX = "task.worker.manager.twill.config.";
 
     // Internal HTTP headers exchanged between App Fabric, the manager, and task workers.
     public static final String HEADER_CDAP_NAMESPACE = "X-CDAP-Namespace";
