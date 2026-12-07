@@ -16,10 +16,13 @@
 
 package io.cdap.cdap.internal.app.worker.sidecar;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonSyntaxException;
@@ -36,6 +39,7 @@ import io.cdap.cdap.internal.namespace.credential.RemoteNamespaceCredentialProvi
 import io.cdap.cdap.proto.BasicThrowable;
 import io.cdap.cdap.proto.codec.BasicThrowableCodec;
 import io.cdap.cdap.proto.credential.NamespaceCredentialProvider;
+import io.cdap.cdap.proto.credential.CredentialProvisioningException;
 import io.cdap.cdap.proto.credential.NotFoundException;
 import io.cdap.cdap.proto.credential.ProvisionedCredential;
 import io.cdap.cdap.proto.security.Credential;
@@ -48,8 +52,9 @@ import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.IOException;
-import java.time.Duration;
+import java.time.Clock;
 import java.time.Instant;
+import java.util.Objects;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
@@ -73,13 +78,17 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
   private static final Gson GSON = new GsonBuilder().registerTypeAdapter(BasicThrowable.class,
       new BasicThrowableCodec()).create();
   private final CConfiguration cConf;
+  private final Clock clock;
+  private final RemoteClientFactory remoteClientFactory;
   private final NamespaceCredentialProvider credentialProvider;
   private final RemoteAuthenticator remoteAuthenticator;
   private final GcpWorkloadIdentityInternalAuthenticator gcpWorkloadIdentityInternalAuthenticator;
-  private GcpMetadataTaskContext gcpMetadataTaskContext;
-  private final LoadingCache<ProvisionedCredentialCacheKey,
-      GcpTokenResponse> credentialLoadingCache;
-  private boolean credentialIdentityPresent;
+  private volatile GcpMetadataTaskContext gcpMetadataTaskContext;
+  private final LoadingCache<ProvisionedCredentialCacheKey, CachedToken> credentialLoadingCache;
+  // The context whose provision call returned NotFound; requests under it fall back to the
+  // default credential.
+  @Nullable
+  private volatile GcpMetadataTaskContext contextWithoutCredentialIdentity;
 
   /**
    * Constructs the {@link GcpMetadataHttpHandlerInternal}.
@@ -88,23 +97,46 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
    */
   public GcpMetadataHttpHandlerInternal(CConfiguration cConf,
       RemoteClientFactory remoteClientFactory, RemoteAuthenticator remoteAuthenticator) {
+    this(cConf, remoteClientFactory, remoteAuthenticator, Clock.systemUTC());
+  }
+
+  @VisibleForTesting
+  GcpMetadataHttpHandlerInternal(CConfiguration cConf, RemoteClientFactory remoteClientFactory,
+      RemoteAuthenticator remoteAuthenticator, Clock clock) {
     this.cConf = cConf;
+    this.clock = clock;
+    this.remoteClientFactory = remoteClientFactory;
     this.remoteAuthenticator = remoteAuthenticator;
     this.gcpWorkloadIdentityInternalAuthenticator =
         new GcpWorkloadIdentityInternalAuthenticator(gcpMetadataTaskContext);
     this.credentialProvider = new RemoteNamespaceCredentialProvider(remoteClientFactory,
         this.gcpWorkloadIdentityInternalAuthenticator);
-    this.credentialIdentityPresent = true;
+    // Token expiry is checked against CachedToken.expiry; this TTL only drops entries nobody
+    // requests again. It must not be shorter than a token's 60-minute lifetime, or it would evict
+    // a still-valid token before it expires.
     this.credentialLoadingCache = CacheBuilder.newBuilder()
-        // Provisioned credential expire after 60mins, assuming 20% buffer in cache exp (0.8*60).
-        .expireAfterWrite(48, TimeUnit.MINUTES)
-        .build(new CacheLoader<ProvisionedCredentialCacheKey, GcpTokenResponse>() {
+        .expireAfterWrite(1, TimeUnit.HOURS)
+        .build(new CacheLoader<ProvisionedCredentialCacheKey, CachedToken>() {
           @Override
-          public GcpTokenResponse load(ProvisionedCredentialCacheKey
+          public CachedToken load(ProvisionedCredentialCacheKey
               provisionedCredentialCacheKey) throws Exception {
             return fetchTokenFromCredentialProvider(
                 provisionedCredentialCacheKey.getGcpMetadataTaskContext(),
                 provisionedCredentialCacheKey.getScopes());
+          }
+
+          // Guava logs a failed refresh under its own logger at WARN, which CDAP's default log
+          // configuration drops, so log it here. Rethrowing keeps the cached token.
+          @Override
+          public ListenableFuture<CachedToken> reload(ProvisionedCredentialCacheKey key,
+              CachedToken oldValue) throws Exception {
+            try {
+              return Futures.immediateFuture(load(key));
+            } catch (Exception e) {
+              LOG.warn("Failed to refresh token; keeping cached token (expires at {})",
+                  oldValue.getExpiry(), e);
+              throw e;
+            }
           }
         });
   }
@@ -153,7 +185,8 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
               METADATA_FLAVOR_HEADER_KEY, METADATA_FLAVOR_HEADER_VALUE));
     }
 
-    if (gcpMetadataTaskContext == null) {
+    GcpMetadataTaskContext taskContext = this.gcpMetadataTaskContext;
+    if (taskContext == null) {
       // needed when initializing
       // io.cdap.cdap.common.guice.DFSLocationModule$LocationFactoryProvider#get
       // in io.cdap.cdap.internal.app.worker.TaskWorkerTwillRunnable.
@@ -163,11 +196,10 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
       return;
     }
 
-    if (credentialIdentityPresent) {
+    if (taskContext != contextWithoutCredentialIdentity) {
       try {
         GcpTokenResponse gcpTokenResponse =
-            credentialLoadingCache.get(
-                new ProvisionedCredentialCacheKey(gcpMetadataTaskContext, scopes));
+            getTokenResponse(new ProvisionedCredentialCacheKey(taskContext, scopes));
         responder.sendJson(HttpResponseStatus.OK, GSON.toJson(gcpTokenResponse));
         return;
       } catch (ExecutionException e) {
@@ -175,19 +207,19 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
           LOG.error("Failed to fetch token from credential provider", e.getCause());
           throw e;
         }
-        // if credential identity not found,
-        // fallback to gcp metadata server for backward compatibility.
-        credentialIdentityPresent = false;
+        // Credential identity not found; remember this context so requests under it fall back to
+        // the GCP metadata server for backward compatibility.
+        contextWithoutCredentialIdentity = taskContext;
       }
     }
 
     try {
       GcpTokenResponse gcpTokenResponse;
       if (Strings.isNullOrEmpty(scopes)) {
-        gcpTokenResponse = convert(remoteAuthenticator.getCredentials());
+        gcpTokenResponse =
+            convert(remoteAuthenticator.getCredentials()).toResponse(clock.instant());
       } else {
-        gcpTokenResponse = credentialLoadingCache.get(
-            new ProvisionedCredentialCacheKey(null, scopes));
+        gcpTokenResponse = getTokenResponse(new ProvisionedCredentialCacheKey(null, scopes));
       }
       responder.sendJson(HttpResponseStatus.OK, GSON.toJson(gcpTokenResponse));
     } catch (ExecutionException ex) {
@@ -196,7 +228,45 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
     }
   }
 
-  private GcpTokenResponse fetchTokenFromCredentialProvider(
+  /**
+   * Returns the token for the key. A cached token within {@link CachedToken#TOKEN_REFRESH_BUFFER} of expiry
+   * is refreshed first; if the refresh fails, the cached token keeps being served for as long as
+   * it is valid. An expired token, including one that expires while its refresh is failing, is
+   * reloaded, and a failure to load it is propagated. A newly fetched token is returned even if
+   * it is itself close to expiry, with its real {@code expires_in}, so the caller refreshes it on
+   * its own schedule instead of this method retrying in a loop.
+   */
+  private GcpTokenResponse getTokenResponse(ProvisionedCredentialCacheKey key)
+      throws ExecutionException {
+    CachedToken cached = credentialLoadingCache.getIfPresent(key);
+    if (cached != null) {
+      refreshIfDue(key, cached);
+      removeIfExpired(key, cached);
+    }
+    return credentialLoadingCache.get(key).toResponse(clock.instant());
+  }
+
+  /**
+   * Refreshes a valid token that is close to expiry. A failed refresh keeps the cached token.
+   */
+  private void refreshIfDue(ProvisionedCredentialCacheKey key, CachedToken cached) {
+    if (cached.isDueForRefresh(clock.instant())) {
+      credentialLoadingCache.refresh(key);
+    }
+  }
+
+  /**
+   * Removes the token if it has expired, so that the next get loads a new one. This runs after
+   * the refresh because a failing refresh can block long enough for the token to expire. Only
+   * this entry is removed, so a token loaded by the refresh or by a concurrent request is kept.
+   */
+  private void removeIfExpired(ProvisionedCredentialCacheKey key, CachedToken cached) {
+    if (cached.isExpired(clock.instant())) {
+      credentialLoadingCache.asMap().remove(key, cached);
+    }
+  }
+
+  private CachedToken fetchTokenFromCredentialProvider(
       @Nullable GcpMetadataTaskContext gcpMetadataTaskContext, String scopes) throws Exception {
     if (gcpMetadataTaskContext == null) {
       return convert(remoteAuthenticator.getCredentials(scopes));
@@ -208,17 +278,21 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
     return convert(provisionedCredential);
   }
 
-  private GcpTokenResponse convert(ProvisionedCredential provisionedCredential) {
-    return new GcpTokenResponse("Bearer", provisionedCredential.get(),
-        Duration.between(Instant.now(), provisionedCredential.getExpiration()).getSeconds());
+  private CachedToken convert(ProvisionedCredential provisionedCredential) {
+    return new CachedToken("Bearer", provisionedCredential.get(),
+        provisionedCredential.getExpiration());
   }
 
-  private GcpTokenResponse convert(@Nullable Credential credential) throws IOException {
+  private CachedToken convert(@Nullable Credential credential) throws IOException {
     if (credential == null || Strings.isNullOrEmpty(credential.getValue())) {
       throw new IOException("Unable to fetch credential");
     }
-    return new GcpTokenResponse(credential.getType().getQualifiedName(), credential.getValue(),
-        credential.getExpirationTimeSecs());
+    if (credential.getExpirationTimeSecs() == null) {
+      throw new IOException("Fetched credential has no expiration time");
+    }
+    // The remote authenticator reports expiry as epoch seconds, not as a remaining lifetime.
+    return new CachedToken(credential.getType().getQualifiedName(), credential.getValue(),
+        Instant.ofEpochSecond(credential.getExpirationTimeSecs()));
   }
 
   /**
@@ -230,13 +304,40 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
   @PUT
   @Path("/set-context")
   public void setContext(FullHttpRequest request, HttpResponder responder)
-      throws BadRequestException, ForbiddenException {
+      throws Exception {
     requireMetadataFlavorHeader(request);
-    this.gcpMetadataTaskContext = getGcpMetadataTaskContext(request);
-    this.gcpWorkloadIdentityInternalAuthenticator.setGcpMetadataTaskContext(gcpMetadataTaskContext);
+    GcpMetadataTaskContext context = getGcpMetadataTaskContext(request);
+    GcpMetadataTaskContext current = this.gcpMetadataTaskContext;
+    if (current != null && !Objects.equals(current.getUserId(), context.getUserId())) {
+      verifyUserAccess(context);
+    }
+    this.gcpWorkloadIdentityInternalAuthenticator.setGcpMetadataTaskContext(context);
+    this.gcpMetadataTaskContext = context;
     responder.sendJson(HttpResponseStatus.OK,
         String.format("Context was set successfully with namespace '%s'.",
-            gcpMetadataTaskContext.getNamespace()));
+            context.getNamespace()));
+  }
+
+  /**
+   * Verifies that a different user joining an active context can provision a credential for the
+   * namespace before overwriting the shared context. Uses a separate authenticator so concurrent
+   * token requests under the previous user are unaffected while the check runs or if it fails.
+   */
+  private void verifyUserAccess(GcpMetadataTaskContext joining)
+      throws CredentialProvisioningException, IOException {
+    ProvisionedCredentialCacheKey key = new ProvisionedCredentialCacheKey(joining, null);
+    CachedToken cached = credentialLoadingCache.getIfPresent(key);
+    if (cached != null && !cached.isExpired(clock.instant())) {
+      return;
+    }
+    NamespaceCredentialProvider provider = new RemoteNamespaceCredentialProvider(
+        remoteClientFactory, new GcpWorkloadIdentityInternalAuthenticator(joining));
+    try {
+      ProvisionedCredential provisioned = provider.provision(joining.getNamespace(), null);
+      credentialLoadingCache.put(key, convert(provisioned));
+    } catch (NotFoundException e) {
+      // Namespace has no service account (fallback mode); switching context is allowed.
+    }
   }
 
   /**
@@ -251,9 +352,9 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
       throws ForbiddenException {
     requireMetadataFlavorHeader(request);
     this.gcpMetadataTaskContext = null;
-    this.gcpWorkloadIdentityInternalAuthenticator.setGcpMetadataTaskContext(gcpMetadataTaskContext);
+    this.gcpWorkloadIdentityInternalAuthenticator.setGcpMetadataTaskContext(null);
     this.credentialLoadingCache.invalidateAll();
-    this.credentialIdentityPresent = true;
+    this.contextWithoutCredentialIdentity = null;
     LOG.trace("Context cleared.");
     responder.sendStatus(HttpResponseStatus.OK);
   }
@@ -284,10 +385,16 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
 
   private GcpMetadataTaskContext getGcpMetadataTaskContext(FullHttpRequest httpRequest)
       throws BadRequestException {
+    GcpMetadataTaskContext context;
     try {
-      return parseBody(httpRequest, GcpMetadataTaskContext.class);
+      context = parseBody(httpRequest, GcpMetadataTaskContext.class);
     } catch (JsonSyntaxException e) {
       throw new BadRequestException("Invalid json object provided in request body.");
     }
+    if (context == null || Strings.isNullOrEmpty(context.getNamespace())) {
+      throw new BadRequestException("Request body must be a task context with a namespace.");
+    }
+    return context;
   }
+
 }
