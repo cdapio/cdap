@@ -299,6 +299,10 @@ public final class Constants {
         "app.run.records.ttl.frequency.hours";
     public static final String RUN_DATA_CLEANUP_TTL_INITIAL_DELAY_MINUTES =
         "app.run.records.ttl.initial.delay.minutes";
+    public static final String STAGED_ARTIFACT_CLEANUP_INTERVAL_SECONDS =
+        "app.artifact.staging.cleanup.interval.seconds";
+    public static final String STAGED_ARTIFACT_TTL_SECONDS =
+        "app.artifact.staging.ttl.seconds";
 
     // A boolean value cConf entry to tell whether a ProgramRunner is running remotely (i.e. not inside app-fabric)
     // This config is not present in the cdap-default.xml as it is only set internally by CDAP.

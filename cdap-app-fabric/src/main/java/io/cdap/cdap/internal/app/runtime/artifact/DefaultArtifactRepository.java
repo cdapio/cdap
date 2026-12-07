@@ -34,6 +34,7 @@ import io.cdap.cdap.api.artifact.ArtifactInfo;
 import io.cdap.cdap.api.artifact.ArtifactRange;
 import io.cdap.cdap.api.artifact.ArtifactSummary;
 import io.cdap.cdap.api.artifact.CloseableClassLoader;
+import io.cdap.cdap.api.metrics.MetricsCollectionService;
 import io.cdap.cdap.api.plugin.PluginClass;
 import io.cdap.cdap.api.plugin.PluginSelector;
 import io.cdap.cdap.common.ArtifactAlreadyExistsException;
@@ -46,6 +47,7 @@ import io.cdap.cdap.common.conf.ArtifactConfigReader;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.id.Id;
+import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.utils.DirUtils;
 import io.cdap.cdap.common.utils.ImmutablePair;
 import io.cdap.cdap.data2.metadata.system.ArtifactSystemMetadataWriter;
@@ -104,17 +106,45 @@ public class DefaultArtifactRepository implements ArtifactRepository {
   private final int maxArtifactLoadParallelism;
 
   @VisibleForTesting
-  @Inject
   public DefaultArtifactRepository(CConfiguration cConf, ArtifactStore artifactStore,
       ArtifactRepositoryReader artifactRepositoryReader,
       MetadataServiceClient metadataServiceClient,
       Impersonator impersonator) {
+    this(cConf, artifactStore, artifactRepositoryReader, metadataServiceClient, impersonator,
+        new ArtifactClassLoaderFactory(cConf, new ProgramRuntimeProviderLoader(cConf)), null);
+  }
+
+  /**
+   * Creates a {@link DefaultArtifactRepository} that delegates user artifact inspection to a
+   * {@link RemoteArtifactInspector} when the task worker pool is enabled.
+   */
+  @Inject
+  public DefaultArtifactRepository(CConfiguration cConf, ArtifactStore artifactStore,
+      ArtifactRepositoryReader artifactRepositoryReader,
+      MetadataServiceClient metadataServiceClient,
+      Impersonator impersonator,
+      MetricsCollectionService metricsCollectionService,
+      RemoteClientFactory remoteClientFactory) {
+    this(cConf, artifactStore, artifactRepositoryReader, metadataServiceClient, impersonator,
+        new ArtifactClassLoaderFactory(cConf, new ProgramRuntimeProviderLoader(cConf)),
+        localInspector -> new RemoteArtifactInspector(cConf, artifactStore, impersonator,
+            localInspector, metricsCollectionService, remoteClientFactory));
+  }
+
+  private DefaultArtifactRepository(CConfiguration cConf, ArtifactStore artifactStore,
+      ArtifactRepositoryReader artifactRepositoryReader,
+      MetadataServiceClient metadataServiceClient,
+      Impersonator impersonator,
+      ArtifactClassLoaderFactory artifactClassLoaderFactory,
+      @Nullable java.util.function.Function<ArtifactInspector, ArtifactInspector>
+          inspectorWrapper) {
     this.artifactStore = artifactStore;
     this.artifactRepositoryReader = artifactRepositoryReader;
-    this.artifactClassLoaderFactory = new ArtifactClassLoaderFactory(cConf,
-        new ProgramRuntimeProviderLoader(cConf));
-    this.artifactInspector = new DefaultArtifactInspector(cConf, artifactClassLoaderFactory,
-        impersonator);
+    this.artifactClassLoaderFactory = artifactClassLoaderFactory;
+    ArtifactInspector localInspector = new DefaultArtifactInspector(
+        cConf, artifactClassLoaderFactory, impersonator);
+    this.artifactInspector = inspectorWrapper == null
+        ? localInspector : inspectorWrapper.apply(localInspector);
     this.systemArtifactDirs = new HashSet<>();
     this.maxArtifactLoadParallelism = cConf.getInt(
         Constants.AppFabric.SYSTEM_ARTIFACTS_MAX_PARALLELISM);
