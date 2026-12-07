@@ -25,7 +25,9 @@ import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.ConflictException;
 import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.ProfileConflictException;
+import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.config.PreferencesService;
+import io.cdap.cdap.internal.app.runtime.SystemArguments;
 import io.cdap.cdap.internal.app.runtime.schedule.ProgramSchedule;
 import io.cdap.cdap.internal.app.runtime.schedule.ProgramScheduleRecord;
 import io.cdap.cdap.internal.app.runtime.schedule.ProgramScheduleStatus;
@@ -64,6 +66,7 @@ import javax.annotation.Nullable;
  */
 public class ProgramScheduleService {
 
+  private final CConfiguration cConf;
   private final AccessEnforcer accessEnforcer;
   private final AuthenticationContext authenticationContext;
   private final Scheduler scheduler;
@@ -72,10 +75,11 @@ public class ProgramScheduleService {
   private final RuntimeImpersonationAuthorizer runtimeImpersonationAuthorizer;
 
   @Inject
-  ProgramScheduleService(AccessEnforcer accessEnforcer,
+  ProgramScheduleService(CConfiguration cConf, AccessEnforcer accessEnforcer,
       AuthenticationContext authenticationContext, Scheduler scheduler,
       TimeSchedulerService timeSchedulerService, PreferencesService preferencesService,
       RuntimeImpersonationAuthorizer runtimeImpersonationAuthorizer) {
+    this.cConf = cConf;
     this.accessEnforcer = accessEnforcer;
     this.authenticationContext = authenticationContext;
     this.scheduler = scheduler;
@@ -138,7 +142,7 @@ public class ProgramScheduleService {
   public void add(ProgramSchedule schedule) throws Exception {
     accessEnforcer.enforce(schedule.getProgramId().getParent(),
         authenticationContext.getPrincipal(), ApplicationPermission.EXECUTE);
-    authorizeScheduleImpersonation(schedule.getProgramId(), schedule.getProperties());
+    authorizeAndValidateSchedule(schedule.getProgramId(), schedule.getProperties());
     scheduler.addSchedule(schedule);
   }
 
@@ -187,7 +191,7 @@ public class ProgramScheduleService {
     ProgramSchedule updatedSchedule = new ProgramSchedule(existing.getName(), description,
         programId, properties,
         trigger, constraints, timeoutMillis);
-    authorizeScheduleImpersonation(updatedSchedule.getProgramId(), updatedSchedule.getProperties());
+    authorizeAndValidateSchedule(updatedSchedule.getProgramId(), updatedSchedule.getProperties());
     scheduler.updateSchedule(updatedSchedule);
   }
 
@@ -330,7 +334,7 @@ public class ProgramScheduleService {
     ProgramSchedule schedule = scheduler.getSchedule(scheduleId);
     accessEnforcer.enforce(schedule.getProgramId(), authenticationContext.getPrincipal(),
         ApplicationPermission.EXECUTE);
-    authorizeScheduleImpersonation(schedule.getProgramId(), schedule.getProperties());
+    authorizeAndValidateSchedule(schedule.getProgramId(), schedule.getProperties());
     scheduler.enableSchedule(scheduleId);
   }
 
@@ -367,12 +371,29 @@ public class ProgramScheduleService {
     List<ProgramSchedule> suspendedSchedules = scheduler.listSchedulesSuspended(
         namespaceId, startTimeMillis, endTimeMillis);
     for (ProgramSchedule schedule : suspendedSchedules) {
-      authorizeScheduleImpersonation(schedule.getProgramId(), schedule.getProperties());
+      Map<String, String> effectiveProperties = getEffectiveScheduleProperties(
+          schedule.getProgramId(), schedule.getProperties());
+      runtimeImpersonationAuthorizer.authorize(effectiveProperties);
+      try {
+        SystemArguments.validateJvmOpts(cConf, effectiveProperties);
+      } catch (BadRequestException e) {
+        throw new BadRequestException(
+            String.format("Schedule '%s' for program '%s' has invalid JVM options: %s",
+                schedule.getScheduleId(), schedule.getProgramId(), e.getMessage()), e);
+      }
     }
     scheduler.reEnableSchedules(namespaceId, startTimeMillis, endTimeMillis);
   }
 
-  private void authorizeScheduleImpersonation(ProgramId programId,
+  private void authorizeAndValidateSchedule(ProgramId programId,
+      @Nullable Map<String, String> scheduleProperties) throws BadRequestException {
+    Map<String, String> effectiveProperties = getEffectiveScheduleProperties(programId,
+        scheduleProperties);
+    runtimeImpersonationAuthorizer.authorize(effectiveProperties);
+    SystemArguments.validateJvmOpts(cConf, effectiveProperties);
+  }
+
+  private Map<String, String> getEffectiveScheduleProperties(ProgramId programId,
       @Nullable Map<String, String> scheduleProperties) {
     Map<String, String> effectiveProperties = new HashMap<>();
     Map<String, String> resolvedPreferences = preferencesService.getResolvedProperties(programId);
@@ -382,6 +403,6 @@ public class ProgramScheduleService {
     if (scheduleProperties != null) {
       effectiveProperties.putAll(scheduleProperties);
     }
-    runtimeImpersonationAuthorizer.authorize(effectiveProperties);
+    return effectiveProperties;
   }
 }

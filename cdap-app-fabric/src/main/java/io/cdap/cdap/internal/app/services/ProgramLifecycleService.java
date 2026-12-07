@@ -659,6 +659,7 @@ public class ProgramLifecycleService {
   public RunId runInternal(ProgramId programId, Map<String, String> userArgs,
       Map<String, String> sysArgs,
       boolean debug) throws Exception {
+    SystemArguments.validateJvmOpts(cConf, userArgs);
     ProgramOptions programOptions = createProgramOptions(programId, userArgs, sysArgs, debug);
     ProgramDescriptor programDescriptor = store.loadProgram(programId);
     String userId = SecurityRequestContext.getUserId();
@@ -847,6 +848,7 @@ public class ProgramLifecycleService {
     }
 
     authorizePipelineRuntimeImpersonation(userArgs);
+    SystemArguments.validateJvmOpts(cConf, userArgs);
     BasicArguments systemArguments = new BasicArguments(sysArgs);
     BasicArguments userArguments = new BasicArguments(userArgs);
     ProgramOptions programOptions = new SimpleProgramOptions(programId, systemArguments, userArguments, debug);
@@ -1058,6 +1060,7 @@ public class ProgramLifecycleService {
     accessEnforcer.enforce(programId, authenticationContext.getPrincipal(),
         StandardPermission.UPDATE);
     authorizePipelineRuntimeImpersonation(runtimeArgs);
+    SystemArguments.validateJvmOpts(cConf, runtimeArgs);
     ensureProgramExists(programId);
     preferencesService.setProperties(programId, runtimeArgs);
   }
