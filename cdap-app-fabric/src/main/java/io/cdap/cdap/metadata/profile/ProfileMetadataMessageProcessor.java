@@ -152,6 +152,28 @@ public class ProfileMetadataMessageProcessor implements MetadataMessageProcessor
     }
   }
 
+  /**
+   * Returns the profile that the entities of a namespace use unless they have their own.
+   */
+  public ProfileId getNamespaceProfile(NamespaceId namespaceId) throws IOException {
+    return getResolvedProfileId(namespaceId);
+  }
+
+  /**
+   * Returns the updates that write the profile metadata of the programs and schedules of an
+   * application, and its plugin metadata. They restore the metadata that this processor maintains
+   * after the metadata storage lost it.
+   *
+   * @param namespaceProfile the profile of the namespace, from {@link #getNamespaceProfile}
+   */
+  public List<MetadataMutation> collectMetadata(ApplicationId appId,
+      ApplicationSpecification appSpec, ProfileId namespaceProfile) throws IOException {
+    List<MetadataMutation> updates = new ArrayList<>();
+    collectAppProfileMetadata(appId, appSpec, namespaceProfile, updates);
+    collectPluginMetadata(appId, appSpec, updates);
+    return updates;
+  }
+
   private void validateCreateEntityUpdateTime(EntityId entityId, MetadataMessage message)
       throws IOException, ConflictException {
     // here we expect only APP and SCHEDULE. For apps, no need to validate: that message
@@ -312,19 +334,30 @@ public class ProfileMetadataMessageProcessor implements MetadataMessageProcessor
     ProfileId appProfile = namespaceProfile == null
         ? getResolvedProfileId(applicationId)
         : getProfileId(applicationId).orElse(namespaceProfile);
+    // Read the schedules of the application once, rather than once for each program.
+    List<ProgramSchedule> schedules = scheduleDataset.listSchedules(applicationId);
     for (ProgramId programId : getAllProfileAllowedPrograms(appSpec, applicationId)) {
-      collectProgramProfileMetadata(programId, appProfile, updates);
+      List<ProgramSchedule> programSchedules = schedules.stream()
+          .filter(schedule -> programId.isSameProgramExceptVersion(schedule.getProgramId()))
+          .collect(Collectors.toList());
+      collectProgramProfileMetadata(programId, appProfile, programSchedules, updates);
     }
   }
 
   private void collectProgramProfileMetadata(ProgramId programId, @Nullable ProfileId appProfile,
       List<MetadataMutation> updates) throws IOException {
+    collectProgramProfileMetadata(programId, appProfile, scheduleDataset.listSchedules(programId),
+        updates);
+  }
+
+  private void collectProgramProfileMetadata(ProgramId programId, @Nullable ProfileId appProfile,
+      List<ProgramSchedule> schedules, List<MetadataMutation> updates) throws IOException {
     ProfileId programProfile = appProfile == null
         ? getResolvedProfileId(programId)
         : getProfileId(programId).orElse(appProfile);
     addProfileMetadataUpdate(programId, programProfile, updates);
 
-    for (ProgramSchedule schedule : scheduleDataset.listSchedules(programId)) {
+    for (ProgramSchedule schedule : schedules) {
       collectScheduleProfileMetadata(schedule, programProfile, updates);
     }
   }
