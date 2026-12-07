@@ -85,7 +85,7 @@ public abstract class AbstractDataprocProvisioner implements Provisioner {
    * #createContextProperties(ProvisionerContext)}.
    */
   private static final Set<String> SYSTEM_ONLY_PROPERTIES =
-      Collections.singleton(DataprocConf.TOKEN_ENDPOINT_KEY);
+      ImmutableSet.of(DataprocConf.TOKEN_ENDPOINT_KEY, DataprocConf.ROOT_URL);
 
   private final ProvisionerSpecification spec;
   private ProvisionerSystemContext systemContext;
@@ -266,7 +266,7 @@ public abstract class AbstractDataprocProvisioner implements Provisioner {
       return true;
     }
     return ImmutableSet.of(DataprocUtils.BUCKET,
-        DataprocConf.ENCRYPTION_KEY_NAME, DataprocConf.ROOT_URL,
+        DataprocConf.ENCRYPTION_KEY_NAME,
         DataprocConf.COMPUTE_HTTP_REQUEST_CONNECTION_TIMEOUT,
         DataprocConf.COMPUTE_HTTP_REQUEST_READ_TIMEOUT).contains(property);
   }
@@ -295,7 +295,12 @@ public abstract class AbstractDataprocProvisioner implements Provisioner {
     }
 
     // System-only properties may only come from system configuration.
-    contextProperties.keySet().removeAll(SYSTEM_ONLY_PROPERTIES);
+    for (String property : SYSTEM_ONLY_PROPERTIES) {
+      if (contextProperties.remove(property) != null) {
+        LOG.warn("Ignoring property '{}' set in the compute profile or runtime arguments. "
+            + "It can only be set in system configuration.", property);
+      }
+    }
 
     // Add default properties
     getDefaultContextProperties().entrySet().stream()
