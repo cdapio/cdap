@@ -20,8 +20,9 @@ import io.cdap.cdap.proto.id.NamespaceId;
 import java.io.IOException;
 
 /**
- * The single namespaced credential a task worker runs as, held by its metadata sidecar. An
- * interface so {@link LeaseManager} can be tested without a sidecar.
+ * The single namespaced credential a task worker runs as. {@link LeaseManager} decides when the
+ * credential is set, refreshed and cleared; an implementation carries that out, which keeps the
+ * calls to the metadata sidecar out of the class that holds the lease lock.
  */
 public interface NamespaceCredentialContext {
 
