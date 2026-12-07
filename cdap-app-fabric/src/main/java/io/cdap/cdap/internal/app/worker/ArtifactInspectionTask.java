@@ -29,11 +29,13 @@ import io.cdap.cdap.api.service.worker.RunnableTask;
 import io.cdap.cdap.api.service.worker.RunnableTaskContext;
 import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.NotFoundException;
+import io.cdap.cdap.common.ServiceException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.LocalLocationModule;
 import io.cdap.cdap.common.guice.RemoteAuthenticatorModules;
+import io.cdap.cdap.common.http.HttpCodes;
 import io.cdap.cdap.common.id.Id;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
@@ -56,6 +58,7 @@ import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.impersonation.Impersonator;
 import io.cdap.common.http.HttpMethod;
 import io.cdap.common.http.HttpRequestConfig;
+import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -214,13 +217,14 @@ public class ArtifactInspectionTask implements RunnableTask {
       } finally {
         try {
           DirUtils.deleteDirectoryContents(downloadDir.toFile());
-        } catch (IOException e) {
+        } catch (Exception e) {
           LOG.warn("Failed to delete temporary inspection directory {}", downloadDir, e);
         }
       }
     }
 
-    private File downloadStagedArtifact(String namespace, String stagingId, Path downloadDir)
+    @VisibleForTesting
+    File downloadStagedArtifact(String namespace, String stagingId, Path downloadDir)
         throws Exception {
       String url = String.format("namespaces/%s/artifact-staging/%s/download",
           namespace, stagingId);
@@ -240,9 +244,16 @@ public class ArtifactInspectionTask implements RunnableTask {
             if (responseCode == HttpURLConnection.HTTP_UNAVAILABLE) {
               throw new ServiceUnavailableException(Constants.Service.APP_FABRIC_HTTP, errMsg);
             }
-            throw new IOException(String.format(
+            if (HttpCodes.isRetryable(responseCode)
+                || responseCode == HttpResponseStatus.TOO_MANY_REQUESTS.code()) {
+              throw new RetryableException(String.format(
+                  "Transient error fetching staged artifact %s in namespace %s (HTTP %d): %s",
+                  stagingId, namespace, responseCode, errMsg));
+            }
+            throw new ServiceException(String.format(
                 "Failed to fetch staged artifact %s in namespace %s (HTTP %d): %s",
-                stagingId, namespace, responseCode, errMsg));
+                stagingId, namespace, responseCode, errMsg),
+                null, HttpResponseStatus.valueOf(responseCode));
           }
           try (InputStream in = urlConn.getInputStream()) {
             Files.copy(in, destination, StandardCopyOption.REPLACE_EXISTING);
@@ -251,7 +262,7 @@ public class ArtifactInspectionTask implements RunnableTask {
         } finally {
           urlConn.disconnect();
         }
-      }, retryStrategy, t -> t instanceof RetryableException);
+      }, retryStrategy, t -> t instanceof RetryableException || t instanceof IOException);
     }
 
     private static String readErrorMessage(HttpURLConnection urlConn) throws IOException {

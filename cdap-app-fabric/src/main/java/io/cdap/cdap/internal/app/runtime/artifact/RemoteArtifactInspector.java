@@ -145,7 +145,7 @@ final class RemoteArtifactInspector implements ArtifactInspector {
     } finally {
       try {
         artifactStore.deleteStagedArtifact(namespaceId, stagingId, entityImpersonator);
-      } catch (IOException e) {
+      } catch (Exception e) {
         LOG.warn("Failed to delete staged artifact {} for {}", stagingId, artifactId, e);
       }
     }

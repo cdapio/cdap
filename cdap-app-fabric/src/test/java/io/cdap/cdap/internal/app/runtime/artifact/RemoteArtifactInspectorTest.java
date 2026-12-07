@@ -311,6 +311,35 @@ public class RemoteArtifactInspectorTest {
         NamespaceId.DEFAULT, capturedStagingId.get()).exists());
   }
 
+  @Test
+  public void testCleanupRuntimeExceptionDoesNotMaskPrimaryException() throws Exception {
+    cConf.setBoolean(Constants.TaskWorker.POOL_ENABLE, true);
+    ArtifactStore failingCleanupStore = Mockito.spy(artifactStore);
+    Mockito.doThrow(new RuntimeException("Simulated storage client failure"))
+        .when(failingCleanupStore)
+        .deleteStagedArtifact(Mockito.any(), Mockito.anyString(), Mockito.any());
+
+    RemoteArtifactInspector inspector = new RemoteArtifactInspector(
+        cConf, failingCleanupStore, impersonator, localInspector, remoteTaskExecutor);
+
+    Id.Artifact userArtifactId = Id.Artifact.from(Id.Namespace.DEFAULT, "cleanup-fail", "1.0.0");
+    File jarFile = createDummyJar("cleanup-fail.jar");
+    Mockito.when(remoteTaskExecutor.runTask(Mockito.any(RunnableTaskRequest.class)))
+        .thenThrow(RemoteExecutionException.fromBasicThrowable(
+            new BasicThrowable(new InvalidArtifactException("Primary inspection failure"))));
+
+    try {
+      inspector.inspectArtifact(
+          userArtifactId, jarFile, Collections.emptyList(), Collections.emptySet());
+      Assert.fail("Expected InvalidArtifactException");
+    } catch (InvalidArtifactException e) {
+      Assert.assertTrue(e.getMessage().contains("Primary inspection failure"));
+    }
+
+    Mockito.verify(failingCleanupStore)
+        .deleteStagedArtifact(Mockito.eq(NamespaceId.DEFAULT), Mockito.anyString(), Mockito.any());
+  }
+
   private File createDummyJar(String name) throws IOException {
     File file = tmpFolder.newFile(name);
     Files.write(file.toPath(), "dummy-jar-bytes".getBytes(StandardCharsets.UTF_8));

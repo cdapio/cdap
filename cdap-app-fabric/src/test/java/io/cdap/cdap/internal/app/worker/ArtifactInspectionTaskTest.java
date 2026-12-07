@@ -29,6 +29,7 @@ import io.cdap.cdap.api.service.worker.RunnableTaskContext;
 import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
 import io.cdap.cdap.app.program.ManifestFields;
 import io.cdap.cdap.common.InvalidArtifactException;
+import io.cdap.cdap.common.ServiceException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.discovery.URIScheme;
@@ -36,6 +37,7 @@ import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
 import io.cdap.cdap.common.id.Id;
 import io.cdap.cdap.common.internal.remote.DefaultInternalAuthenticator;
+import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.internal.remote.RemoteTaskExecutor;
 import io.cdap.cdap.common.internal.remote.TaskWorkerHttpHandlerInternal;
@@ -62,6 +64,7 @@ import io.cdap.cdap.internal.app.runtime.artifact.app.inspection.InspectionApp;
 import io.cdap.cdap.internal.app.runtime.artifact.app.plugin.PluginTestApp;
 import io.cdap.cdap.internal.app.runtime.artifact.app.plugin.PluginTestRunnable;
 import io.cdap.cdap.internal.app.worker.sidecar.ArtifactLocalizer;
+import io.cdap.cdap.internal.app.worker.sidecar.ArtifactLocalizerClient;
 import io.cdap.cdap.internal.app.worker.sidecar.ArtifactLocalizerHttpHandlerInternal;
 import io.cdap.cdap.proto.NamespaceMeta;
 import io.cdap.cdap.proto.id.ArtifactId;
@@ -70,7 +73,9 @@ import io.cdap.cdap.security.auth.context.AuthenticationTestContext;
 import io.cdap.cdap.security.impersonation.DefaultImpersonator;
 import io.cdap.cdap.security.impersonation.EntityImpersonator;
 import io.cdap.cdap.security.impersonation.Impersonator;
+import io.cdap.common.http.HttpMethod;
 import io.cdap.common.http.HttpRequest;
+import io.cdap.common.http.HttpRequestConfig;
 import io.cdap.common.http.HttpRequests;
 import io.cdap.common.http.HttpResponse;
 import io.cdap.http.ChannelPipelineModifier;
@@ -78,15 +83,19 @@ import io.cdap.http.NettyHttpService;
 import io.netty.channel.ChannelPipeline;
 import io.netty.handler.codec.http.HttpContentDecompressor;
 import io.netty.handler.codec.http.HttpResponseStatus;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.jar.Manifest;
 import javax.annotation.Nullable;
 import org.apache.twill.discovery.InMemoryDiscoveryService;
@@ -461,6 +470,77 @@ public class ArtifactInspectionTaskTest {
         cConf, discoveryService, discoveryService, new NoOpMetricsCollectionService());
     Assert.assertNotNull(
         task.createInjector().getInstance(ArtifactInspectionTask.ArtifactInspectionTaskRunner.class));
+  }
+
+  @Test
+  public void testDownloadRetriesTransientErrorsAndFailsFastOnNonRetryable() throws Exception {
+    CConfiguration retryConf = CConfiguration.copy(cConf);
+    retryConf.set(Constants.Service.TASK_WORKER + ".retry.policy.type", "fixed.delay");
+    retryConf.setLong(Constants.Service.TASK_WORKER + ".retry.policy.base.delay.ms", 5L);
+    retryConf.setInt(Constants.Service.TASK_WORKER + ".retry.policy.max.retries", 5);
+
+    RemoteClient mockClient = Mockito.mock(RemoteClient.class);
+    RemoteClientFactory mockClientFactory = Mockito.mock(RemoteClientFactory.class);
+    Mockito.when(mockClientFactory.createRemoteClient(
+        Mockito.eq(Constants.Service.APP_FABRIC_HTTP),
+        Mockito.any(HttpRequestConfig.class),
+        Mockito.eq(Constants.Gateway.INTERNAL_API_VERSION_3)))
+        .thenReturn(mockClient);
+
+    byte[] expectedBytes = "retried-jar-bytes".getBytes(StandardCharsets.UTF_8);
+    HttpURLConnection badGatewayConn = Mockito.mock(HttpURLConnection.class);
+    Mockito.when(badGatewayConn.getResponseCode()).thenReturn(HttpURLConnection.HTTP_BAD_GATEWAY);
+    Mockito.when(badGatewayConn.getErrorStream()).thenReturn(
+        new ByteArrayInputStream("bad gateway".getBytes(StandardCharsets.UTF_8)));
+
+    HttpURLConnection okConn = Mockito.mock(HttpURLConnection.class);
+    Mockito.when(okConn.getResponseCode()).thenReturn(HttpURLConnection.HTTP_OK);
+    Mockito.when(okConn.getInputStream()).thenReturn(new ByteArrayInputStream(expectedBytes));
+
+    AtomicInteger attempts = new AtomicInteger();
+    Mockito.when(mockClient.openConnection(Mockito.eq(HttpMethod.GET), Mockito.anyString()))
+        .thenAnswer(invocation -> {
+          int attempt = attempts.incrementAndGet();
+          if (attempt == 1) {
+            throw new SocketTimeoutException("transient read timeout");
+          }
+          if (attempt == 2) {
+            return badGatewayConn;
+          }
+          return okConn;
+        });
+
+    ArtifactInspectionTask.ArtifactInspectionTaskRunner runner =
+        new ArtifactInspectionTask.ArtifactInspectionTaskRunner(
+            retryConf, impersonator, Mockito.mock(ArtifactLocalizerClient.class),
+            mockClientFactory);
+    Path downloadDir = TEMP_FOLDER.newFolder().toPath();
+    File downloaded = runner.downloadStagedArtifact(
+        NamespaceId.DEFAULT.getNamespace(), UUID.randomUUID().toString(), downloadDir);
+
+    Assert.assertEquals(3, attempts.get());
+    Assert.assertArrayEquals(expectedBytes, Files.readAllBytes(downloaded.toPath()));
+
+    // Non-retryable HTTP 403 must fail fast on the first attempt without retrying
+    HttpURLConnection forbiddenConn = Mockito.mock(HttpURLConnection.class);
+    Mockito.when(forbiddenConn.getResponseCode()).thenReturn(HttpURLConnection.HTTP_FORBIDDEN);
+    Mockito.when(forbiddenConn.getErrorStream()).thenReturn(
+        new ByteArrayInputStream("forbidden".getBytes(StandardCharsets.UTF_8)));
+    AtomicInteger forbiddenAttempts = new AtomicInteger();
+    Mockito.when(mockClient.openConnection(Mockito.eq(HttpMethod.GET), Mockito.anyString()))
+        .thenAnswer(invocation -> {
+          forbiddenAttempts.incrementAndGet();
+          return forbiddenConn;
+        });
+
+    try {
+      runner.downloadStagedArtifact(
+          NamespaceId.DEFAULT.getNamespace(), UUID.randomUUID().toString(), downloadDir);
+      Assert.fail("Expected ServiceException for HTTP 403");
+    } catch (ServiceException e) {
+      Assert.assertEquals(HttpURLConnection.HTTP_FORBIDDEN, e.getStatusCode());
+    }
+    Assert.assertEquals(1, forbiddenAttempts.get());
   }
 
   private RunnableTaskContext runInspectionTask(ArtifactInspectionRequest request)
