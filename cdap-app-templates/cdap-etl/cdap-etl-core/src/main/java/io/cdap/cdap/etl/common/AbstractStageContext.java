@@ -297,6 +297,11 @@ public abstract class AbstractStageContext implements StageContext {
   }
 
   @Override
+  public boolean isPreviewEnabled() {
+    return pipelineRuntime.isPreviewEnabled();
+  }
+
+  @Override
   public FailureCollector getFailureCollector() {
     return failureCollector;
   }
