@@ -48,6 +48,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -905,14 +906,13 @@ public class TaskWorkerFailureHandlingTest {
   @Path("/")
   public static final class RecordingSidecarHandler extends AbstractHttpHandler {
 
-    private final List<String> calls = Collections.synchronizedList(new ArrayList<>());
+    private final List<String> calls = new CopyOnWriteArrayList<>();
     private volatile HttpResponseStatus setContextStatus = HttpResponseStatus.OK;
     private volatile HttpResponseStatus clearContextStatus = HttpResponseStatus.OK;
     // Statuses for upcoming /set-context calls, used in order before setContextStatus.
     private final Queue<HttpResponseStatus> nextSetContextStatuses = new ConcurrentLinkedQueue<>();
 
-    private final List<GcpMetadataTaskContext> contexts =
-        Collections.synchronizedList(new ArrayList<>());
+    private final List<GcpMetadataTaskContext> contexts = new CopyOnWriteArrayList<>();
 
     @PUT
     @Path("/set-context")

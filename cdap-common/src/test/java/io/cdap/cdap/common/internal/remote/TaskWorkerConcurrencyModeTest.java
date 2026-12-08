@@ -485,11 +485,42 @@ public class TaskWorkerConcurrencyModeTest {
         return super.content();
       }
     };
-    idleLeasedHandler.run(preAdmissionBurstRequest, completingResponder());
+    // Leased completion releases the slot asynchronously via completeOffEventLoop, so retry
+    // until ns_old's slot is free and preAdmissionBurstRequest reaches content().
+    awaitUntil(() -> {
+      if (nestedSent.get()) {
+        return true;
+      }
+      idleLeasedHandler.run(preAdmissionBurstRequest, completingResponder());
+      return nestedSent.get();
+    }, "Expected pre-admission burst request to be admitted after ns_old finished");
     Assert.assertEquals(HttpResponseStatus.TOO_MANY_REQUESTS, burstOverflowRejected.status);
     Assert.assertNull(
         burstOverflowRejected.headers.get(Constants.TaskWorkerManager.HEADER_LEASED_NAMESPACE));
-    assertRemainingSlotsAvailable(idleLeasedHandler, "ns_after", 1);
+
+    // Wait for preAdmissionBurstRequest's async completion to release the single slot, then
+    // verify the worker accepts exactly one fresh task and rejects a second.
+    AtomicReference<BodyProducer> afterProducer = new AtomicReference<>();
+    awaitUntil(() -> {
+      if (afterProducer.get() != null) {
+        return true;
+      }
+      HttpResponder probe = Mockito.mock(HttpResponder.class);
+      idleLeasedHandler.run(runRequest("ns_after"), probe);
+      ArgumentCaptor<BodyProducer> captor = ArgumentCaptor.forClass(BodyProducer.class);
+      try {
+        Mockito.verify(probe).sendContent(
+            Mockito.eq(HttpResponseStatus.OK), captor.capture(), Mockito.any(HttpHeaders.class));
+        afterProducer.set(captor.getValue());
+        return true;
+      } catch (AssertionError notIdleYet) {
+        return false;
+      }
+    }, "Expected ns_after to be admitted once burst request slot was released");
+    StatusCapturingResponder afterOverLimit = new StatusCapturingResponder();
+    idleLeasedHandler.run(runRequest("ns_after"), afterOverLimit);
+    Assert.assertEquals(HttpResponseStatus.TOO_MANY_REQUESTS, afterOverLimit.status);
+    finishBody(afterProducer.get());
   }
 
   @Test
