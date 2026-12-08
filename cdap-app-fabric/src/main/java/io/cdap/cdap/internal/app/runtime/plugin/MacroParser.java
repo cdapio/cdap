@@ -17,12 +17,18 @@
 package io.cdap.cdap.internal.app.runtime.plugin;
 
 import com.google.common.base.Splitter;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.gson.Gson;
 import io.cdap.cdap.api.macro.InvalidMacroException;
 import io.cdap.cdap.api.macro.MacroEvaluator;
 import io.cdap.cdap.api.macro.MacroParserOptions;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
+import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -35,6 +41,10 @@ public class MacroParser {
 
   private static final Pattern ARGUMENT_DELIMITER = Pattern.compile(",");
   private static final int MAX_SUBSTITUTION_DEPTH = 10;
+  // Macro functions whose values may contain secrets or credentials. They may not be nested inside
+  // other macros, and their resolved values may not become part of any other macro expression.
+  private static final Set<String> SENSITIVE_FUNCTIONS =
+      ImmutableSet.of("secure", "oauth", "oauthAccessToken", "conn");
   private static final Gson GSON = new Gson();
 
   private final MacroEvaluator macroEvaluator;
@@ -82,7 +92,7 @@ public class MacroParser {
     // final string should have escapes that are not directly embedded in macro syntax replaced
     long maxAllowedLength = budget == null
         ? Long.MAX_VALUE : (long) str.length() + budget.maxExpandedGrowth;
-    return replaceEscapedSyntax(parse(str, 0, maxAllowedLength));
+    return replaceEscapedSyntax(parse(str, 0, maxAllowedLength, false).value);
   }
 
   /**
@@ -92,19 +102,30 @@ public class MacroParser {
    * @param str the raw string containing macro syntax
    * @param depth the current depth of expansion
    * @param maxAllowedLength maximum permitted length of any expanded string
-   * @return the parsed string
+   * @param insideEnclosingMacro whether this parse invocation is expanding a macro nested inside an
+   *     enclosing {@code ${...}} expression
+   * @return the parsed string and whether it contains a value from a sensitive macro function
    */
-  private String parse(String str, int depth, long maxAllowedLength) throws InvalidMacroException {
+  private ParseResult parse(String str, int depth, long maxAllowedLength,
+      boolean insideEnclosingMacro) throws InvalidMacroException {
     if (depth > MAX_SUBSTITUTION_DEPTH) {
+      // Omit str because depth > 0 implies macro values have already been substituted into it.
       throw new InvalidMacroException(
-          String.format("Failed substituting macro '%s', expansion exceeded %d levels.",
-              str, MAX_SUBSTITUTION_DEPTH));
+          String.format("Failed substituting macro, expansion exceeded %d levels.",
+              MAX_SUBSTITUTION_DEPTH));
     }
 
-    MacroMetadata macroPosition = findRightmostMacro(str, str.length());
+    // Spans of str that hold values substituted at this level, in current str coordinates.
+    List<Span> spans = new ArrayList<>();
+    boolean sensitive = false;
+    MacroMetadata macroPosition = findRightmostMacro(str, str.length(), depth, spans,
+        insideEnclosingMacro);
     while (macroPosition != null) {
       // in the case that the MacroEvaluator does not internally handle unspecified macros
       if (macroPosition.substitution == null) {
+        if (depth > 0 || !spans.isEmpty()) {
+          throw new InvalidMacroException("Unable to substitute macro.");
+        }
         throw new InvalidMacroException(
             String.format("Unable to substitute macro in string %s.", str));
       }
@@ -116,8 +137,12 @@ public class MacroParser {
         }
       }
       String middle = macroPosition.substitution;
+      boolean middleSensitive = macroPosition.sensitive;
       if (macroPosition.evaluateRecursively) {
-        middle = parse(macroPosition.substitution, depth + 1, maxAllowedLength);
+        boolean nested = insideEnclosingMacro || hasEnclosingMacro(str, macroPosition.startIndex);
+        ParseResult inner = parse(macroPosition.substitution, depth + 1, maxAllowedLength, nested);
+        middle = inner.value;
+        middleSensitive |= inner.sensitive;
       }
       if (budget != null) {
         long resultingLength = (long) macroPosition.startIndex + middle.length()
@@ -131,13 +156,15 @@ public class MacroParser {
       String left = str.substring(0, macroPosition.startIndex);
       String right = str.substring(macroPosition.endIndex + 1);
       str = left + middle + right;
+      updateSpans(spans, macroPosition, middle.length(), middleSensitive);
+      sensitive |= middleSensitive;
       // if we need to evaluate recursively, we need to search from the end of the string
       // otherwise, we only need to start searching from where the previous macro began
       int startPos =
           macroPosition.evaluateRecursively ? str.length() : macroPosition.startIndex - 1;
-      macroPosition = findRightmostMacro(str, startPos);
+      macroPosition = findRightmostMacro(str, startPos, depth, spans, insideEnclosingMacro);
     }
-    return str;
+    return new ParseResult(str, sensitive);
   }
 
   /**
@@ -147,13 +174,31 @@ public class MacroParser {
    *
    * @param str the string to find a macro in
    * @param pos the position in the string to begin search for a macro.
+   * @param depth the current depth of expansion
+   * @param spans spans of {@code str} holding values substituted at this depth
+   * @param insideEnclosingMacro whether {@code str} is already being expanded inside an outer macro
    * @return the rightmost macro and its position in the string
    * @throws InvalidMacroException if invalid macro syntax was found.
    */
   @Nullable
-  private MacroMetadata findRightmostMacro(String str, int pos) throws InvalidMacroException {
-    // find opening "${" skipping escaped syntax "\${" and allowing doubly-escaping "\\${"
+  private MacroMetadata findRightmostMacro(String str, int pos, int depth, List<Span> spans,
+      boolean insideEnclosingMacro)
+      throws InvalidMacroException {
+    // find opening "${" skipping escaped syntax "\${" and allowing doubly-escaping "\\${".
+    // Also skip "${" inside already-resolved opaque values (such as secrets or serialized maps)
+    // so literal macro-like text in those values is never re-parsed when a left sibling resets pos.
     int startIndex = getStartIndex(str, pos);
+    while (startIndex >= 0) {
+      Span opaqueSpan = findOpaqueSpanContaining(spans, startIndex);
+      if (opaqueSpan == null) {
+        opaqueSpan = findOpaqueSpanContaining(spans, startIndex + 1);
+      }
+      if (opaqueSpan == null) {
+        break;
+      }
+      int nextPos = Math.min(startIndex, opaqueSpan.start) - 1;
+      startIndex = nextPos < 0 ? -1 : getStartIndex(str, nextPos);
+    }
     if (startIndex < 0) {
       return null;
     }
@@ -161,9 +206,10 @@ public class MacroParser {
     // found "${", now look for enclosing "}" and allow escaping "\}" and doubly-escaping "\\}"
     int endIndex = getFirstUnescapedTokenIndex('}', str, startIndex);
     if (endIndex < 0) {
-      throw new InvalidMacroException(String.format("Could not find enclosing '}' for macro '%s'.",
-          str.substring(startIndex)));
+      checkSubstitutedSpans(str, spans, startIndex, str.length() - 1);
+      throw new InvalidMacroException("Could not find enclosing '}' for macro.");
     } else if (endIndex == startIndex + 2) {
+      checkSubstitutedSpans(str, spans, startIndex, endIndex);
       throw new InvalidMacroException("Macro expression cannot be empty");
     }
 
@@ -175,14 +221,26 @@ public class MacroParser {
 
     // determine whether to use a macro function or a property lookup
     if (argsStartIndex >= 0) {
-      return getMacroFunctionMetadata(startIndex, endIndex, macroStr, argsStartIndex, str);
+      return getMacroFunctionMetadata(startIndex, endIndex, macroStr, argsStartIndex, str,
+          depth, spans, insideEnclosingMacro);
     } else {
+      MacroMetadata alreadyExpanded = checkSubstitutedSpans(str, spans, startIndex, endIndex);
+      if (alreadyExpanded != null) {
+        return alreadyExpanded;
+      }
       macroStr = replaceEscapedSyntax(macroStr);
       if (lookupsEnabled) {
         try {
-          return new MacroMetadata(macroEvaluator.lookup(macroStr), startIndex, endIndex, true);
+          return MacroMetadata.substituted(macroEvaluator.lookup(macroStr), startIndex, endIndex,
+              false);
+        } catch (SensitiveMacroException e) {
+          throw e;
         } catch (InvalidMacroException e) {
           if (!skipInvalid) {
+            if (shouldSanitize(depth, spans, startIndex, endIndex)) {
+              // Avoid reflecting resolved inner macro values in lookup errors.
+              throw new InvalidMacroException("Failed to resolve macro argument.");
+            }
             throw e;
           }
         }
@@ -191,28 +249,35 @@ public class MacroParser {
       // if we are not evaluating lookups and are not skipping invalid macros,
       // return the original string with the surrounding ${},
       // and turn off recursive evaluation to prevent it from getting evaluated in an infinite loop
-      return new MacroMetadata(String.format("${%s}", macroStr), startIndex, endIndex, false);
+      return MacroMetadata.literal(String.format("${%s}", macroStr), startIndex, endIndex);
     }
   }
 
   /**
-   * Use macro function to evaluate the macro string
+   * Use macro function to evaluate the macro string.
    *
    * @param startIndex the start index of the macro string "$"
    * @param endIndex the end index of the macro string
    * @param macroStr the macro string to evaluate, without bracelet
    * @param argsStartIndex the index of start parenthesis
    * @param originalString the original string
+   * @param depth the current depth of expansion
+   * @param spans spans of {@code originalString} holding values substituted at this depth
+   * @param insideEnclosingMacro whether this invocation is inside an outer macro
    */
   private MacroMetadata getMacroFunctionMetadata(int startIndex, int endIndex, String macroStr,
       int argsStartIndex,
-      String originalString) {
+      String originalString,
+      int depth,
+      List<Span> spans,
+      boolean insideEnclosingMacro) {
     // check for closing ")" and allow escaping "\)" and doubly-escaping "\\)"
     int closingParenIndex = getFirstUnescapedTokenIndex(')', macroStr, 0);
 
     // this can only happen if we skip invalid or disable look up, the original string will contain unevaluated
     // macro, i.e {secure(${secure-key})}, in this case, the macroStr here will be "secure(${secure-key" and this
     // closing index will always be < 0.
+    boolean containsUnevaluatedMacro = false;
     if ((!lookupsEnabled || skipInvalid) && closingParenIndex < 0) {
       // get ")" index using original string starting from end index
       int originalParenIndex = getFirstUnescapedTokenIndex(')', originalString, endIndex);
@@ -223,21 +288,28 @@ public class MacroParser {
         // macro string should skip the first 2 characters "${"
         macroStr = originalString.substring(startIndex + 2, endIndex);
         closingParenIndex = getFirstUnescapedTokenIndex(')', macroStr, 0);
-        // if this macro string contains unevaluated macros, there is no point to continue calling the macro function
-        if (getStartIndex(macroStr, macroStr.length()) >= 0) {
-          return new MacroMetadata(String.format("${%s}", macroStr), startIndex, endIndex, false);
-        }
+        containsUnevaluatedMacro = getStartIndex(macroStr, macroStr.length()) >= 0;
+      } else if (originalParenIndex < 0) {
+        checkSubstitutedSpans(originalString, spans, startIndex, originalString.length() - 1);
       }
     }
 
+    // Checked after the ')' extension above so a stray '}' cannot stretch this macro over a
+    // resolved secret.
+    MacroMetadata alreadyExpanded = checkSubstitutedSpans(originalString, spans, startIndex,
+        endIndex);
+    if (alreadyExpanded != null) {
+      return alreadyExpanded;
+    }
+    // if this macro string contains unevaluated macros, there is no point to continue calling the macro function
+    if (containsUnevaluatedMacro) {
+      return MacroMetadata.literal(String.format("${%s}", macroStr), startIndex, endIndex);
+    }
+
     if (closingParenIndex < 0 || !macroStr.endsWith(")")) {
-      throw new InvalidMacroException(
-          String.format("Could not find enclosing ')' for macro arguments in '%s'.",
-              macroStr));
+      throw new InvalidMacroException("Could not find enclosing ')' for macro arguments.");
     } else if (closingParenIndex != macroStr.length() - 1) {
-      throw new InvalidMacroException(
-          String.format("Macro arguments in '%s' have extra invalid trailing ')'.",
-              macroStr));
+      throw new InvalidMacroException("Macro arguments have extra invalid trailing ')'.");
     }
 
     // arguments and macroFunction are expected to have escapes replaced when being evaluated
@@ -251,35 +323,210 @@ public class MacroParser {
     // if the whitelist is empty, that means no whitelist was set, so every function should be evaluated.
     if (functionsEnabled && (functionWhitelist.isEmpty() || functionWhitelist.contains(
         macroFunction))) {
+      boolean isNested = insideEnclosingMacro || hasEnclosingMacro(originalString, startIndex);
+      boolean sensitiveFunction = SENSITIVE_FUNCTIONS.contains(macroFunction);
+      if (sensitiveFunction && isNested) {
+        // Reject before invoking the evaluator so secrets cannot be reflected into skipped outer
+        // macros, plugin validation errors, outbound requests, or secure-store invalid-ID logs.
+        throw new SensitiveMacroException(
+            String.format("Macro '%s' cannot be nested inside another macro.", macroFunction));
+      }
+      Map<String, String> mapProperties = null;
       try {
         switch (macroEvaluator.evaluateAs(macroFunction)) {
           case STRING:
-            return new MacroMetadata(macroEvaluator.evaluate(macroFunction, args), startIndex,
-                endIndex, true);
+            // Do not recursively parse resolved sensitive values so secrets containing literal
+            // "${...}" syntax are neither mutated nor rejected.
+            return MacroMetadata.substituted(macroEvaluator.evaluate(macroFunction, args),
+                startIndex, endIndex, !sensitiveFunction, sensitiveFunction);
           case MAP:
-            // evaluate the macro as map, and evaluate this map
-            Map<String, String> properties = macroEvaluator.evaluateMap(macroFunction, args);
-            Map<String, String> evaluated = new HashMap<>();
-            properties.forEach((key, val) -> {
-              evaluated.put(key, parse(val));
-            });
-            return new MacroMetadata(GSON.toJson(evaluated), startIndex, endIndex, true);
+            mapProperties = macroEvaluator.evaluateMap(macroFunction, args);
+            break;
           default:
             // should not happen
             throw new IllegalStateException(
                 "Unsupported macro object type, the supported types are string and map.");
         }
-
+      } catch (SensitiveMacroException e) {
+        throw e;
       } catch (InvalidMacroException e) {
         if (!skipInvalid || doNotSkipInvalidMacroForFunctions.contains(macroFunction)) {
+          if (shouldSanitize(depth, spans, startIndex, endIndex)) {
+            // Avoid reflecting resolved inner macro values in outer function errors.
+            throw new InvalidMacroException("Failed to resolve nested macro.");
+          }
           throw e;
         }
+      }
+      if (mapProperties != null) {
+        if (sensitiveFunction && !"conn".equals(macroFunction)) {
+          // Do not recursively parse values returned by external sensitive MAP functions (such as
+          // oauth) so external providers cannot inject macros or break on literal "${".
+          return MacroMetadata.substituted(GSON.toJson(mapProperties), startIndex, endIndex,
+              false, true);
+        }
+        // Parse each map value outside the evaluator catch block (matching STRING recursion) so
+        // fatal parse errors such as MAX_SUBSTITUTION_DEPTH are not swallowed by skipInvalid.
+        Map<String, String> evaluated = new HashMap<>();
+        boolean[] mapSensitive = {sensitiveFunction};
+        mapProperties.forEach((key, val) -> {
+          if (val == null) {
+            evaluated.put(key, null);
+            return;
+          }
+          long valMaxAllowedLength = budget == null
+              ? Long.MAX_VALUE : (long) val.length() + budget.maxExpandedGrowth;
+          ParseResult result = parse(val, depth + 1, valMaxAllowedLength, isNested);
+          mapSensitive[0] |= result.sensitive;
+          evaluated.put(key, replaceEscapedSyntax(result.value));
+        });
+        // Each map value was already parsed above; do not re-parse the serialized JSON so
+        // crafted map keys cannot combine with resolved values into new macro expressions.
+        return MacroMetadata.substituted(GSON.toJson(evaluated), startIndex, endIndex,
+            false, mapSensitive[0]);
       }
     }
     // if we are not evaluating this function or are skipping invalid macros,
     // return the original string with the surrounding ${},
     // and turn off recursive evaluation to prevent it from getting evaluated in an infinite loop
-    return new MacroMetadata(String.format("${%s}", macroStr), startIndex, endIndex, false);
+    return MacroMetadata.literal(String.format("${%s}", macroStr), startIndex, endIndex);
+  }
+
+  @Nullable
+  private static Span findOpaqueSpanContaining(List<Span> spans, int index) {
+    for (Span span : spans) {
+      if (span.opaque && span.start <= index && index < span.end) {
+        return span;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Checks a macro at {@code [start, end]} against values substituted at this depth. A macro that
+   * lies entirely inside one substituted value was already expanded by the recursive parse of that
+   * value, so it is left unchanged. A macro that straddles a value from a sensitive function is
+   * rejected, since evaluating or returning it would pass the secret along.
+   *
+   * @return a no-op metadata for an already expanded macro, or null to continue evaluation
+   */
+  @Nullable
+  private static MacroMetadata checkSubstitutedSpans(String str, List<Span> spans, int start,
+      int end) {
+    for (Span span : spans) {
+      if (span.start <= start && end < span.end) {
+        return MacroMetadata.literal(str.substring(start, end + 1), start, end);
+      }
+    }
+    for (Span span : spans) {
+      if (span.sensitive && span.overlaps(start, end)) {
+        throw new SensitiveMacroException(
+            "Values of sensitive macros cannot be used inside another macro.");
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Error messages are sanitized when they may contain substituted values, which is always the
+   * case below the top level and otherwise only when the failing macro overlaps a value substituted
+   * at this level. Sibling macros keep their original diagnostics.
+   */
+  private static boolean shouldSanitize(int depth, List<Span> spans, int start, int end) {
+    if (depth > 0) {
+      return true;
+    }
+    for (Span span : spans) {
+      if (span.overlaps(start, end)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Updates substituted spans after the macro at {@code [startIndex, endIndex]} of the old string
+   * was replaced with a value of {@code newLength} characters.
+   */
+  private static void updateSpans(List<Span> spans, MacroMetadata macro, int newLength,
+      boolean sensitive) {
+    int delta = newLength - (macro.endIndex - macro.startIndex + 1);
+    if (!macro.substitutedValue && delta == 0) {
+      // The macro text was put back unchanged.
+      return;
+    }
+    boolean absorbedSensitive = false;
+    boolean absorbedOpaque = false;
+    boolean absorbed = false;
+    Iterator<Span> iterator = spans.iterator();
+    List<Span> shifted = new ArrayList<>();
+    while (iterator.hasNext()) {
+      Span span = iterator.next();
+      if (span.end <= macro.startIndex) {
+        continue;
+      }
+      iterator.remove();
+      if (span.start > macro.endIndex) {
+        shifted.add(new Span(span.start + delta, span.end + delta, span.sensitive, span.opaque));
+      } else {
+        absorbed = true;
+        absorbedSensitive |= span.sensitive;
+        absorbedOpaque |= span.opaque;
+      }
+    }
+    spans.addAll(shifted);
+    if (macro.substitutedValue || absorbed) {
+      boolean spanSensitive = sensitive || absorbedSensitive;
+      boolean opaque = spanSensitive || absorbedOpaque
+          || (macro.substitutedValue && !macro.evaluateRecursively);
+      spans.add(new Span(macro.startIndex, macro.startIndex + newLength,
+          spanSensitive, opaque));
+    }
+  }
+
+  /**
+   * Returns true if {@code pos} lies inside an unclosed macro expression {@code ${...}} in
+   * {@code str}. Plain braces {@code {...}} outside macros are tracked separately so JSON around a
+   * top-level macro does not count as an enclosing macro. Inside a macro frame, plain '{' is
+   * ignored and '(' / ')' toggle argument-list mode to match {@link #findRightmostMacro} so a
+   * stray '}' inside an unclosed argument list does not close that macro.
+   */
+  private boolean hasEnclosingMacro(String str, int pos) {
+    Deque<BraceFrame> frames = new ArrayDeque<>();
+    int openMacros = 0;
+    boolean escaped = false;
+    for (int i = 0; i < pos; i++) {
+      char c = str.charAt(i);
+      if (escapingEnabled) {
+        if (escaped) {
+          escaped = false;
+          continue;
+        }
+        if (c == '\\') {
+          escaped = true;
+          continue;
+        }
+      }
+      BraceFrame top = frames.peek();
+      boolean inMacro = top != null && top.macro;
+      if (c == '$' && i + 1 < pos && str.charAt(i + 1) == '{') {
+        frames.push(new BraceFrame(true));
+        openMacros++;
+        i++;
+      } else if (c == '{' && !inMacro) {
+        frames.push(new BraceFrame(false));
+      } else if (c == '(' && inMacro) {
+        top.inArgs = true;
+      } else if (c == ')' && inMacro) {
+        top.inArgs = false;
+      } else if (c == '}' && top != null && !(inMacro && top.inArgs)) {
+        frames.pop();
+        if (inMacro) {
+          openMacros--;
+        }
+      }
+    }
+    return openMacros > 0;
   }
 
   /**
@@ -354,6 +601,13 @@ public class MacroParser {
     return syntaxRebuilder.toString();
   }
 
+  private static final class SensitiveMacroException extends InvalidMacroException {
+
+    private SensitiveMacroException(String message) {
+      super(message);
+    }
+  }
+
   static final class EvaluationBudget {
 
     private final int maxSubstitutions;
@@ -391,19 +645,80 @@ public class MacroParser {
     }
   }
 
+  private static final class ParseResult {
+
+    private final String value;
+    private final boolean sensitive;
+
+    private ParseResult(String value, boolean sensitive) {
+      this.value = value;
+      this.sensitive = sensitive;
+    }
+  }
+
+  private static final class BraceFrame {
+
+    private final boolean macro;
+    private boolean inArgs;
+
+    private BraceFrame(boolean macro) {
+      this.macro = macro;
+    }
+  }
+
+  /**
+   * A half-open range {@code [start, end)} of a string that holds a substituted macro value.
+   */
+  private static final class Span {
+
+    private final int start;
+    private final int end;
+    private final boolean sensitive;
+    private final boolean opaque;
+
+    private Span(int start, int end, boolean sensitive, boolean opaque) {
+      this.start = start;
+      this.end = end;
+      this.sensitive = sensitive;
+      this.opaque = opaque;
+    }
+
+    private boolean overlaps(int from, int to) {
+      return start <= to && from < end;
+    }
+  }
+
   private static final class MacroMetadata {
 
     private final String substitution;
     private final int startIndex;
     private final int endIndex;
     private final boolean evaluateRecursively;
+    private final boolean substitutedValue;
+    private final boolean sensitive;
 
     private MacroMetadata(String substitution, int startIndex, int endIndex,
-        boolean evaluateRecursively) {
+        boolean evaluateRecursively, boolean substitutedValue, boolean sensitive) {
       this.substitution = substitution;
       this.startIndex = startIndex;
       this.endIndex = endIndex;
       this.evaluateRecursively = evaluateRecursively;
+      this.substitutedValue = substitutedValue;
+      this.sensitive = sensitive;
+    }
+
+    private static MacroMetadata substituted(String value, int startIndex, int endIndex,
+        boolean sensitive) {
+      return substituted(value, startIndex, endIndex, true, sensitive);
+    }
+
+    private static MacroMetadata substituted(String value, int startIndex, int endIndex,
+        boolean evaluateRecursively, boolean sensitive) {
+      return new MacroMetadata(value, startIndex, endIndex, evaluateRecursively, true, sensitive);
+    }
+
+    private static MacroMetadata literal(String text, int startIndex, int endIndex) {
+      return new MacroMetadata(text, startIndex, endIndex, false, false, false);
     }
   }
 
