@@ -111,7 +111,8 @@ public class ConnectionPropertiesFetcher {
 
     // Match ConnectionMacroEvaluator URL-encoding (spaces become '+').
     String encodedName = URLEncoder.encode(connectionName, StandardCharsets.UTF_8.name());
-    String resource = String.format("v1/contexts/%s/connections/%s", namespace, encodedName);
+    String resource = String.format("v1/contexts/%s/connections/%s?requireUse=true",
+        namespace, encodedName);
 
     HttpResponse response;
     try {
