@@ -44,7 +44,7 @@ import org.slf4j.LoggerFactory;
  * Given an artifact, creates a {@link CloseableClassLoader} from it. Takes care of unpacking the
  * artifact and cleaning up the directory when the classloader is closed.
  */
-final class ArtifactClassLoaderFactory {
+public final class ArtifactClassLoaderFactory {
 
   private static final Logger LOG = LoggerFactory.getLogger(ArtifactClassLoaderFactory.class);
 
@@ -58,7 +58,10 @@ final class ArtifactClassLoaderFactory {
     this(cConf, null);
   }
 
-  ArtifactClassLoaderFactory(CConfiguration cConf,
+  /**
+   * Creates an {@link ArtifactClassLoaderFactory}.
+   */
+  public ArtifactClassLoaderFactory(CConfiguration cConf,
       @Nullable ProgramRuntimeProviderLoader programRuntimeProviderLoader) {
     this.cConf = cConf;
     this.programRuntimeProviderLoader = programRuntimeProviderLoader;

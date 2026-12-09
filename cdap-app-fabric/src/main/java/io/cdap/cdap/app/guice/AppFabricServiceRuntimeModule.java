@@ -109,6 +109,7 @@ import io.cdap.cdap.internal.app.runtime.artifact.DefaultArtifactRepository;
 import io.cdap.cdap.internal.app.runtime.artifact.LocalArtifactRepositoryReader;
 import io.cdap.cdap.internal.app.runtime.artifact.LocalPluginFinder;
 import io.cdap.cdap.internal.app.runtime.artifact.PluginFinder;
+import io.cdap.cdap.internal.app.runtime.artifact.StagedArtifactCleanupService;
 import io.cdap.cdap.internal.app.runtime.schedule.DistributedTimeSchedulerService;
 import io.cdap.cdap.internal.app.runtime.schedule.ExecutorThreadPool;
 import io.cdap.cdap.internal.app.runtime.schedule.LocalScheduleManager;
@@ -463,6 +464,7 @@ public final class AppFabricServiceRuntimeModule extends RuntimeModule {
       bind(WorkflowStateWriter.class).to(BasicWorkflowStateWriter.class);
 
       bind(ArtifactStore.class).in(Scopes.SINGLETON);
+      bind(StagedArtifactCleanupService.class).in(Scopes.SINGLETON);
       bind(ProfileService.class).in(Scopes.SINGLETON);
       bind(FlowControlService.class).in(Scopes.SINGLETON);
       bind(ProgramLifecycleService.class).in(Scopes.SINGLETON);
