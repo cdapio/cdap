@@ -116,6 +116,23 @@ public class MetadataServiceMain extends AbstractServiceMain<EnvironmentOptions>
       List<? super AutoCloseable> closeableResources,
       MasterEnvironment masterEnv, MasterEnvironmentContext masterEnvContext,
       EnvironmentOptions options) {
+    // Add a service just for closing MetadataStorage to release resource. Services stop in the
+    // reverse order, so adding it first closes the storage after the services that use it stopped.
+    // MetadataStorage is binded as Singleton, so ok to get the instance and close it.
+    MetadataStorage metadataStorage = injector.getInstance(MetadataStorage.class);
+    services.add(new AbstractService() {
+
+      @Override
+      protected void doStart() {
+        notifyStarted();
+      }
+
+      @Override
+      protected void doStop() {
+        Closeables.closeQuietly(metadataStorage);
+        notifyStopped();
+      }
+    });
     services.add(injector.getInstance(MetadataService.class));
     services.add(injector.getInstance(MetadataSubscriberService.class));
 
@@ -132,23 +149,6 @@ public class MetadataServiceMain extends AbstractServiceMain<EnvironmentOptions>
     if (zkBinding != null) {
       services.add(zkBinding.getProvider().get());
     }
-
-    // Add a service just for closing MetadataStorage to release resource.
-    // MetadataStorage is binded as Singleton, so ok to get the instance and close it.
-    MetadataStorage metadataStorage = injector.getInstance(MetadataStorage.class);
-    services.add(new AbstractService() {
-
-      @Override
-      protected void doStart() {
-        notifyStarted();
-      }
-
-      @Override
-      protected void doStop() {
-        Closeables.closeQuietly(metadataStorage);
-        notifyStopped();
-      }
-    });
   }
 
   @Nullable

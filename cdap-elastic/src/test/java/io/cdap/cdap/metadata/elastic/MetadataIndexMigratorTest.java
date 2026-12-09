@@ -1013,8 +1013,10 @@ public class MetadataIndexMigratorTest {
     migrator().importIndex();
     Assert.assertEquals("true", cluster.meta.get(Config.MAPPING_REBUILD_REQUIRED).getAsString());
 
-    // Exhausting retries on PUT _mapping fails import
+    // Exhausting retries on PUT _mapping fails import. Clear the record first: setting a value that
+    // the index has already does not update the mapping.
     Files.deleteIfExists(dir.resolve(MetadataIndexMigrator.IMPORT_COMPLETE_FILE));
+    cluster.meta.remove(Config.MAPPING_REBUILD_REQUIRED);
     cluster.failMappingPutCount = Integer.MAX_VALUE;
     MetadataIndexMigrator m = migrator();
     try {
@@ -1043,6 +1045,25 @@ public class MetadataIndexMigratorTest {
     } catch (IOException e) {
       Assert.assertTrue(e.getMessage(), e.getMessage().contains("not acknowledged"));
     }
+  }
+
+  @Test
+  public void testSetRebuildRequiredSkipsUnchangedValue() throws IOException {
+    String mappingPut = "PUT /" + INDEX + "/_mapping";
+    ElasticsearchMetadataStorage.setRebuildRequired(client, INDEX, false);
+    cluster.meta.addProperty(Config.MAPPING_REBUILD_REQUIRED, "true");
+    ElasticsearchMetadataStorage.setRebuildRequired(client, INDEX, true);
+    Assert.assertFalse(cluster.requestLog.toString(), cluster.requestLog.contains(mappingPut));
+  }
+
+  @Test
+  public void testSetRebuildRequiredReplacesFalseValue() throws IOException {
+    // A "false" value means that no rebuild is required, so it must be replaced
+    cluster.meta.addProperty(Config.MAPPING_REBUILD_REQUIRED, "false");
+    ElasticsearchMetadataStorage.setRebuildRequired(client, INDEX, true);
+    Assert.assertTrue(cluster.requestLog.toString(),
+        cluster.requestLog.contains("PUT /" + INDEX + "/_mapping"));
+    Assert.assertEquals("true", cluster.meta.get(Config.MAPPING_REBUILD_REQUIRED).getAsString());
   }
 
   @Test
