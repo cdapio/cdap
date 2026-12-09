@@ -48,7 +48,7 @@ public class SparkStreamingExecutionContext extends AbstractTransformContext imp
 
   public SparkStreamingExecutionContext(JavaSparkExecutionContext sec, JavaSparkContext jsc,
                                         long batchTime, StageSpec stageSpec) {
-    super(new SparkPipelineRuntime(sec, batchTime), stageSpec, NoLookupProvider.INSTANCE);
+    super(new SparkPipelineRuntime(sec, batchTime, stageSpec.getName()), stageSpec, NoLookupProvider.INSTANCE);
     this.sec = sec;
     this.jsc = jsc;
     this.batchTime = batchTime;
@@ -61,7 +61,7 @@ public class SparkStreamingExecutionContext extends AbstractTransformContext imp
 
   @Override
   public Map<String, String> getRuntimeArguments() {
-    return sec.getRuntimeArguments();
+    return getArguments().asMap();
   }
 
   @Override

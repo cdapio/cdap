@@ -39,19 +39,19 @@ import io.cdap.cdap.etl.spark.SparkSubmitterContext;
 import io.cdap.cdap.etl.spark.batch.SparkBatchSinkContext;
 import io.cdap.cdap.etl.spark.batch.SparkBatchSinkFactory;
 import io.cdap.cdap.etl.spark.function.MultiSinkFunction;
-import io.cdap.cdap.etl.spark.plugin.SparkPipelinePluginContext;
+import io.cdap.cdap.etl.spark.streaming.StreamingPreparedArguments;
 import io.cdap.cdap.etl.spark.streaming.StreamingRetrySettings;
-import org.apache.spark.api.java.JavaRDD;
-import org.apache.spark.streaming.Time;
-import org.apache.tephra.TransactionFailureException;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import javax.annotation.Nullable;
+import org.apache.spark.api.java.JavaRDD;
+import org.apache.spark.streaming.Time;
+import org.apache.tephra.TransactionFailureException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Function used to write a batch of data to a batch sink for use with a JavaDStream.
@@ -85,44 +85,30 @@ public class StreamingMultiSinkFunction extends AbstractStreamingSinkFunction<Ja
   @Override
   public void retryableCall(JavaRDD<RecordInfo<Object>> data, Time batchTime) throws Exception {
     long logicalStartTime = batchTime.milliseconds();
-    MacroEvaluator evaluator = new DefaultMacroEvaluator(new BasicArguments(sec),
-                                                         logicalStartTime,
-                                                         sec.getSecureStore(),
-                                                         sec.getServiceDiscoverer(),
-                                                         sec.getNamespace());
-    PluginContext pluginContext = new SparkPipelinePluginContext(sec.getPluginContext(), sec.getMetrics(),
-                                                                 phaseSpec.isStageLoggingEnabled(),
-                                                                 phaseSpec.isProcessTimingEnabled());
     SparkBatchSinkFactory sinkFactory = new SparkBatchSinkFactory();
-    PipelineRuntime pipelineRuntime = new SparkPipelineRuntime(sec, logicalStartTime);
+    PipelineRuntime sharedDriverRuntime = new SparkPipelineRuntime(sec, logicalStartTime, null);
 
-    Map<String, SubmitterLifecycle<?>> stages = createStages(evaluator);
+    Map<String, SubmitterLifecycle<?>> stagePlugins = createStagePlugins(logicalStartTime);
 
-    // call prepareRun() on all the stages in the group
-    // need to call it in an order that guarantees that inputs are called before outputs
-    // this is because plugins can call getArguments().set() in the prepareRun() method,
-    // which downstream stages should be able to read
+    // Call prepareRun() on stages in topological order so arguments set via getArguments().set()
+    // are visible to downstream stages.
     List<String> traversalOrder = new ArrayList(group.size());
     for (String stageName : phaseSpec.getPhase().getDag().getTopologicalOrder()) {
       if (group.contains(stageName)) {
         traversalOrder.add(stageName);
       }
     }
-    for (String stageName : traversalOrder) {
-      SubmitterLifecycle<?> plugin = stages.get(stageName);
-      StageSpec stageSpec = phaseSpec.getPhase().getStage(stageName);
-      try {
-        prepareRun(pipelineRuntime, sinkFactory, stageSpec, plugin);
-      } catch (Exception e) {
-        LOG.error("Error preparing sink {} for the batch for time {}.", stageName, logicalStartTime, e);
-        return;
-      }
+    Map<String, BasicArguments> executorArgsByStage =
+      prepareBatchStages(sharedDriverRuntime, sinkFactory, stagePlugins, traversalOrder);
+    if (executorArgsByStage == null) {
+      return;
     }
 
     // run the actual transforms and sinks in this group
     boolean ranSuccessfully = true;
     try {
-      MultiSinkFunction multiSinkFunction = new MultiSinkFunction(sec, phaseSpec, group, collectors);
+      MultiSinkFunction multiSinkFunction =
+        new MultiSinkFunction(sec, phaseSpec, group, collectors, executorArgsByStage);
       Set<String> outputNames = sinkFactory.writeCombinedRDD(data.flatMapToPair(multiSinkFunction),
                                                              sec, sinkNames);
       sec.execute(new TxRunnable() {
@@ -143,10 +129,10 @@ public class StreamingMultiSinkFunction extends AbstractStreamingSinkFunction<Ja
     } finally {
       // run onRunFinish() for each sink
       for (String stageName : traversalOrder) {
-        SubmitterLifecycle<?> plugin = stages.get(stageName);
+        SubmitterLifecycle<?> plugin = stagePlugins.get(stageName);
         StageSpec stageSpec = phaseSpec.getPhase().getStage(stageName);
         try {
-          onRunFinish(pipelineRuntime, sinkFactory, stageSpec, plugin, ranSuccessfully);
+          onRunFinish(sharedDriverRuntime, sinkFactory, stageSpec, plugin, ranSuccessfully);
         } catch (Exception e) {
           LOG.warn("Unable to execute onRunFinish for sink {}", stageName, e);
         }
@@ -154,19 +140,61 @@ public class StreamingMultiSinkFunction extends AbstractStreamingSinkFunction<Ja
     }
   }
 
+  /**
+   * Runs {@code prepareRun()} for each stage against {@code sharedDriverRuntime} so downstream stages
+   * can read upstream arguments, while returning isolated executor arguments for each stage.
+   * Each stage's executor arguments layer that stage's startup {@code prepareRun()} arguments and
+   * its current micro-batch {@code set()} writes on top of the pipeline's runtime arguments.
+   */
+  @Nullable
+  Map<String, BasicArguments> prepareBatchStages(PipelineRuntime sharedDriverRuntime,
+                                                 SparkBatchSinkFactory sinkFactory,
+                                                 Map<String, SubmitterLifecycle<?>> stagePlugins,
+                                                 List<String> traversalOrder) {
+    Map<String, BasicArguments> executorArgsByStage = new HashMap<>(group.size());
+    for (String stageName : traversalOrder) {
+      SubmitterLifecycle<?> plugin = stagePlugins.get(stageName);
+      StageSpec stageSpec = phaseSpec.getPhase().getStage(stageName);
+      // Capture set() via a fresh BasicArguments per stage so even same-value rewrites are recorded.
+      BasicArguments stagePrepareArgs = new BasicArguments(sharedDriverRuntime.getArguments().asMap());
+      try {
+        prepareRun(sharedDriverRuntime.withArguments(stagePrepareArgs), sinkFactory, stageSpec, plugin);
+      } catch (Exception e) {
+        LOG.error("Error preparing sink {} for the batch for time {}.", stageName,
+                  sharedDriverRuntime.getLogicalStartTime(), e);
+        return null;
+      }
+      Map<String, String> writtenByStage = stagePrepareArgs.getAddedArguments();
+      writtenByStage.forEach(sharedDriverRuntime.getArguments()::set);
+
+      BasicArguments executorArgs =
+        new BasicArguments(StreamingPreparedArguments.mergeWithRuntimeArgs(sec, stageName));
+      writtenByStage.forEach(executorArgs::set);
+      executorArgsByStage.put(stageName, executorArgs);
+    }
+    return executorArgsByStage;
+  }
+
   @Override
   protected Set<String> getSinkNames() {
     return sinkNames;
   }
 
-  private Map<String, SubmitterLifecycle<?>> createStages(MacroEvaluator evaluator) throws InstantiationException {
+  private Map<String, SubmitterLifecycle<?>> createStagePlugins(long logicalStartTime)
+      throws InstantiationException {
     PluginContext pluginContext = sec.getPluginContext();
-    Map<String, SubmitterLifecycle<?>> stages = new HashMap<>();
+    Map<String, SubmitterLifecycle<?>> stagePlugins = new HashMap<>();
     for (String stageName : group) {
+      MacroEvaluator evaluator = new DefaultMacroEvaluator(
+        new BasicArguments(StreamingPreparedArguments.mergeWithRuntimeArgs(sec, stageName)),
+        logicalStartTime,
+        sec.getSecureStore(),
+        sec.getServiceDiscoverer(),
+        sec.getNamespace());
       SubmitterLifecycle<?> plugin = pluginContext.newPluginInstance(stageName, evaluator);
-      stages.put(stageName, plugin);
+      stagePlugins.put(stageName, plugin);
     }
-    return stages;
+    return stagePlugins;
   }
 
   private void prepareRun(PipelineRuntime pipelineRuntime, SparkBatchSinkFactory sinkFactory, StageSpec stageSpec,

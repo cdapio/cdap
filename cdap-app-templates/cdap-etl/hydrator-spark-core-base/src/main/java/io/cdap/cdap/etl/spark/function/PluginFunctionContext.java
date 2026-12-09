@@ -34,16 +34,19 @@ import io.cdap.cdap.etl.common.Constants;
 import io.cdap.cdap.etl.common.DefaultAutoJoinerContext;
 import io.cdap.cdap.etl.common.DefaultMacroEvaluator;
 import io.cdap.cdap.etl.common.DefaultStageMetrics;
+import io.cdap.cdap.etl.common.Destroyables;
 import io.cdap.cdap.etl.common.PipelineRuntime;
 import io.cdap.cdap.etl.common.StageStatisticsCollector;
 import io.cdap.cdap.etl.common.plugin.PipelinePluginContext;
 import io.cdap.cdap.etl.proto.v2.spec.StageSpec;
 import io.cdap.cdap.etl.spark.batch.SparkBatchRuntimeContext;
 import io.cdap.cdap.etl.spark.plugin.SparkPipelinePluginContext;
+import io.cdap.cdap.etl.spark.streaming.StreamingPreparedArguments;
 import io.cdap.cdap.etl.validation.LoggingFailureCollector;
 
 import java.io.Serializable;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * Serializable collection of objects that can be used in Spark closures to instantiate plugins.
@@ -65,7 +68,8 @@ public class PluginFunctionContext implements Serializable {
   private transient PipelinePluginContext pipelinePluginContext;
 
   public PluginFunctionContext(StageSpec stageSpec, JavaSparkExecutionContext sec, StageStatisticsCollector collector) {
-    this(stageSpec, sec, new BasicArguments(sec).asMap(), sec.getLogicalStartTime(), collector);
+    this(stageSpec, sec, StreamingPreparedArguments.mergeWithRuntimeArgs(sec, stageSpec.getName()),
+         sec.getLogicalStartTime(), collector);
   }
 
   // used in spark streaming, where each batch has a different batch time, and prepareRun is run per batch
@@ -75,7 +79,7 @@ public class PluginFunctionContext implements Serializable {
     this.pipelineName = sec.getApplicationSpecification().getName();
     this.stageSpec = stageSpec;
     this.logicalStartTime = logicalStartTime;
-    this.arguments = new BasicArguments(sec);
+    this.arguments = new BasicArguments(arguments);
     this.pluginContext = sec.getPluginContext();
     this.serviceDiscoverer = sec.getServiceDiscoverer();
     this.metrics = sec.getMetrics();
@@ -102,11 +106,22 @@ public class PluginFunctionContext implements Serializable {
 
   public <CTX, T extends StageLifecycle<? super CTX>> T createAndInitializePlugin(CTX context, FunctionCache cache)
     throws Exception {
-    return cache.getValue(() -> {
-      T plugin = createPlugin();
-      plugin.initialize(context);
-      return plugin;
-    });
+    CachedPlugin<T> holder = cache.getValue(CachedPlugin::new);
+    Map<String, String> currentArgs = arguments.asMap();
+    if (holder.plugin != null && holder.logicalStartTime == logicalStartTime
+      && Objects.equals(holder.arguments, currentArgs)) {
+      return holder.plugin;
+    }
+    if (holder.plugin != null) {
+      Destroyables.destroyQuietly(holder.plugin);
+      holder.plugin = null;
+    }
+    T plugin = createPlugin();
+    plugin.initialize(context);
+    holder.logicalStartTime = logicalStartTime;
+    holder.arguments = currentArgs;
+    holder.plugin = plugin;
+    return plugin;
   }
 
   public <T extends StageLifecycle<? super SparkBatchRuntimeContext>> T createAndInitializePlugin(FunctionCache cache)
@@ -156,5 +171,11 @@ public class PluginFunctionContext implements Serializable {
                                                              stageSpec.isProcessTimingEnabled());
     }
     return pipelinePluginContext;
+  }
+
+  private static final class CachedPlugin<T> {
+    private long logicalStartTime;
+    private Map<String, String> arguments;
+    private T plugin;
   }
 }

@@ -23,7 +23,6 @@ import io.cdap.cdap.api.plugin.PluginContext;
 import io.cdap.cdap.api.spark.JavaSparkExecutionContext;
 import io.cdap.cdap.etl.api.batch.BatchSink;
 import io.cdap.cdap.etl.api.lineage.AccessType;
-import io.cdap.cdap.etl.common.BasicArguments;
 import io.cdap.cdap.etl.common.DefaultMacroEvaluator;
 import io.cdap.cdap.etl.common.ExternalDatasets;
 import io.cdap.cdap.etl.common.NoopStageStatisticsCollector;
@@ -76,7 +75,9 @@ public class StreamingBatchSinkFunction<T> extends AbstractStreamingSinkFunction
   public void retryableCall(JavaRDD<T> data, Time batchTime) throws Exception {
 
     final long logicalStartTime = batchTime.milliseconds();
-    MacroEvaluator evaluator = new DefaultMacroEvaluator(new BasicArguments(sec),
+    final String stageName = stageSpec.getName();
+    final PipelineRuntime pipelineRuntime = new SparkPipelineRuntime(sec, logicalStartTime, stageName);
+    MacroEvaluator evaluator = new DefaultMacroEvaluator(pipelineRuntime.getArguments(),
                                                          logicalStartTime,
                                                          sec.getSecureStore(),
                                                          sec.getServiceDiscoverer(),
@@ -85,9 +86,7 @@ public class StreamingBatchSinkFunction<T> extends AbstractStreamingSinkFunction
                                                                  stageSpec.isStageLoggingEnabled(),
                                                                  stageSpec.isProcessTimingEnabled());
     final SparkBatchSinkFactory sinkFactory = new SparkBatchSinkFactory();
-    final String stageName = stageSpec.getName();
     final BatchSink<Object, Object, Object> batchSink = pluginContext.newPluginInstance(stageName, evaluator);
-    final PipelineRuntime pipelineRuntime = new SparkPipelineRuntime(sec, logicalStartTime);
     boolean isPrepared = false;
     boolean isDone = false;
 

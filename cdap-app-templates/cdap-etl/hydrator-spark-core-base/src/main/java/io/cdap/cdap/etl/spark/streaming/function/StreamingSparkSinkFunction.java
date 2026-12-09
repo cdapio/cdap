@@ -24,7 +24,6 @@ import io.cdap.cdap.api.spark.JavaSparkExecutionContext;
 import io.cdap.cdap.etl.api.batch.SparkExecutionPluginContext;
 import io.cdap.cdap.etl.api.batch.SparkPluginContext;
 import io.cdap.cdap.etl.api.batch.SparkSink;
-import io.cdap.cdap.etl.common.BasicArguments;
 import io.cdap.cdap.etl.common.DefaultMacroEvaluator;
 import io.cdap.cdap.etl.common.PipelineRuntime;
 import io.cdap.cdap.etl.proto.v2.spec.StageSpec;
@@ -72,7 +71,9 @@ public class StreamingSparkSinkFunction<T> extends AbstractStreamingSinkFunction
     }
 
     final long logicalStartTime = batchTime.milliseconds();
-    MacroEvaluator evaluator = new DefaultMacroEvaluator(new BasicArguments(sec),
+    final String stageName = stageSpec.getName();
+    final PipelineRuntime pipelineRuntime = new SparkPipelineRuntime(sec, logicalStartTime, stageName);
+    MacroEvaluator evaluator = new DefaultMacroEvaluator(pipelineRuntime.getArguments(),
                                                          logicalStartTime,
                                                          sec.getSecureStore(),
                                                          sec.getServiceDiscoverer(),
@@ -81,9 +82,7 @@ public class StreamingSparkSinkFunction<T> extends AbstractStreamingSinkFunction
     final PluginContext pluginContext = new SparkPipelinePluginContext(sec.getPluginContext(), sec.getMetrics(),
                                                                        stageSpec.isStageLoggingEnabled(),
                                                                        stageSpec.isProcessTimingEnabled());
-    final PipelineRuntime pipelineRuntime = new SparkPipelineRuntime(sec, batchTime.milliseconds());
 
-    final String stageName = stageSpec.getName();
     final SparkSink<T> sparkSink = pluginContext.newPluginInstance(stageName, evaluator);
     boolean isPrepared = false;
     boolean isDone = false;
