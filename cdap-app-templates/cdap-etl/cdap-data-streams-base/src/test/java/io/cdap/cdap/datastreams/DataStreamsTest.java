@@ -32,10 +32,13 @@ import io.cdap.cdap.api.messaging.MessageFetcher;
 import io.cdap.cdap.api.messaging.TopicNotFoundException;
 import io.cdap.cdap.common.app.RunIds;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.utils.DirUtils;
 import io.cdap.cdap.common.utils.Tasks;
 import io.cdap.cdap.data2.metadata.lineage.AccessType;
 import io.cdap.cdap.data2.metadata.lineage.Lineage;
 import io.cdap.cdap.data2.metadata.lineage.Relation;
+import io.cdap.cdap.datastreams.plugin.PrepareRunArgSink;
+import io.cdap.cdap.datastreams.plugin.PrepareRunArgTransform;
 import io.cdap.cdap.etl.api.Alert;
 import io.cdap.cdap.etl.mock.alert.NullAlertTransform;
 import io.cdap.cdap.etl.mock.alert.TMSAlertPublisher;
@@ -80,6 +83,8 @@ import io.cdap.cdap.test.MetricsManager;
 import io.cdap.cdap.test.SparkManager;
 import io.cdap.cdap.test.TestConfiguration;
 import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -119,6 +124,8 @@ public class DataStreamsTest extends HydratorTestBase {
     }
 
     setupStreamingArtifacts(APP_ARTIFACT_ID, DataStreamsApp.class);
+    addPluginArtifact(NamespaceId.DEFAULT.artifact("prep-arg-plugin", "1.0.0"), APP_ARTIFACT_ID,
+                      PrepareRunArgTransform.class, PrepareRunArgSink.class);
     checkpointDir = "file://" + TMP_FOLDER.getRoot().toPath().toString();
   }
 
@@ -1799,5 +1806,283 @@ public class DataStreamsTest extends HydratorTestBase {
         sparkManager.waitForStopped(10, TimeUnit.SECONDS);
       }
     }
+  }
+
+  @Test
+  public void testNonConsolidatedPrepareRunArgsOverrideUserSpoof() throws Exception {
+    // Assign
+    Schema inputSchema = Schema.recordOf("input", Schema.Field.of("id", Schema.of(Schema.Type.STRING)));
+    File configFile = writeTempConfig("trusted-v1");
+    File outputDir = new File(TMP_FOLDER.newFolder(), "NonConsolidatedPrepArgApp-out");
+    List<StructuredRecord> input = Collections.singletonList(
+      StructuredRecord.builder(inputSchema).set("id", "rec-1").build());
+    DataStreamsConfig config = buildPreparedTransformConfig(
+      MockSource.getPlugin(inputSchema, input), configFile, outputDir, null, null);
+    Map<String, String> runArgs = ImmutableMap.of(
+      PrepareRunArgTransform.ARG_KEY, "spoofed-by-user",
+      io.cdap.cdap.etl.common.Constants.CONSOLIDATE_STAGES, "false");
+    Set<StructuredRecord> expected = expectedConfigRecordSet(PrepareRunArgTransform.getOutputSchema(), "trusted-v1");
+
+    // Act
+    Set<StructuredRecord> actual = runSinglePhaseAndCollect(
+      "NonConsolidatedPrepArgApp", config, runArgs, outputDir, PrepareRunArgTransform.getOutputSchema());
+
+    // Assert
+    Assert.assertEquals(expected, actual);
+  }
+
+  @Test
+  public void testCheckpointedRestartRefreshesPreparedArgs() throws Exception {
+    // Assign
+    Schema inputSchema = Schema.recordOf("input", Schema.Field.of("id", Schema.of(Schema.Type.STRING)));
+    File configFile1 = writeTempConfig("trusted-v1");
+    File configFile2 = writeTempConfig("trusted-2-v1");
+    File outputDir1 = new File(TMP_FOLDER.newFolder(), "CheckpointedPrepArgApp-out1");
+    File outputDir2 = new File(TMP_FOLDER.newFolder(), "CheckpointedPrepArgApp-out2");
+    List<StructuredRecord> input = Collections.singletonList(
+      StructuredRecord.builder(inputSchema).set("id", "rec-1").build());
+    String appName = "CheckpointedPrepArgApp";
+    DataStreamsConfig config = buildPreparedTransformConfig(
+      MockSource.getPlugin(inputSchema, input), configFile1, outputDir1, configFile2, outputDir2);
+    ApplicationManager appManager = deployApplication(
+      NamespaceId.DEFAULT.app(appName), new AppRequest<>(APP_ARTIFACT, config));
+    SparkManager sparkManager = appManager.getSparkManager(DataStreamsSparkLauncher.NAME);
+    Map<String, String> run1Args = ImmutableMap.of(
+      PrepareRunArgTransform.ARG_KEY, "spoofed-by-user",
+      io.cdap.cdap.etl.common.Constants.CONSOLIDATE_STAGES, "true");
+    Map<String, String> run2Args = ImmutableMap.of(
+      PrepareRunArgTransform.ARG_KEY, "spoofed-after-restart",
+      io.cdap.cdap.etl.common.Constants.CONSOLIDATE_STAGES, "true");
+
+    // Act
+    List<Set<StructuredRecord>> run1Outputs;
+    boolean hadCheckpoints;
+    List<Set<StructuredRecord>> run2Outputs;
+    try {
+      run1Outputs = runAndCollectOutputs(
+        sparkManager, run1Args, true, outputDir1, outputDir2, PrepareRunArgTransform.getOutputSchema());
+      hadCheckpoints = hasCheckpointFiles(new File(TMP_FOLDER.getRoot(), appName));
+      DirUtils.deleteDirectoryContents(outputDir1);
+      DirUtils.deleteDirectoryContents(outputDir2);
+      Files.write(configFile1.toPath(), "trusted-v2-after-restart".getBytes(StandardCharsets.UTF_8));
+      Files.write(configFile2.toPath(), "trusted-2-v2-after-restart".getBytes(StandardCharsets.UTF_8));
+      run2Outputs = runAndCollectOutputs(
+        sparkManager, run2Args, false, outputDir1, outputDir2, PrepareRunArgTransform.getOutputSchema());
+    } finally {
+      if (sparkManager.isRunning()) {
+        sparkManager.stop();
+        sparkManager.waitForStopped(1, TimeUnit.MINUTES);
+      }
+    }
+
+    // Assert
+    Schema outSchema = PrepareRunArgTransform.getOutputSchema();
+    Assert.assertTrue("Expected Spark checkpoint files before restart", hadCheckpoints);
+    Assert.assertEquals(expectedConfigRecordSet(outSchema, "trusted-v1"), run1Outputs.get(0));
+    Assert.assertEquals(expectedConfigRecordSet(outSchema, "trusted-2-v1"), run1Outputs.get(1));
+    Assert.assertEquals(expectedConfigRecordSet(outSchema, "trusted-v2-after-restart"), run2Outputs.get(0));
+    Assert.assertEquals(expectedConfigRecordSet(outSchema, "trusted-2-v2-after-restart"), run2Outputs.get(1));
+  }
+
+  @Test
+  public void testStateStorePrepareRunArgsOverrideUserSpoof() throws Exception {
+    // Assign
+    Schema inputSchema = Schema.recordOf("input", Schema.Field.of("id", Schema.of(Schema.Type.STRING)));
+    File configFile1 = writeTempConfig("trusted-state-1");
+    File configFile2 = writeTempConfig("trusted-state-2");
+    File outputDir1 = new File(TMP_FOLDER.newFolder(), "StateStorePrepArgApp-out1");
+    File outputDir2 = new File(TMP_FOLDER.newFolder(), "StateStorePrepArgApp-out2");
+    List<StructuredRecord> input = Collections.singletonList(
+      StructuredRecord.builder(inputSchema).set("id", "rec-1").build());
+    DataStreamsConfig config = buildPreparedTransformConfig(
+      MockStreamingEventSource.getPlugin(inputSchema, input), configFile1, outputDir1, configFile2, outputDir2);
+    Map<String, String> runArgs = ImmutableMap.of(
+      PrepareRunArgTransform.ARG_KEY, "spoofed-by-user",
+      io.cdap.cdap.etl.common.Constants.CONSOLIDATE_STAGES, "true");
+
+    // Act
+    List<Set<StructuredRecord>> outputs = runConsolidatedAndCollect(
+      "StateStorePrepArgApp", config, runArgs, outputDir1, outputDir2, PrepareRunArgTransform.getOutputSchema());
+
+    // Assert
+    Schema outSchema = PrepareRunArgTransform.getOutputSchema();
+    Assert.assertEquals(expectedConfigRecordSet(outSchema, "trusted-state-1"), outputs.get(0));
+    Assert.assertEquals(expectedConfigRecordSet(outSchema, "trusted-state-2"), outputs.get(1));
+  }
+
+  @Test
+  public void testSinkPrepareRunArgsOverrideUserSpoof() throws Exception {
+    // Assign
+    Schema inputSchema = Schema.recordOf("input", Schema.Field.of("id", Schema.of(Schema.Type.STRING)));
+    File configFile = writeTempConfig("trusted-sink-v1");
+    File outputDir = new File(TMP_FOLDER.newFolder(), "SinkPrepArgApp-out");
+    List<StructuredRecord> input = Collections.singletonList(
+      StructuredRecord.builder(inputSchema).set("id", "rec-1").build());
+    DataStreamsConfig config = DataStreamsConfig.builder()
+      .addStage(new ETLStage("source", MockSource.getPlugin(inputSchema, input)))
+      .addStage(new ETLStage("transform", IdentityTransform.getPlugin()))
+      .addStage(new ETLStage("sink", PrepareRunArgSink.getPlugin("s1", outputDir.getAbsolutePath(),
+                                                                configFile.getAbsolutePath())))
+      .addConnection("source", "transform")
+      .addConnection("transform", "sink")
+      .setCheckpointDir(checkpointDir)
+      .setBatchInterval("1s")
+      .build();
+    Map<String, String> runArgs = ImmutableMap.of(
+      PrepareRunArgSink.ARG_KEY, "spoofed-by-user",
+      io.cdap.cdap.etl.common.Constants.CONSOLIDATE_STAGES, "false");
+    Set<StructuredRecord> expected = expectedConfigRecordSet(PrepareRunArgSink.getOutputSchema(), "trusted-sink-v1");
+
+    // Act
+    Set<StructuredRecord> actual = runSinglePhaseAndCollect(
+      "SinkPrepArgApp", config, runArgs, outputDir, PrepareRunArgSink.getOutputSchema());
+
+    // Assert
+    Assert.assertEquals(expected, actual);
+  }
+
+  @Test
+  public void testPrepareRunFailureFailsPipelineStartup() throws Exception {
+    // Assign
+    Schema inputSchema = Schema.recordOf("input", Schema.Field.of("id", Schema.of(Schema.Type.STRING)));
+    File configFile = writeTempConfig(PrepareRunArgTransform.FAIL_MARKER);
+    File outputDir = new File(TMP_FOLDER.newFolder(), "fail-output");
+    List<StructuredRecord> input = Collections.singletonList(
+      StructuredRecord.builder(inputSchema).set("id", "1").build());
+    DataStreamsConfig config = buildPreparedTransformConfig(
+      MockSource.getPlugin(inputSchema, input), configFile, outputDir, null, null);
+    ApplicationManager appManager = deployApplication(
+      NamespaceId.DEFAULT.app("FailClosedPrepArgApp"), new AppRequest<>(APP_ARTIFACT, config));
+    SparkManager sparkManager = appManager.getSparkManager(DataStreamsSparkLauncher.NAME);
+    // Even with a spoofed user runtime argument, startup prepareRun() failure must fail closed.
+    Map<String, String> spoofedArgs = ImmutableMap.of(
+      PrepareRunArgTransform.ARG_KEY, "spoofed-by-user",
+      io.cdap.cdap.etl.common.Constants.CONSOLIDATE_STAGES, "false");
+
+    // Act
+    List<StructuredRecord> actualOutput;
+    try {
+      sparkManager.start(spoofedArgs);
+      sparkManager.waitForRun(ProgramRunStatus.FAILED, 2, TimeUnit.MINUTES);
+      actualOutput = MockExternalSink.readOutput(outputDir.getAbsolutePath(), PrepareRunArgTransform.getOutputSchema());
+    } finally {
+      if (sparkManager.isRunning()) {
+        sparkManager.stop();
+        sparkManager.waitForStopped(1, TimeUnit.MINUTES);
+      }
+    }
+
+    // Assert
+    Assert.assertTrue(actualOutput.isEmpty());
+  }
+
+  private static Set<StructuredRecord> expectedConfigRecordSet(Schema schema, String configValue) {
+    return Collections.singleton(
+      StructuredRecord.builder(schema)
+        .set("id", "rec-1")
+        .set("config", configValue)
+        .build());
+  }
+
+  private File writeTempConfig(String value) throws Exception {
+    File file = TMP_FOLDER.newFile();
+    Files.write(file.toPath(), value.getBytes(StandardCharsets.UTF_8));
+    return file;
+  }
+
+  private DataStreamsConfig buildPreparedTransformConfig(io.cdap.cdap.etl.proto.v2.ETLPlugin sourcePlugin,
+                                                         File configFile1, File outputDir1,
+                                                         File configFile2, File outputDir2) {
+    DataStreamsConfig.Builder builder = DataStreamsConfig.builder()
+      .addStage(new ETLStage("source", sourcePlugin))
+      .addStage(new ETLStage("transform", PrepareRunArgTransform.getPlugin(configFile1.getAbsolutePath())))
+      .addStage(new ETLStage("sink", MockExternalSink.getPlugin(UUID.randomUUID().toString(), "s1",
+                                                                outputDir1.getAbsolutePath())))
+      .addConnection("source", "transform")
+      .addConnection("transform", "sink")
+      .setCheckpointDir(checkpointDir)
+      .setBatchInterval("1s");
+    if (configFile2 != null && outputDir2 != null) {
+      // CombinerDag requires >=2 combinable sink branches from a common ancestor to consolidate
+      // transforms and sinks into StreamingMultiSinkFunction / MultiSinkFunction.
+      builder
+        .addStage(new ETLStage("transform2", PrepareRunArgTransform.getPlugin(configFile2.getAbsolutePath())))
+        .addStage(new ETLStage("sink2", MockExternalSink.getPlugin(UUID.randomUUID().toString(), "s2",
+                                                                   outputDir2.getAbsolutePath())))
+        .addConnection("source", "transform2")
+        .addConnection("transform2", "sink2");
+    }
+    return builder.build();
+  }
+
+  private Set<StructuredRecord> runSinglePhaseAndCollect(String appName, DataStreamsConfig config,
+                                                         Map<String, String> runArgs, File outputDir,
+                                                         Schema outputSchema) throws Exception {
+    return runConsolidatedAndCollect(appName, config, runArgs, outputDir, null, outputSchema).get(0);
+  }
+
+  private List<Set<StructuredRecord>> runConsolidatedAndCollect(String appName, DataStreamsConfig config,
+                                                                Map<String, String> runArgs, File outputDir1,
+                                                                File outputDir2, Schema outputSchema) throws Exception {
+    ApplicationManager appManager = deployApplication(
+      NamespaceId.DEFAULT.app(appName), new AppRequest<>(APP_ARTIFACT, config));
+    SparkManager sparkManager = appManager.getSparkManager(DataStreamsSparkLauncher.NAME);
+    try {
+      return runAndCollectOutputs(sparkManager, runArgs, true, outputDir1, outputDir2, outputSchema);
+    } finally {
+      if (sparkManager.isRunning()) {
+        sparkManager.stop();
+        sparkManager.waitForStopped(1, TimeUnit.MINUTES);
+      }
+    }
+  }
+
+  private static List<Set<StructuredRecord>> runAndCollectOutputs(SparkManager sparkManager,
+                                                                  Map<String, String> runArgs,
+                                                                  boolean waitForGoodRun, File outputDir1,
+                                                                  File outputDir2, Schema outputSchema)
+    throws Exception {
+    if (waitForGoodRun) {
+      sparkManager.startAndWaitForGoodRun(runArgs, ProgramRunStatus.RUNNING, 2, TimeUnit.MINUTES);
+    } else {
+      sparkManager.startAndWaitForRun(runArgs, ProgramRunStatus.RUNNING, 2, TimeUnit.MINUTES);
+    }
+    waitForNonEmptyOutput(outputDir1, outputDir2, outputSchema);
+    List<Set<StructuredRecord>> outputs = new ArrayList<>();
+    outputs.add(new HashSet<>(MockExternalSink.readOutput(outputDir1.getAbsolutePath(), outputSchema)));
+    if (outputDir2 != null) {
+      outputs.add(new HashSet<>(MockExternalSink.readOutput(outputDir2.getAbsolutePath(), outputSchema)));
+    }
+    sparkManager.stop();
+    sparkManager.waitForStopped(1, TimeUnit.MINUTES);
+    return outputs;
+  }
+
+  private static void waitForNonEmptyOutput(File outputDir1, File outputDir2, Schema schema) throws Exception {
+    Tasks.waitFor(true, () -> {
+      if (MockExternalSink.readOutput(outputDir1.getAbsolutePath(), schema).isEmpty()) {
+        return false;
+      }
+      if (outputDir2 != null && MockExternalSink.readOutput(outputDir2.getAbsolutePath(), schema).isEmpty()) {
+        return false;
+      }
+      return true;
+    }, 2, TimeUnit.MINUTES);
+  }
+
+  private static boolean hasCheckpointFiles(File dir) {
+    File[] children = dir.listFiles();
+    if (children == null) {
+      return false;
+    }
+    for (File child : children) {
+      if (child.isFile() && child.getName().startsWith("checkpoint-")) {
+        return true;
+      }
+      if (child.isDirectory() && hasCheckpointFiles(child)) {
+        return true;
+      }
+    }
+    return false;
   }
 }

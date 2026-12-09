@@ -48,8 +48,9 @@ import io.cdap.cdap.etl.common.PipelinePhase;
 import io.cdap.cdap.etl.common.PipelineRuntime;
 import io.cdap.cdap.etl.common.plugin.PipelinePluginContext;
 import io.cdap.cdap.etl.proto.v2.spec.StageSpec;
-import io.cdap.cdap.etl.spark.SparkPipelineRuntime;
 import io.cdap.cdap.etl.spark.streaming.SparkStreamingPreparer;
+import io.cdap.cdap.etl.spark.streaming.StagingArguments;
+import io.cdap.cdap.etl.spark.streaming.StreamingPreparedArguments;
 import io.cdap.cdap.features.Feature;
 import io.cdap.cdap.internal.io.SchemaTypeAdapter;
 import org.apache.hadoop.conf.Configuration;
@@ -180,70 +181,74 @@ public class SparkStreamingPipelineDriver implements JavaSparkMain {
       }
     }
 
-    JavaStreamingContext jssc = run(pipelineSpec, pipelinePhase, sec, checkpointDir, context);
-    jssc.start();
-
     boolean stopped = false;
     try {
+      JavaStreamingContext jssc = run(pipelineSpec, pipelinePhase, sec, checkpointDir, context);
+      jssc.start();
+
       // most programs will just keep running forever.
       // however, when CDAP stops the program, we get an interrupted exception.
       // at that point, we need to call stop on jssc, otherwise the program will hang and never stop.
-      stopped = jssc.awaitTerminationOrTimeout(Long.MAX_VALUE);
-    } catch (InterruptedException e) {
-      // Catch the interrupted exception to clear the interrupted flag on the thread.
-      // Interrupt is issued to break the await so that we can shutdown the program gracefully.
-    } finally {
-      if (!stopped) {
-        long terminationTimeout = 0L;
-        try {
-          long terminationTime = sec.getTerminationTime();
+      try {
+        stopped = jssc.awaitTerminationOrTimeout(Long.MAX_VALUE);
+      } catch (InterruptedException e) {
+        // Catch the interrupted exception to clear the interrupted flag on the thread.
+        // Interrupt is issued to break the await so that we can shutdown the program gracefully.
+      } finally {
+        if (!stopped) {
+          long terminationTimeout = 0L;
+          try {
+            long terminationTime = sec.getTerminationTime();
 
-          // By default, Spark set graceful stop timeout to be 10 * batch_interval.
-          // However, time required for graceful shutdown should be closer to a batch_interval plus overhead,
-          // assuming unprocessed data can be processed in an interval.
-          terminationTimeout = terminationTime - System.currentTimeMillis() - GRACEFUL_SHUTDOWN_OVERHEAD;
-          if (terminationTimeout >= pipelineSpec.getBatchIntervalMillis()) {
-            LOG.debug("Setting spark stop timeout to {} ms", terminationTimeout);
-            jssc.ssc().conf().set(SPARK_GRACEFUL_STOP_TIMEOUT, terminationTimeout + "ms");
-          } else {
-            // Skip graceful shutdown as there won't be enough time
-            terminationTimeout = 0L;
+            // By default, Spark set graceful stop timeout to be 10 * batch_interval.
+            // However, time required for graceful shutdown should be closer to a batch_interval plus overhead,
+            // assuming unprocessed data can be processed in an interval.
+            terminationTimeout = terminationTime - System.currentTimeMillis() - GRACEFUL_SHUTDOWN_OVERHEAD;
+            if (terminationTimeout >= pipelineSpec.getBatchIntervalMillis()) {
+              LOG.debug("Setting spark stop timeout to {} ms", terminationTimeout);
+              jssc.ssc().conf().set(SPARK_GRACEFUL_STOP_TIMEOUT, terminationTimeout + "ms");
+            } else {
+              // Skip graceful shutdown as there won't be enough time
+              terminationTimeout = 0L;
+            }
+
+          } catch (IllegalStateException e) {
+            // This shouldn't happen, but catch it in case there is future bug introduced.
+            LOG.warn("Unexpected exception due to termination timeout is unavailable", e);
           }
 
-        } catch (IllegalStateException e) {
-          // This shouldn't happen, but catch it in case there is future bug introduced.
-          LOG.warn("Unexpected exception due to termination timeout is unavailable", e);
-        }
+          if (terminationTimeout <= 0 || !pipelineSpec.isStopGracefully()) {
+            LOG.info("Terminate the streaming job immediately due to {}.",
+                     pipelineSpec.isStopGracefully() ? "not enough time till termination" : "configuration");
+            jssc.stop(true, false);
+          } else {
+            jssc.stop(true, true);
 
-        if (terminationTimeout <= 0 || !pipelineSpec.isStopGracefully()) {
-          LOG.info("Terminate the streaming job immediately due to {}.",
-                   pipelineSpec.isStopGracefully() ? "not enough time till termination" : "configuration");
-          jssc.stop(true, false);
-        } else {
-          jssc.stop(true, true);
-
-          // After stopping the streaming context, checks if all received data has been processed.
-          if (pipelineSpec.getStateSpec().getMode() == DataStreamsStateSpec.Mode.SPARK_CHECKPOINTING
-            && checkpointDir != null) {
-            if (areAllBlocksProcessed(jssc, pipelineSpec, checkpointDir)) {
-              LOG.info("All receiver blocks are processed in the checkpoint directory {}", checkpointDir);
-              try {
-                // If yes, we can clearup the checkpoint directory.
-                if (Feature.STREAMING_PIPELINE_CHECKPOINT_DELETION.isEnabled(sec)) {
-                  LOG.info("Deleting checkpoint directory {}", checkpointDir);
-                  FileSystem fs = FileSystem.get(jssc.sparkContext().hadoopConfiguration());
-                  fs.delete(new Path(checkpointDir), true);
-                  LOG.info("Checkpoint directory {} deleted", checkpointDir);
+            // After stopping the streaming context, checks if all received data has been processed.
+            if (pipelineSpec.getStateSpec().getMode() == DataStreamsStateSpec.Mode.SPARK_CHECKPOINTING
+              && checkpointDir != null) {
+              if (areAllBlocksProcessed(jssc, pipelineSpec, checkpointDir)) {
+                LOG.info("All receiver blocks are processed in the checkpoint directory {}", checkpointDir);
+                try {
+                  // If yes, we can clearup the checkpoint directory.
+                  if (Feature.STREAMING_PIPELINE_CHECKPOINT_DELETION.isEnabled(sec)) {
+                    LOG.info("Deleting checkpoint directory {}", checkpointDir);
+                    FileSystem fs = FileSystem.get(jssc.sparkContext().hadoopConfiguration());
+                    fs.delete(new Path(checkpointDir), true);
+                    LOG.info("Checkpoint directory {} deleted", checkpointDir);
+                  }
+                } catch (Exception e) {
+                  LOG.warn("Failed to delete checkpoint directory {}", checkpointDir, e);
                 }
-              } catch (Exception e) {
-                LOG.warn("Failed to delete checkpoint directory {}", checkpointDir, e);
+              } else {
+                LOG.info("There are unprocessed recevier records in the checkpoint directory {}", checkpointDir);
               }
-            } else {
-              LOG.info("There are unprocessed recevier records in the checkpoint directory {}", checkpointDir);
             }
           }
         }
       }
+    } finally {
+      StreamingPreparedArguments.remove(sec.getRunId());
     }
   }
 
@@ -256,14 +261,24 @@ public class SparkStreamingPipelineDriver implements JavaSparkMain {
     PipelinePluginContext pluginContext = new PipelinePluginContext(sec.getPluginContext(), sec.getMetrics(),
                                                                     pipelineSpec.isStageLoggingEnabled(),
                                                                     pipelineSpec.isProcessTimingEnabled());
-    PipelineRuntime pipelineRuntime = new SparkPipelineRuntime(sec);
+    StagingArguments stagingArguments = new StagingArguments(sec);
+    PipelineRuntime pipelineRuntime = new PipelineRuntime(
+      sec.getNamespace(), sec.getApplicationSpecification().getName(), sec.getLogicalStartTime(),
+      stagingArguments, sec.getMetrics(), sec.getPluginContext(),
+      sec.getServiceDiscoverer(), sec.getSecureStore(), null, null, sec.getPluginContext(),
+      PipelineRuntime.isPreviewEnabled(sec));
     MacroEvaluator evaluator = new DefaultMacroEvaluator(pipelineRuntime.getArguments(),
                                                          sec.getLogicalStartTime(),
                                                          sec.getSecureStore(),
                                                          sec.getServiceDiscoverer(),
                                                          sec.getNamespace());
     SparkStreamingPreparer preparer = new SparkStreamingPreparer(pluginContext, sec.getMetrics(), evaluator,
-                                                                 pipelineRuntime, sec);
+                                                                 pipelineRuntime, stagingArguments, sec);
+    PhaseSpec preparePhaseSpec = new PhaseSpec(DataStreamsSparkLauncher.NAME, pipelinePhase, Collections.emptyMap(),
+                                               pipelineSpec.isStageLoggingEnabled(),
+                                               pipelineSpec.isProcessTimingEnabled());
+    preparer.prepare(preparePhaseSpec);
+    StreamingPreparedArguments.put(sec.getRunId(), stagingArguments.getPreparedArgumentsByStage());
     try {
       SparkFieldLineageRecorder recorder = new SparkFieldLineageRecorder(sec, pipelinePhase, pipelineSpec, preparer);
       recorder.record();

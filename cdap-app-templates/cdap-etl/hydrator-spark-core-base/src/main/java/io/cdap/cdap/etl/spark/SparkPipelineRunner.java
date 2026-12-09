@@ -84,6 +84,7 @@ import io.cdap.cdap.etl.spark.function.PluginFunctionContext;
 import io.cdap.cdap.etl.spark.join.JoinCollection;
 import io.cdap.cdap.etl.spark.join.JoinExpressionRequest;
 import io.cdap.cdap.etl.spark.join.JoinRequest;
+import io.cdap.cdap.etl.spark.streaming.StreamingPreparedArguments;
 import io.cdap.cdap.etl.spark.streaming.function.RecordInfoWrapper;
 import io.cdap.cdap.etl.validation.LoggingFailureCollector;
 import java.util.ArrayList;
@@ -314,6 +315,9 @@ public abstract class SparkPipelineRunner {
         : collectors.get(stageName);
 
       PluginFunctionContext pluginFunctionContext = new PluginFunctionContext(stageSpec, sec, collector);
+      MacroEvaluator stageMacroEvaluator = new DefaultMacroEvaluator(
+        new BasicArguments(StreamingPreparedArguments.mergeWithRuntimeArgs(sec, stageName)),
+        sec.getLogicalStartTime(), sec.getSecureStore(), sec.getServiceDiscoverer(), sec.getNamespace());
       EmittedRecords emittedRecordsForStage = EmittedRecords.builder().build();
       if (stageData == null) {
 
@@ -333,7 +337,7 @@ public abstract class SparkPipelineRunner {
             functionCacheFactory, pluginFunctionContext));
       } else if (SparkSink.PLUGIN_TYPE.equals(pluginType)) {
 
-        SparkSink<Object> sparkSink = pluginContext.newPluginInstance(stageName, macroEvaluator);
+        SparkSink<Object> sparkSink = pluginContext.newPluginInstance(stageName, stageMacroEvaluator);
         sinkRunnables.add(
             sinkRunnableProvider.getSparkSinkRunnable(stageSpec, stageData, sparkSink));
 
@@ -362,7 +366,7 @@ public abstract class SparkPipelineRunner {
                                                          pluginFunctionContext, functionCacheFactory, pipelinePhase,
                                                          groupedDag, branchers, shufflers, stageName, hasErrorOutput,
                                                          hasAlertOutput, stageData, inputDataCollections,
-                                                         stagePartitions, pluginContext, macroEvaluator);
+                                                         stagePartitions, pluginContext, stageMacroEvaluator);
       }
 
       emittedRecords.put(stageName, emittedRecordsForStage);

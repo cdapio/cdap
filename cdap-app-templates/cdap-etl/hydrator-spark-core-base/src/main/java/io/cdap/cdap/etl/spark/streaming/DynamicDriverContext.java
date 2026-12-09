@@ -26,6 +26,7 @@ import java.io.Externalizable;
 import java.io.IOException;
 import java.io.ObjectInput;
 import java.io.ObjectOutput;
+import java.util.Objects;
 
 /**
  * Serializable context that can be used to dynamically instantiate plugins from a driver context.
@@ -62,8 +63,9 @@ public class DynamicDriverContext implements Externalizable {
   @Override
   public void readExternal(ObjectInput in) throws IOException, ClassNotFoundException {
     serializationVersion = in.readUTF();
-    stageSpec = (StageSpec) in.readObject();
-    sec = (JavaSparkExecutionContext) in.readObject();
+    stageSpec = Objects.requireNonNull((StageSpec) in.readObject(), "Deserialized stageSpec cannot be null");
+    sec = Objects.requireNonNull((JavaSparkExecutionContext) in.readObject(),
+                                 "Deserialized JavaSparkExecutionContext cannot be null");
 
     // we intentionally do not serialize this context in order to ensure that the runtime arguments
     // and logical start time are picked up from the JavaSparkExecutionContext. If we serialized it,

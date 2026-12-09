@@ -78,12 +78,16 @@ public abstract class TransformExecutorFactory<T> {
 
   protected abstract PipeStage getSinkPipeStage(StageSpec stageSpec) throws Exception;
 
+  protected MacroEvaluator getMacroEvaluator(StageSpec stageSpec) {
+    return macroEvaluator;
+  }
+
   private <IN, ERROR> TrackedMultiOutputTransform<IN, ERROR> getMultiOutputTransform(
       StageSpec stageSpec)
       throws Exception {
     String stageName = stageSpec.getName();
     SplitterTransform<IN, ERROR> splitterTransform =
-        pluginInstantiator.newPluginInstance(stageName, macroEvaluator);
+        pluginInstantiator.newPluginInstance(stageName, getMacroEvaluator(stageSpec));
     TransformContext transformContext = createRuntimeContext(stageSpec);
     splitterTransform.initialize(transformContext);
 
@@ -231,7 +235,7 @@ public abstract class TransformExecutorFactory<T> {
   private <T extends Transformation & StageLifecycle<BatchRuntimeContext>> Transformation
   getInitializedTransformation(StageSpec stageInfo) throws Exception {
     BatchRuntimeContext runtimeContext = createRuntimeContext(stageInfo);
-    T plugin = pluginInstantiator.newPluginInstance(stageInfo.getName(), macroEvaluator);
+    T plugin = pluginInstantiator.newPluginInstance(stageInfo.getName(), getMacroEvaluator(stageInfo));
     plugin.initialize(runtimeContext);
     return plugin;
   }

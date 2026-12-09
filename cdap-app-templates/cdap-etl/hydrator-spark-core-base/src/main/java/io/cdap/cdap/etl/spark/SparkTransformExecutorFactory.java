@@ -23,7 +23,9 @@ import io.cdap.cdap.api.preview.DataTracer;
 import io.cdap.cdap.etl.api.Transformation;
 import io.cdap.cdap.etl.api.batch.BatchRuntimeContext;
 import io.cdap.cdap.etl.batch.PipelinePluginInstantiator;
+import io.cdap.cdap.etl.common.BasicArguments;
 import io.cdap.cdap.etl.common.DefaultEmitter;
+import io.cdap.cdap.etl.common.DefaultMacroEvaluator;
 import io.cdap.cdap.etl.common.NoopStageStatisticsCollector;
 import io.cdap.cdap.etl.common.PipelineRuntime;
 import io.cdap.cdap.etl.common.StageStatisticsCollector;
@@ -36,6 +38,7 @@ import io.cdap.cdap.etl.proto.v2.spec.StageSpec;
 import io.cdap.cdap.etl.spark.batch.SparkBatchRuntimeContext;
 import scala.Tuple2;
 
+import java.util.Collections;
 import java.util.Map;
 
 /**
@@ -48,18 +51,38 @@ public class SparkTransformExecutorFactory<T> extends TransformExecutorFactory<T
   private final Map<String, DataTracer> dataTracers;
   private final PipelineRuntime pipelineRuntime;
   private final DefaultEmitter<Tuple2<String, KeyValue<Object, Object>>> sinkEmitter;
+  private final Map<String, BasicArguments> stageArguments;
 
   public SparkTransformExecutorFactory(PipelinePluginInstantiator pluginInstantiator, MacroEvaluator macroEvaluator,
                                        String sourceStageName,
                                        Map<String, StageStatisticsCollector> collectors,
                                        Map<String, DataTracer> dataTracers,
                                        PipelineRuntime pipelineRuntime,
-                                       DefaultEmitter<Tuple2<String, KeyValue<Object, Object>>> sinkEmitter) {
+                                       DefaultEmitter<Tuple2<String, KeyValue<Object, Object>>> sinkEmitter,
+                                       Map<String, BasicArguments> stageArguments) {
     super(pluginInstantiator, macroEvaluator, pipelineRuntime.getMetrics(), sourceStageName, !collectors.isEmpty());
     this.collectors = collectors;
     this.dataTracers = dataTracers;
     this.pipelineRuntime = pipelineRuntime;
     this.sinkEmitter = sinkEmitter;
+    this.stageArguments = stageArguments == null ? Collections.emptyMap() : stageArguments;
+  }
+
+  private PipelineRuntime getStageRuntime(String stageName) {
+    BasicArguments args = stageArguments.get(stageName);
+    return args == null ? pipelineRuntime : pipelineRuntime.withArguments(args);
+  }
+
+  @Override
+  protected MacroEvaluator getMacroEvaluator(StageSpec stageSpec) {
+    BasicArguments args = stageArguments.get(stageSpec.getName());
+    if (args == null) {
+      return macroEvaluator;
+    }
+    return new DefaultMacroEvaluator(args, pipelineRuntime.getLogicalStartTime(),
+                                     pipelineRuntime.getSecureStore(),
+                                     pipelineRuntime.getServiceDiscoverer(),
+                                     pipelineRuntime.getNamespace());
   }
 
   @Override
@@ -74,7 +97,7 @@ public class SparkTransformExecutorFactory<T> extends TransformExecutorFactory<T
 
   @Override
   protected BatchRuntimeContext createRuntimeContext(StageSpec stageSpec) {
-    return new SparkBatchRuntimeContext(pipelineRuntime, stageSpec);
+    return new SparkBatchRuntimeContext(getStageRuntime(stageSpec.getName()), stageSpec);
   }
 
   @Override

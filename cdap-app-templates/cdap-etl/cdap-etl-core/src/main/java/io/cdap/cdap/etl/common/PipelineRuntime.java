@@ -126,6 +126,12 @@ public class PipelineRuntime implements Serializable {
     return arguments;
   }
 
+  public PipelineRuntime withArguments(BasicArguments arguments) {
+    return new PipelineRuntime(namespace, pipelineName, logicalStartTime, arguments, metrics, pluginContext,
+                               serviceDiscoverer, secureStore, metadataReader, metadataWriter, featureFlagProvider,
+                               isPreviewEnabled);
+  }
+
   public Metrics getMetrics() {
     return metrics;
   }
