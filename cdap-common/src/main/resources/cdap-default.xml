@@ -512,6 +512,25 @@
   </property>
 
   <property>
+    <name>app.artifact.staging.cleanup.interval.seconds</name>
+    <value>3600</value>
+    <description>
+      Interval in seconds between periodic sweeps of expired staged artifact jars
+      left behind by interrupted or crashed artifact uploads. Set to 0 or negative to disable.
+    </description>
+  </property>
+
+  <property>
+    <name>app.artifact.staging.ttl.seconds</name>
+    <value>3600</value>
+    <description>
+      Time-to-live in seconds for staged artifact jars before they are eligible for
+      periodic cleanup. Should exceed the task worker HTTP read timeout and retry window
+      so active artifact uploads are not deleted while in flight.
+    </description>
+  </property>
+
+  <property>
     <name>app.artifact.parallelism.max</name>
     <value>50</value>
     <description>

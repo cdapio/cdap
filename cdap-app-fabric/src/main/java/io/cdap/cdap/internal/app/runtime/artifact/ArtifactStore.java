@@ -93,6 +93,8 @@ import java.util.stream.StreamSupport;
 import javax.annotation.Nullable;
 import org.apache.twill.filesystem.Location;
 import org.apache.twill.filesystem.LocationFactory;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * This class manages artifacts as well as metadata for each artifact. Artifacts and their metadata
@@ -176,8 +178,10 @@ import org.apache.twill.filesystem.LocationFactory;
  */
 public class ArtifactStore {
 
+  private static final Logger LOG = LoggerFactory.getLogger(ArtifactStore.class);
   private static final String ARTIFACTS_PATH = "artifacts";
   private static final String ARTIFACT_STAGING_PATH = "artifact-staging";
+  static final String STAGED_ARTIFACT_SUFFIX = ".staged.jar";
 
   private static final Gson GSON = new GsonBuilder()
       .registerTypeAdapter(Schema.class, new SchemaTypeAdapter())
@@ -842,7 +846,7 @@ public class ArtifactStore {
         Location stagingDir = namespacePathLocator.get(artifactId.getNamespace().toEntityId())
             .append(ARTIFACT_STAGING_PATH);
         Locations.mkdirsIfNotExists(stagingDir);
-        Location stagedLocation = stagingDir.append(stagingId + ".jar");
+        Location stagedLocation = stagingDir.append(stagingId + STAGED_ARTIFACT_SUFFIX);
         try (OutputStream out = stagedLocation.getOutputStream()) {
           Files.copy(artifactContent.toPath(), out);
         }
@@ -870,7 +874,7 @@ public class ArtifactStore {
     try {
       return impersonator.doAs(namespace, () ->
           namespacePathLocator.get(namespace).append(ARTIFACT_STAGING_PATH)
-              .append(stagingId + ".jar"));
+              .append(stagingId + STAGED_ARTIFACT_SUFFIX));
     } catch (Exception e) {
       Throwables.propagateIfInstanceOf(e, IOException.class);
       throw Throwables.propagate(e);
@@ -892,8 +896,56 @@ public class ArtifactStore {
     try {
       entityImpersonator.impersonate(() -> {
         namespacePathLocator.get(namespace).append(ARTIFACT_STAGING_PATH)
-            .append(stagingId + ".jar").delete();
+            .append(stagingId + STAGED_ARTIFACT_SUFFIX).delete();
         return null;
+      });
+    } catch (Exception e) {
+      Throwables.propagateIfInstanceOf(e, IOException.class);
+      throw Throwables.propagate(e);
+    }
+  }
+
+  /**
+   * Deletes expired staged artifact jars in the given namespace whose last-modified timestamp is
+   * strictly older than {@code cutoffTimeMillis}.
+   *
+   * @param namespace the namespace to sweep
+   * @param cutoffTimeMillis epoch millisecond cutoff; files with {@code lastModified < cutoff} are
+   *     deleted
+   * @return number of expired staged artifact files deleted
+   * @throws IOException if listing the staging directory fails
+   */
+  public int deleteExpiredStagedArtifacts(NamespaceId namespace, long cutoffTimeMillis)
+      throws IOException {
+    if (NamespaceId.SYSTEM.equals(namespace)) {
+      return 0;
+    }
+    try {
+      return impersonator.doAs(namespace, () -> {
+        Location stagingDir = namespacePathLocator.get(namespace).append(ARTIFACT_STAGING_PATH);
+        if (!stagingDir.exists()) {
+          return 0;
+        }
+        List<Location> entries = stagingDir.list();
+        if (entries == null || entries.isEmpty()) {
+          return 0;
+        }
+        int deleted = 0;
+        for (Location entry : entries) {
+          if (entry.isDirectory() || !entry.getName().endsWith(STAGED_ARTIFACT_SUFFIX)) {
+            continue;
+          }
+          try {
+            long lastModified = entry.lastModified();
+            if (lastModified > 0 && lastModified < cutoffTimeMillis && entry.delete()) {
+              deleted++;
+            }
+          } catch (Exception e) {
+            LOG.warn("Failed to delete expired staged artifact {} in namespace {}",
+                entry.getName(), namespace, e);
+          }
+        }
+        return deleted;
       });
     } catch (Exception e) {
       Throwables.propagateIfInstanceOf(e, IOException.class);
