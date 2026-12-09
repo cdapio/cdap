@@ -24,8 +24,10 @@ import java.lang.annotation.ElementType;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -625,6 +627,8 @@ public final class Constants {
     public static final String REQUEST_LIMIT = "system.worker.request.limit";
     public static final String METRIC_PREFIX = "task.worker.";
     public static final String MESSAGING_TOPICS = "system.worker.messaging.topics";
+    public static final String TASK_MESSAGING_TOPICS = "system.worker.task.messaging.topics";
+    public static final String PREVIEW_MESSAGING_TOPICS = "system.worker.preview.messaging.topics";
   }
 
   /**
@@ -1353,6 +1357,14 @@ public final class Constants {
           "authorization.non.internal.visibility.check.count";
       public static final String EXTENSION_CHECK_MILLIS = "authorization.extension.check.millis";
       public static final String EXTENSION_VISIBILITY_MILLIS = "authorization.extension.visibility.millis";
+      /**
+       * Metric counter emitted when an inbound request is rejected by authentication or endpoint policy.
+       */
+      public static final String AUTH_REJECTED = "security.auth.rejected";
+      /**
+       * Metric tag key indicating the rejection reason.
+       */
+      public static final String AUTH_REJECT_REASON_TAG = "reason";
     }
 
     /**
@@ -1701,6 +1713,12 @@ public final class Constants {
     public static final String EXTENDED_TOKEN_EXPIRATION = "security.server.extended.token.expiration.ms";
     public static final String CFG_FILE_BASED_KEYFILE_PATH = "security.data.keyfile.path";
     /**
+     * When true, {@code FileBasedKeyManager} fails startup instead of generating a local key
+     * if the configured keyfile is absent.
+     */
+    public static final String CFG_FILE_BASED_KEYFILE_MUST_EXIST =
+        "security.data.keyfile.must.exist";
+    /**
      * Configuration for security realm.
      */
     public static final String CFG_REALM = "security.realm";
@@ -1784,6 +1802,12 @@ public final class Constants {
        */
       public static final String PROXY_USER_ID_HEADER = "security.authentication.proxy.user.identity.header";
       /**
+       * Whether proxied external requests in PROXY mode must carry a non-empty Authorization
+       * credential header.
+       */
+      public static final String PROXY_REQUIRE_CREDENTIAL =
+          "security.authentication.proxy.require.credential";
+      /**
        * Determines whether to propagate the end user credential as part of the Principal.
        */
       public static final String PROPAGATE_USER_CREDENTIAL = "security.authentication.propagate.user.credentials";
@@ -1812,6 +1836,36 @@ public final class Constants {
        * Identity used for runtime monitor.
        */
       public static final String RUNTIME_IDENTITY = "runtime";
+      /**
+       * Canonical identity username for task-worker role tokens.
+       */
+      public static final String TASK_WORKER_IDENTITY = "task-worker";
+      /**
+       * Canonical identity username for preview-runner role tokens.
+       */
+      public static final String PREVIEW_RUNNER_IDENTITY = "preview-runner";
+      /**
+       * Canonical identity username for short-lived task-delegation tokens.
+       */
+      public static final String TASK_DELEGATION_IDENTITY = "task-delegation";
+      /**
+       * Role configured for a sidecar {@code ArtifactLocalizerService} ({@code TASK_WORKER},
+       * {@code PREVIEW_RUNNER}, or {@code SYSTEM}).
+       */
+      public static final String SIDECAR_WORKER_ROLE = "security.authentication.sidecar.worker.role";
+      /**
+       * Optional pod identifier embedded in sidecar-minted worker role tokens.
+       */
+      public static final String SIDECAR_POD_ID = "security.authentication.sidecar.pod.id";
+      /**
+       * Optional namespace scope embedded in sidecar-minted task-worker role tokens.
+       */
+      public static final String SIDECAR_SCOPED_NAMESPACE =
+          "security.authentication.sidecar.scoped.namespace";
+      /**
+       * Per-submission secret used by Spark internal runtime HTTP servers ({@code PER_RUN_TOKEN}).
+       */
+      public static final String SPARK_RUNTIME_TOKEN = "security.authentication.spark.runtime.token";
     }
 
     /**
@@ -1920,6 +1974,27 @@ public final class Constants {
        * Internal token of the CDAP system service that sends a task to a task worker.
        */
       public static final String WORKER_CLIENT_TOKEN = "X-CDAP-Worker-Client-Token";
+      /**
+       * Explicit SYSTEM-only on-behalf-of impersonation header for internal dataset and deploy hops.
+       */
+      public static final String IMPERSONATION_USER = "X-CDAP-Impersonation-User";
+      /**
+       * Request/task identifier header for per-task sidecar context and cache isolation.
+       */
+      public static final String TASK_ID = "X-CDAP-Task-Id";
+      /**
+       * Unmodifiable set of lowercase reserved CDAP/HTTP identity and internal routing header
+       * names that must never be configured as {@code security.authentication.proxy.user.identity.header}.
+       */
+      public static final Set<String> RESERVED_INTERNAL_HEADERS = Collections.unmodifiableSet(
+          new HashSet<>(Arrays.asList(
+              USER_ID.toLowerCase(Locale.ROOT),
+              RUNTIME_TOKEN.toLowerCase(Locale.ROOT),
+              USER_IP.toLowerCase(Locale.ROOT),
+              IMPERSONATION_USER.toLowerCase(Locale.ROOT),
+              TASK_ID.toLowerCase(Locale.ROOT),
+              WORKER_CLIENT_TOKEN.toLowerCase(Locale.ROOT),
+              "authorization")));
     }
 
     /**
