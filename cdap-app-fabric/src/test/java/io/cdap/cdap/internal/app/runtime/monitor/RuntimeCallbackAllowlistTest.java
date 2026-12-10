@@ -870,6 +870,66 @@ public class RuntimeCallbackAllowlistTest {
     }
   }
 
+  @Test
+  public void testExtraRulesSafetyFloorRejectsPrivilegedServicesAndPaths() {
+    // Privileged internal services cannot be opened via extra.rules (including padded/mixed case).
+    for (String forbiddenService : Arrays.asList(
+        Constants.Service.SYSTEM_WORKER,
+        Constants.Service.TASK_WORKER,
+        Constants.Service.TASK_WORKER_MANAGER,
+        Constants.Service.MESSAGING_SERVICE,
+        Constants.Service.INTERNAL_ROUTER,
+        Constants.Service.RUNTIME,
+        Constants.Service.GATEWAY,
+        Constants.Service.AUTHENTICATION,
+        Constants.Service.EXTERNAL_AUTHENTICATION,
+        Constants.Service.PREVIEW_HTTP,
+        Constants.Service.SUPPORT_BUNDLE_SERVICE,
+        Constants.Service.ARTIFACT_LOCALIZER,
+        Constants.Service.TRANSACTION,
+        Constants.Service.DATASET_EXECUTOR,
+        Constants.Service.LOGSAVER,
+        " SYSTEM.WORKER ",
+        "Task.Worker")) {
+      RuntimeCallbackAllowlist loaded = assertInvalidExtraRulesIgnored(
+          "[{\"service\":\"" + forbiddenService + "\","
+              + "\"methods\":[\"GET\",\"POST\"],\"pathTemplate\":\"/v3Internal/system/run\"}]",
+          "targets forbidden service");
+      Assert.assertFalse(loaded.match("/v3Internal/system/run",
+          forbiddenService.trim().toLowerCase(), "POST", tokenRunId, null).isAllowed());
+    }
+
+    // Leading capture segment is rejected to prevent wildcard prefix bypasses.
+    assertInvalidExtraRulesIgnored("[{\"service\":\"appfabric\",\"methods\":[\"GET\"],"
+        + "\"pathTemplate\":\"/{prefix}/namespaces/{namespace}/apps\",\"namespaceRule\":\"RUN\"}]",
+        "cannot start with a capture segment");
+
+    // Protected appfabric prefixes (and wildcard captures matching them) are rejected.
+    for (String forbiddenPath : Arrays.asList(
+        "/v3Internal/location/{path}",
+        "/v3Internal/{segment}/anything",
+        "/v1/execute/enforce",
+        "/v1/execute/grant",
+        "/v1/{segment}/grant",
+        "/v3Internal/previews/requests/pull")) {
+      assertInvalidExtraRulesIgnored("[{\"service\":\"appfabric\",\"methods\":[\"GET\",\"POST\"],"
+          + "\"pathTemplate\":\"" + forbiddenPath + "\"}]",
+          "targets forbidden appfabric path");
+    }
+
+    // Legitimate non-forbidden appfabric path in extra.rules is still accepted.
+    CConfiguration validAppFabricConf = CConfiguration.create();
+    validAppFabricConf.set(Constants.RuntimeMonitor.RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES,
+        "[{\"service\":\"appfabric\",\"methods\":[\"GET\"],"
+            + "\"pathTemplate\":\"/v3/namespaces/{namespace}/apps/{app}/custom\","
+            + "\"namespaceRule\":\"RUN\",\"applicationRule\":\"RUN\"}]");
+    RuntimeCallbackAllowlist validAllowlist = new RuntimeCallbackAllowlist(validAppFabricConf);
+    Assert.assertTrue(validAllowlist.match("/v3/namespaces/runns/apps/myApp/custom",
+        Constants.Service.APP_FABRIC_HTTP, "GET", tokenRunId, null).isAllowed());
+    Assert.assertFalse(validAllowlist.match("/v3/namespaces/otherns/apps/myApp/custom",
+        Constants.Service.APP_FABRIC_HTTP, "GET", tokenRunId, null).isAllowed());
+  }
+
   private RuntimeCallbackAllowlist assertInvalidExtraRulesIgnored(String extraRulesJson,
       String expectedMessageSubstring) {
     CConfiguration badConf = CConfiguration.create();
