@@ -18,8 +18,8 @@ package io.cdap.cdap.metadata;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Stopwatch;
-import com.google.common.base.Throwables;
 import com.google.common.collect.Lists;
+import com.google.gson.JsonParseException;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.google.inject.name.Named;
@@ -70,7 +70,6 @@ import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.net.HttpURLConnection;
 import java.net.SocketTimeoutException;
-import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -79,6 +78,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
@@ -352,9 +352,10 @@ public class SystemMetadataRebuilder {
       ProfileMetadataMessageProcessor profiles, ProfileId namespaceProfile, ApplicationPage page)
       throws IOException {
     ApplicationId appId = entry.getKey();
+    ApplicationMeta meta;
+    boolean useSpecVersion = false;
     try {
       // Reading the scanned value deserializes it, so only read the version that is used
-      ApplicationMeta meta;
       if (needsLatestLookup) {
         ApplicationReference appRef = appId.getAppReference();
         meta = appStore.getLatest(appRef);
@@ -365,31 +366,42 @@ public class SystemMetadataRebuilder {
               Comparator.comparing(ApplicationId::getVersion));
           meta = appStore.getApplication(appId);
         } else {
-          appId = appRef.app(meta.getSpec().getAppVersion());
+          useSpecVersion = true;
         }
       } else {
         meta = entry.getValue();
+      }
+    } catch (JsonParseException e) {
+      LOG.warn("Unable to read the specification of application {}: {}", appId, e.getMessage());
+      page.failed.add(appId);
+      return;
+    }
+
+    List<MetadataMutation> mutations;
+    try {
+      // Pure in-memory derivation (no store calls): any RuntimeException here is corrupt spec data.
+      ApplicationSpecification spec = meta.getSpec();
+      Objects.requireNonNull(spec.getPlugins(), "missing plugins");
+      if (useSpecVersion) {
+        appId = appId.getAppReference().app(spec.getAppVersion());
       }
       // An application that has no record of its creation gets the current time, in the same
       // way as a new application.
       long creationTime = meta.getChange() == null ? System.currentTimeMillis()
           : meta.getChange().getCreationTimeMillis();
       // Add nothing for an application whose metadata cannot be derived completely
-      List<MetadataMutation> mutations = new ArrayList<>(
-          MetadataWriterStage.createSystemMetadataMutations(UNUSED_CLIENT, appId, meta.getSpec(),
-              getApplicationClass(appId, meta.getSpec(), appClasses),
+      mutations = new ArrayList<>(
+          MetadataWriterStage.createSystemMetadataMutations(UNUSED_CLIENT, appId, spec,
+              getApplicationClass(appId, spec, appClasses),
               String.valueOf(creationTime), null));
-      mutations.addAll(profiles.collectMetadata(appId, meta.getSpec(), namespaceProfile));
-      page.mutations.addAll(mutations);
     } catch (RuntimeException e) {
-      if (Throwables.getCausalChain(e).stream()
-          .anyMatch(t -> t instanceof SQLException || t instanceof IOException)) {
-        throw e;
-      }
       LOG.warn("Unable to derive the system metadata of application {}: {}", appId,
           e.getMessage());
       page.failed.add(appId);
+      return;
     }
+    mutations.addAll(profiles.collectMetadata(appId, meta.getSpec(), namespaceProfile));
+    page.mutations.addAll(mutations);
   }
 
   /**

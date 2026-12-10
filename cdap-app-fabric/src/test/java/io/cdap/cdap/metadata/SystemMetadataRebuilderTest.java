@@ -49,6 +49,7 @@ import io.cdap.cdap.proto.id.ApplicationId;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.PluginId;
 import io.cdap.cdap.spi.data.StructuredTable;
+import io.cdap.cdap.spi.data.table.StructuredTableId;
 import io.cdap.cdap.spi.data.table.field.Fields;
 import io.cdap.cdap.spi.data.transaction.TransactionRunner;
 import io.cdap.cdap.spi.data.transaction.TransactionRunners;
@@ -718,6 +719,91 @@ public class SystemMetadataRebuilderTest extends AppFabricTestBase {
     }
   }
 
+  @Test
+  public void testRebuildSkipsMalformedApplicationJson() throws Exception {
+    Store store = getInjector().getInstance(Store.class);
+    TransactionRunner txRunner = getInjector().getInstance(TransactionRunner.class);
+    ApplicationId corruptApp = NamespaceId.DEFAULT.app("malformedJsonApp");
+    try {
+      TransactionRunners.run(txRunner, context -> {
+        StructuredTable table =
+            context.getTable(StoreDefinition.AppMetadataStore.APPLICATION_SPECIFICATIONS);
+        table.upsert(Arrays.asList(
+            Fields.stringField(StoreDefinition.AppMetadataStore.NAMESPACE_FIELD,
+                corruptApp.getNamespace()),
+            Fields.stringField(StoreDefinition.AppMetadataStore.APPLICATION_FIELD,
+                corruptApp.getApplication()),
+            Fields.stringField(StoreDefinition.AppMetadataStore.VERSION_FIELD,
+                corruptApp.getVersion()),
+            Fields.stringField(StoreDefinition.AppMetadataStore.APPLICATION_DATA_FIELD,
+                "{not valid json"),
+            Fields.booleanField(StoreDefinition.AppMetadataStore.LATEST_FIELD, true)));
+      });
+
+      AtomicBoolean rebuildRequired = new AtomicBoolean(true);
+      MetadataStorage trackingStorage = createFlaggedStorage(rebuildRequired, new AtomicInteger(), 0);
+      Assert.assertEquals(1, createRebuilder(trackingStorage).rebuild());
+      Assert.assertFalse(rebuildRequired.get());
+      assertSystemMetadataRestored();
+    } finally {
+      store.removeApplication(corruptApp.getAppReference());
+    }
+  }
+
+  @Test
+  public void testRebuildPropagatesStorageRuntimeError() throws Exception {
+    Predicate<Object[]> isLatestLookup = args -> args.length == 4
+        && Integer.valueOf(1).equals(args[1])
+        && StoreDefinition.AppMetadataStore.CREATION_TIME_FIELD.equals(args[2]);
+    List<RuntimeException> failures = Arrays.asList(
+        new RuntimeException("DEADLINE_EXCEEDED"),
+        new IllegalStateException("Connection is closed"),
+        new NullPointerException("driver error"));
+    for (RuntimeException failure : failures) {
+      assertStoreErrorPropagates(StoreDefinition.AppMetadataStore.APPLICATION_SPECIFICATIONS,
+          isLatestLookup, failure);
+      assertStoreErrorPropagates(StoreDefinition.ProgramScheduleStore.PROGRAM_SCHEDULE_TABLE,
+          args -> true, failure);
+    }
+  }
+
+  private void assertStoreErrorPropagates(StructuredTableId tableId,
+      Predicate<Object[]> failScanArgs, RuntimeException failure) throws IOException {
+    AtomicBoolean injected = new AtomicBoolean();
+    AtomicBoolean rebuildRequired = new AtomicBoolean(true);
+    MetadataStorage trackingStorage = createFlaggedStorage(rebuildRequired, new AtomicInteger(), 0);
+    TransactionRunner delegate = getInjector().getInstance(TransactionRunner.class);
+    TransactionRunner failingTxRunner = runnable -> delegate.run(context -> runnable.run(
+        id -> tableId.equals(id)
+            ? wrapTableWithFailingScan(context.getTable(id), failScanArgs, failure, injected)
+            : context.getTable(id)));
+    try {
+      createRebuilder(trackingStorage, failingTxRunner).rebuild();
+      Assert.fail("Expected rebuild to propagate " + failure);
+    } catch (RuntimeException e) {
+      Assert.assertSame(failure, e);
+    }
+    Assert.assertTrue(injected.get());
+    Assert.assertTrue(rebuildRequired.get());
+  }
+
+  private StructuredTable wrapTableWithFailingScan(StructuredTable table,
+      Predicate<Object[]> failScanArgs, RuntimeException failure, AtomicBoolean injected) {
+    return (StructuredTable) Proxy.newProxyInstance(
+        getClass().getClassLoader(), new Class<?>[]{StructuredTable.class},
+        (proxy, method, args) -> {
+          if ("scan".equals(method.getName()) && failScanArgs.test(args)) {
+            injected.set(true);
+            throw failure;
+          }
+          try {
+            return method.invoke(table, args);
+          } catch (InvocationTargetException e) {
+            throw e.getCause();
+          }
+        });
+  }
+
   /**
    * Returns a storage that fails writes of the given entities with the given HTTP status, and
    * records whether a rebuild is required.
@@ -771,10 +857,21 @@ public class SystemMetadataRebuilderTest extends AppFabricTestBase {
 
   private SystemMetadataRebuilder createRebuilder(MetadataStorage targetStorage,
       int appPageSize, int maxSkipped) {
+    return createRebuilder(targetStorage, getInjector().getInstance(TransactionRunner.class),
+        appPageSize, maxSkipped);
+  }
+
+  private SystemMetadataRebuilder createRebuilder(MetadataStorage targetStorage,
+      TransactionRunner txRunner) {
+    return createRebuilder(targetStorage, txRunner, 200, 100);
+  }
+
+  private SystemMetadataRebuilder createRebuilder(MetadataStorage targetStorage,
+      TransactionRunner txRunner, int appPageSize, int maxSkipped) {
     Injector injector = getInjector();
     // No delay between the attempts to write an entity, so that refused writes do not slow tests.
-    return new SystemMetadataRebuilder(targetStorage,
-        injector.getInstance(TransactionRunner.class), injector.getInstance(ArtifactStore.class),
+    return new SystemMetadataRebuilder(targetStorage, txRunner,
+        injector.getInstance(ArtifactStore.class),
         injector.getInstance(MetricsCollectionService.class), 0, appPageSize, maxSkipped);
   }
 
