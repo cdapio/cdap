@@ -117,7 +117,8 @@ public class TaskWorkerManagerServiceLauncherTest {
     Assert.assertEquals("readiness", conf.get("k8s.names"));
     Assert.assertEquals("httpget", conf.get("k8s.readiness.type"));
     Assert.assertEquals("/ping", conf.get("k8s.readiness.http.path"));
-    Assert.assertEquals("HTTPS", conf.get("k8s.readiness.http.scheme"));
+    // Internal SSL is off by default, so the manager serves plain HTTP.
+    Assert.assertEquals("HTTP", conf.get("k8s.readiness.http.scheme"));
     Assert.assertEquals(cConf.get(Constants.TaskWorkerManager.PORT),
         conf.get("k8s.readiness.http.port"));
   }
@@ -127,20 +128,35 @@ public class TaskWorkerManagerServiceLauncherTest {
    * forwarded directly to the Twill preparer.
    */
   @Test
-  @SuppressWarnings("unchecked")
-  public void testLaunchForwardsConfiguredProbeScheme() {
-    cConf.set(Constants.TaskWorkerManager.PROBE_PREFIX + "k8s.readiness.http.scheme", "HTTP");
-    ExtendedTwillPreparer preparer = mockPreparer(ExtendedTwillPreparer.class);
-    TwillController controller = mock(TwillController.class);
-    when(preparer.start(anyLong(), any(TimeUnit.class))).thenReturn(controller);
-    when(twillRunner.prepare(any(TwillApplication.class))).thenReturn(preparer);
+  public void testLaunchForwardsConfiguredProbeProperties() {
+    cConf.set(Constants.TaskWorkerManager.PROBE_PREFIX + "k8s.readiness.period.seconds", "7");
 
-    new TaskWorkerManagerServiceLauncher(cConf, new Configuration(), twillRunner).run();
+    Assert.assertEquals("7", launchAndCaptureProbeConfig().get("k8s.readiness.period.seconds"));
+  }
 
-    ArgumentCaptor<Map<String, String>> probeConf = ArgumentCaptor.forClass(Map.class);
-    verify(preparer).addProbes(
-        eq(TaskWorkerManagerTwillRunnable.class.getSimpleName()), probeConf.capture());
-    Assert.assertEquals("HTTP", probeConf.getValue().get("k8s.readiness.http.scheme"));
+  @Test
+  public void testProbeSchemeIsHttpsWhenInternalSslEnabled() {
+    cConf.setBoolean(Constants.Security.SSL.INTERNAL_ENABLED, true);
+
+    Assert.assertEquals("HTTPS", launchAndCaptureProbeConfig().get("k8s.readiness.http.scheme"));
+  }
+
+  @Test
+  public void testProbeSchemeIsHttpWhenInternalSslDisabled() {
+    cConf.setBoolean(Constants.Security.SSL.INTERNAL_ENABLED, false);
+
+    Assert.assertEquals("HTTP", launchAndCaptureProbeConfig().get("k8s.readiness.http.scheme"));
+  }
+
+  /**
+   * The scheme always follows internal SSL, even if a scheme is configured.
+   */
+  @Test
+  public void testConfiguredProbeSchemeIsIgnored() {
+    cConf.setBoolean(Constants.Security.SSL.INTERNAL_ENABLED, false);
+    cConf.set(Constants.TaskWorkerManager.PROBE_PREFIX + "k8s.readiness.http.scheme", "HTTPS");
+
+    Assert.assertEquals("HTTP", launchAndCaptureProbeConfig().get("k8s.readiness.http.scheme"));
   }
 
   @Test
@@ -295,6 +311,24 @@ public class TaskWorkerManagerServiceLauncherTest {
     inOrder.verify(preparer).withConfiguration(captor.capture());
     inOrder.verify(preparer).start(anyLong(), any(TimeUnit.class));
     return captor.getValue();
+  }
+
+  /**
+   * Launches the manager and returns the probe configuration passed to the Twill preparer.
+   */
+  @SuppressWarnings("unchecked")
+  private Map<String, String> launchAndCaptureProbeConfig() {
+    ExtendedTwillPreparer preparer = mockPreparer(ExtendedTwillPreparer.class);
+    TwillController controller = mock(TwillController.class);
+    when(preparer.start(anyLong(), any(TimeUnit.class))).thenReturn(controller);
+    when(twillRunner.prepare(any(TwillApplication.class))).thenReturn(preparer);
+
+    new TaskWorkerManagerServiceLauncher(cConf, new Configuration(), twillRunner).run();
+
+    ArgumentCaptor<Map<String, String>> probeConf = ArgumentCaptor.forClass(Map.class);
+    verify(preparer).addProbes(
+        eq(TaskWorkerManagerTwillRunnable.class.getSimpleName()), probeConf.capture());
+    return probeConf.getValue();
   }
 
   /**
