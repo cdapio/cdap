@@ -34,12 +34,12 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.service.Retries;
 import io.cdap.cdap.common.service.RetryStrategies;
+import io.cdap.cdap.common.service.RetryStrategy;
 import io.cdap.cdap.gateway.handlers.util.AbstractAppFabricHttpHandler;
 import io.cdap.cdap.internal.namespace.credential.RemoteNamespaceCredentialProvider;
 import io.cdap.cdap.proto.BasicThrowable;
 import io.cdap.cdap.proto.codec.BasicThrowableCodec;
 import io.cdap.cdap.proto.credential.NamespaceCredentialProvider;
-import io.cdap.cdap.proto.credential.CredentialProvisioningException;
 import io.cdap.cdap.proto.credential.NotFoundException;
 import io.cdap.cdap.proto.credential.ProvisionedCredential;
 import io.cdap.cdap.proto.security.Credential;
@@ -77,6 +77,11 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
   private static final Logger LOG = LoggerFactory.getLogger(GcpMetadataHttpHandlerInternal.class);
   private static final Gson GSON = new GsonBuilder().registerTypeAdapter(BasicThrowable.class,
       new BasicThrowableCodec()).create();
+  // Retry transient App Fabric 503s up to 3 times (100ms, 200ms, 400ms backoff), well within
+  // the worker's 10s /set-context read timeout in GcpMetadataTaskContextUtil.
+  private static final RetryStrategy VERIFY_USER_ACCESS_RETRY_STRATEGY =
+      RetryStrategies.limit(3,
+          RetryStrategies.exponentialDelay(100, 1000, TimeUnit.MILLISECONDS));
   private final CConfiguration cConf;
   private final Clock clock;
   private final RemoteClientFactory remoteClientFactory;
@@ -323,8 +328,7 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
    * namespace before overwriting the shared context. Uses a separate authenticator so concurrent
    * token requests under the previous user are unaffected while the check runs or if it fails.
    */
-  private void verifyUserAccess(GcpMetadataTaskContext joining)
-      throws CredentialProvisioningException, IOException {
+  private void verifyUserAccess(GcpMetadataTaskContext joining) throws Exception {
     ProvisionedCredentialCacheKey key = new ProvisionedCredentialCacheKey(joining, null);
     CachedToken cached = credentialLoadingCache.getIfPresent(key);
     if (cached != null && !cached.isExpired(clock.instant())) {
@@ -333,7 +337,9 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
     NamespaceCredentialProvider provider = new RemoteNamespaceCredentialProvider(
         remoteClientFactory, new GcpWorkloadIdentityInternalAuthenticator(joining));
     try {
-      ProvisionedCredential provisioned = provider.provision(joining.getNamespace(), null);
+      ProvisionedCredential provisioned = Retries.callWithRetries(
+          () -> provider.provision(joining.getNamespace(), null),
+          VERIFY_USER_ACCESS_RETRY_STRATEGY);
       credentialLoadingCache.put(key, convert(provisioned));
     } catch (NotFoundException e) {
       // Namespace has no service account (fallback mode); switching context is allowed.
