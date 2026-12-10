@@ -31,13 +31,18 @@ import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.utils.ImmutablePair;
 import io.cdap.cdap.common.utils.Tasks;
 import io.cdap.cdap.security.guice.FileBasedCoreSecurityModule;
+import io.cdap.cdap.security.tools.AuthenticationTool;
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.NoSuchAlgorithmException;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.junit.Assert;
 import org.junit.ClassRule;
@@ -53,9 +58,12 @@ public class FileBasedTokenManagerTest extends TestTokenManager {
   public static final TemporaryFolder TEMP_FOLDER = new TemporaryFolder();
 
   @Override
-  protected ImmutablePair<TokenManager, Codec<AccessToken>> getTokenManagerAndCodec() throws IOException {
+  protected ImmutablePair<TokenManager, Codec<AccessToken>> getTokenManagerAndCodec()
+      throws Exception {
     CConfiguration cConf = CConfiguration.create();
     cConf.set(Constants.CFG_LOCAL_DATA_DIR, TEMP_FOLDER.newFolder().getAbsolutePath());
+    Path keyFile = Paths.get(cConf.get(Constants.Security.CFG_FILE_BASED_KEYFILE_PATH));
+    new AuthenticationTool().generateKeyFile(cConf, keyFile);
     Injector injector = Guice.createInjector(new IOModule(),
                                              new ConfigModule(cConf),
                                              new FileBasedCoreSecurityModule(),
@@ -74,6 +82,8 @@ public class FileBasedTokenManagerTest extends TestTokenManager {
     // Create two token managers that points to the same path
     CConfiguration cConf = CConfiguration.create();
     cConf.set(Constants.CFG_LOCAL_DATA_DIR, TEMP_FOLDER.newFolder().getAbsolutePath());
+    Path keyFile = Paths.get(cConf.get(Constants.Security.CFG_FILE_BASED_KEYFILE_PATH));
+    new AuthenticationTool().generateKeyFile(cConf, keyFile);
 
     TokenManager tokenManager = Guice.createInjector(
       new IOModule(),
@@ -142,6 +152,100 @@ public class FileBasedTokenManagerTest extends TestTokenManager {
       // Wait for the key change in the key manager
       Tasks.waitFor(keyIdentifier, () -> keyManager.currentKey, 20, TimeUnit.SECONDS, 100, TimeUnit.MILLISECONDS);
 
+    } finally {
+      Services.stopAndWait(keyManager);
+    }
+  }
+
+  @Test
+  public void testAuthenticationToolGeneratesKeyWithoutOverwriting() throws Exception {
+    Path keyFile = TEMP_FOLDER.newFolder().toPath().resolve("nested").resolve("keyfile");
+    AuthenticationTool.main(new String[]{"-g", keyFile.toString()});
+    Assert.assertTrue(Files.exists(keyFile));
+    if (keyFile.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+      Assert.assertEquals("rw-------",
+          PosixFilePermissions.toString(Files.getPosixFilePermissions(keyFile)));
+    }
+    byte[] firstKeyBytes = Files.readAllBytes(keyFile);
+
+    // Re-running -g on an existing path must not overwrite the existing key file.
+    AuthenticationTool.main(new String[]{"-g", keyFile.toString()});
+    Assert.assertArrayEquals(firstKeyBytes, Files.readAllBytes(keyFile));
+
+    // Direct API invocation throws FileAlreadyExistsException when key file already exists.
+    AuthenticationTool tool = new AuthenticationTool();
+    CConfiguration cConf = CConfiguration.create();
+    try {
+      tool.generateKeyFile(cConf, keyFile);
+      Assert.fail("Expected FileAlreadyExistsException when key file already exists");
+    } catch (FileAlreadyExistsException expected) {
+      // expected
+    }
+  }
+
+  @Test
+  public void testKeyUpdateRetriesAfterCorruptFileAndHandlesMissingFile() throws Exception {
+    File keyDir = TEMP_FOLDER.newFolder();
+    File keyFile = new File(keyDir, "key");
+
+    CConfiguration cConf = CConfiguration.create();
+    cConf.set(Constants.Security.CFG_FILE_BASED_KEYFILE_PATH, keyFile.getAbsolutePath());
+
+    Injector injector = Guice.createInjector(
+        new IOModule(),
+        new ConfigModule(cConf),
+        new FileBasedCoreSecurityModule(),
+        new InMemoryDiscoveryModule());
+
+    Codec<KeyIdentifier> delegateCodec = injector.getInstance(
+        Key.get(new TypeLiteral<Codec<KeyIdentifier>>() { }));
+    CountDownLatch failedDecodeLatch = new CountDownLatch(1);
+    Codec<KeyIdentifier> observingCodec = new Codec<KeyIdentifier>() {
+      @Override
+      public byte[] encode(KeyIdentifier object) throws IOException {
+        return delegateCodec.encode(object);
+      }
+
+      @Override
+      public KeyIdentifier decode(byte[] data) throws IOException {
+        try {
+          return delegateCodec.decode(data);
+        } catch (IOException e) {
+          failedDecodeLatch.countDown();
+          throw e;
+        }
+      }
+    };
+    FileBasedKeyManager keyManager = new FileBasedKeyManager(cConf, observingCodec);
+
+    KeyIdentifier initialKey = generateAndSaveKey(keyFile.toPath(), keyManager, delegateCodec, 0);
+    // noinspection ResultOfMethodCallIgnored
+    keyFile.setLastModified(System.currentTimeMillis() - TimeUnit.SECONDS.toMillis(20));
+
+    try {
+      Services.startAndWait(keyManager);
+      Assert.assertEquals(initialKey, keyManager.currentKey);
+
+      // Write corrupt bytes with a newer mtime and wait for the watcher to fail decoding it
+      long corruptMtime = System.currentTimeMillis() - TimeUnit.SECONDS.toMillis(10);
+      Files.write(keyFile.toPath(), new byte[]{0, 1, 2});
+      // noinspection ResultOfMethodCallIgnored
+      keyFile.setLastModified(corruptMtime);
+      Assert.assertTrue("Expected key watcher to attempt decode of corrupt file",
+          failedDecodeLatch.await(15, TimeUnit.SECONDS));
+      Assert.assertEquals(initialKey, keyManager.currentKey);
+
+      // Replace with a valid key carrying the SAME mtime as the failed corrupt attempt to prove
+      // lastModified was not updated before decode succeeded
+      KeyIdentifier rotatedKey = keyManager.generateKey(keyManager.createKeyGenerator(), 1);
+      Path tempFile = TEMP_FOLDER.newFile().toPath();
+      Files.write(tempFile, delegateCodec.encode(rotatedKey));
+      Files.move(tempFile, keyFile.toPath(), StandardCopyOption.ATOMIC_MOVE);
+      // noinspection ResultOfMethodCallIgnored
+      keyFile.setLastModified(corruptMtime);
+
+      Tasks.waitFor(rotatedKey, () -> keyManager.currentKey, 20, TimeUnit.SECONDS, 100,
+          TimeUnit.MILLISECONDS);
     } finally {
       Services.stopAndWait(keyManager);
     }

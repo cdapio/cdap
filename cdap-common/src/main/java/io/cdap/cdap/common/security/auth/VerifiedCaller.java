@@ -75,6 +75,16 @@ public final class VerifiedCaller {
   }
 
   /**
+   * Creates a {@link Builder} initialized with all fields copied from {@code source}.
+   *
+   * @param source verified caller to copy
+   * @return builder pre-populated with all fields from {@code source}
+   */
+  public static Builder copy(VerifiedCaller source) {
+    return new Builder(Objects.requireNonNull(source, "source"));
+  }
+
+  /**
    * Returns the verified trust tier of this caller.
    *
    * @return caller trust tier
@@ -343,6 +353,27 @@ public final class VerifiedCaller {
     public Builder(CallerTrustTier trustTier, String principalName) {
       this.trustTier = Objects.requireNonNull(trustTier, "trustTier");
       this.principalName = Objects.requireNonNull(principalName, "principalName");
+    }
+
+    /**
+     * Copy constructor initializing all builder fields from an existing {@link VerifiedCaller}.
+     */
+    private Builder(VerifiedCaller source) {
+      this.trustTier = source.trustTier;
+      this.principalName = source.principalName;
+      this.credential = source.credential;
+      this.delegatedViaWorker = source.delegatedViaWorker;
+      this.boundRunId = source.boundRunId;
+      this.boundNamespace = source.boundNamespace;
+      this.podId = source.podId;
+      this.taskId = source.taskId;
+      this.onBehalfOfUser = source.onBehalfOfUser;
+      this.allowedSecureKey = source.allowedSecureKey;
+      this.allowedOAuthCredential = source.allowedOAuthCredential;
+      this.readOnlyDelegation = source.readOnlyDelegation;
+      this.userIp = source.userIp;
+      this.legacyRuntimeToken = source.legacyRuntimeToken;
+      this.credentialDigest = source.credentialDigest;
     }
 
     /**
