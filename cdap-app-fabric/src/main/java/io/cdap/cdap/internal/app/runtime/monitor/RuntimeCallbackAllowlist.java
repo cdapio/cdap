@@ -103,6 +103,33 @@ final class RuntimeCallbackAllowlist {
       FileSetProperties.DATA_EXTERNAL,
       FileSetProperties.DATA_USE_EXISTING,
       FileSetProperties.DATA_POSSESS_EXISTING);
+  private static final Set<String> FORBIDDEN_EXTRA_RULE_SERVICES = ImmutableSet.of(
+      Constants.Service.SYSTEM_WORKER,
+      Constants.Service.TASK_WORKER,
+      Constants.Service.TASK_WORKER_MANAGER,
+      Constants.Service.MESSAGING_SERVICE,
+      Constants.Service.INTERNAL_ROUTER,
+      Constants.Service.RUNTIME,
+      Constants.Service.GATEWAY,
+      Constants.Service.AUTHENTICATION,
+      Constants.Service.EXTERNAL_AUTHENTICATION,
+      Constants.Service.PREVIEW_HTTP,
+      Constants.Service.SUPPORT_BUNDLE_SERVICE,
+      Constants.Service.ARTIFACT_LOCALIZER,
+      Constants.Service.ARTIFACT_CACHE,
+      Constants.Service.ARTIFACT_CACHE_SERVICE,
+      Constants.Service.TRANSACTION,
+      Constants.Service.TRANSACTION_HTTP,
+      Constants.Service.DATASET_EXECUTOR,
+      Constants.Service.MASTER_SERVICES,
+      Constants.Service.APP_FABRIC_PROCESSOR,
+      Constants.Service.METRICS,
+      Constants.Service.METRICS_PROCESSOR,
+      Constants.Service.SYSTEM_METRICS_EXPORTER,
+      Constants.Service.LOGSAVER,
+      Constants.Service.LOG_QUERY,
+      Constants.Service.LOG_BUFFER_SERVICE,
+      Constants.Service.REMOTE_AGENT_SERVICE);
 
   private final ListMultimap<String, Rule> rulesByService;
   private final boolean kerberosEnabled;
@@ -170,7 +197,9 @@ final class RuntimeCallbackAllowlist {
       if (Strings.isNullOrEmpty(extraRulesConfig)) {
         return Collections.emptyList();
       }
-      List<Rule> extraRules = parseRules(new StringReader(extraRulesConfig), key);
+      List<Rule> extraRules = parseRules(
+          new StringReader(extraRulesConfig), key,
+          RuntimeCallbackAllowlist::validateExtraRuleSafety);
       if (!extraRules.isEmpty()) {
         logger.warn("Loaded {} extra runtime callback allowlist rule(s) from {}",
             extraRules.size(), key);
@@ -561,6 +590,10 @@ final class RuntimeCallbackAllowlist {
   }
 
   private static List<Rule> parseRules(Reader reader, String source) {
+    return parseRules(reader, source, (rule, index, src) -> { });
+  }
+
+  private static List<Rule> parseRules(Reader reader, String source, RuleValidator ruleValidator) {
     JsonElement root;
     try {
       root = new JsonParser().parse(reader);
@@ -580,7 +613,9 @@ final class RuntimeCallbackAllowlist {
         throw new IllegalArgumentException(
             "Allowlist rule at index " + i + " (" + source + ") must be a JSON object");
       }
-      rules.add(parseRule(element.getAsJsonObject(), i, source));
+      Rule rule = parseRule(element.getAsJsonObject(), i, source);
+      ruleValidator.validate(rule, i, source);
+      rules.add(rule);
     }
     return rules;
   }
@@ -655,6 +690,40 @@ final class RuntimeCallbackAllowlist {
     String service = requireString(obj, "service", index, source);
     return new Rule(service, methods, pathTemplate, segments, namespaceRule, applicationRule,
         bodyRule, scopeKind);
+  }
+
+  private static void validateExtraRuleSafety(Rule rule, int index, String source) {
+    String normalizedService = rule.service.trim().toLowerCase(Locale.ROOT);
+    if (FORBIDDEN_EXTRA_RULE_SERVICES.contains(normalizedService)) {
+      throw new IllegalArgumentException(
+          "Extra allowlist rule at index " + index + " (" + source + ") targets forbidden service '"
+              + rule.service + "'");
+    }
+    if (rule.segments.get(0).captureName != null) {
+      throw new IllegalArgumentException(
+          "Extra allowlist rule at index " + index + " (" + source + ") pathTemplate '"
+              + rule.pathTemplate + "' cannot start with a capture segment");
+    }
+    if (Constants.Service.APP_FABRIC_HTTP.equals(normalizedService)
+        && (matchesPrefixOrCapture(rule.segments, "v3Internal", "location")
+        || matchesPrefixOrCapture(rule.segments, "v1", "execute")
+        || matchesPrefixOrCapture(rule.segments, "v3Internal", "previews"))) {
+      throw new IllegalArgumentException(
+          "Extra allowlist rule at index " + index + " (" + source + ") targets forbidden "
+              + "appfabric path '" + rule.pathTemplate + "'");
+    }
+  }
+
+  private static boolean matchesPrefixOrCapture(List<TemplateSegment> segments,
+      String firstLiteral, String secondLiteral) {
+    if (segments.size() < 2) {
+      return false;
+    }
+    TemplateSegment first = segments.get(0);
+    TemplateSegment second = segments.get(1);
+    boolean firstMatches = first.captureName != null || firstLiteral.equals(first.literal);
+    boolean secondMatches = second.captureName != null || secondLiteral.equals(second.literal);
+    return firstMatches && secondMatches;
   }
 
   private static void validateBodyRuleMethods(BodyRule bodyRule, Set<String> methods, int index,
@@ -844,6 +913,12 @@ final class RuntimeCallbackAllowlist {
     String getCapture(String name) {
       return captures.get(name);
     }
+  }
+
+  @FunctionalInterface
+  private interface RuleValidator {
+
+    void validate(Rule rule, int index, String source);
   }
 
   private static final class Rule {
