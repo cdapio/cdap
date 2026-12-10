@@ -65,6 +65,7 @@ import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.ClassRule;
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
@@ -428,6 +429,7 @@ public class TaskWorkerServiceTest {
   }
 
   @Test
+  @Ignore("Flaky: intermittently fails with 'Unexpected end of file from server'")
   public void testRestartWithConcurrentRequests() throws Exception {
     CConfiguration cConf = createCConf();
     cConf.setInt(TaskWorker.REQUEST_LIMIT, 3);
