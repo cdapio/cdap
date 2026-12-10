@@ -112,6 +112,27 @@ public class OAuthServiceTest extends DataPipelineServiceTest {
     public void truncatedToken(FullHttpRequest request, HttpResponder responder) {
       responder.sendString(HttpResponseStatus.OK, "{\"access_token\":}");
     }
+
+    @POST
+    @Path("/token-unavailable")
+    public void unavailableToken(FullHttpRequest request, HttpResponder responder) {
+      responder.sendString(HttpResponseStatus.SERVICE_UNAVAILABLE,
+          "{\"error\":\"INTERNAL_UNAVAILABLE_LEAK\"}");
+    }
+
+    @POST
+    @Path("/token-server-error")
+    public void serverErrorToken(FullHttpRequest request, HttpResponder responder) {
+      responder.sendString(HttpResponseStatus.INTERNAL_SERVER_ERROR,
+          "{\"error\":\"INTERNAL_SERVER_ERROR_LEAK\"}");
+    }
+
+    @POST
+    @Path("/token-not-implemented")
+    public void notImplementedToken(FullHttpRequest request, HttpResponder responder) {
+      responder.sendString(HttpResponseStatus.NOT_IMPLEMENTED,
+          "{\"error\":\"INTERNAL_NOT_IMPLEMENTED_LEAK\"}");
+    }
   }
 
   @BeforeClass
@@ -709,6 +730,18 @@ public class OAuthServiceTest extends DataPipelineServiceTest {
         HttpURLConnection.HTTP_BAD_REQUEST,
         "Request for refresh token did not return 200. Response code: 403",
         "Request for access token did not return 200. Response code: 403");
+    assertUpstreamFailureSanitized("sanitizeUnavailable", "/token-unavailable",
+        HttpURLConnection.HTTP_BAD_GATEWAY,
+        "Request for refresh token did not return 200. Response code: 503",
+        "Request for access token did not return 200. Response code: 503");
+    assertUpstreamFailureSanitized("sanitizeServerError", "/token-server-error",
+        HttpURLConnection.HTTP_BAD_GATEWAY,
+        "Request for refresh token did not return 200. Response code: 500",
+        "Request for access token did not return 200. Response code: 500");
+    assertUpstreamFailureSanitized("sanitizeNotImplemented", "/token-not-implemented",
+        HttpURLConnection.HTTP_BAD_REQUEST,
+        "Request for refresh token did not return 200. Response code: 501",
+        "Request for access token did not return 200. Response code: 501");
     assertUpstreamFailureSanitized("sanitizeTruncated", "/token-truncated",
         HttpURLConnection.HTTP_BAD_REQUEST,
         "Refresh token response is missing the required access token or refresh token",
@@ -758,5 +791,8 @@ public class OAuthServiceTest extends DataPipelineServiceTest {
     Assert.assertFalse(body.contains("INTERNAL_HTML_LEAK"));
     Assert.assertFalse(body.contains("LEAKED_INTERNAL_DATA"));
     Assert.assertFalse(body.contains("INTERNAL_FORBIDDEN_LEAK"));
+    Assert.assertFalse(body.contains("INTERNAL_UNAVAILABLE_LEAK"));
+    Assert.assertFalse(body.contains("INTERNAL_SERVER_ERROR_LEAK"));
+    Assert.assertFalse(body.contains("INTERNAL_NOT_IMPLEMENTED_LEAK"));
   }
 }

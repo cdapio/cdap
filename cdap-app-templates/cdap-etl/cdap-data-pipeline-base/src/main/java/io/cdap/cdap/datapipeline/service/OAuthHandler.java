@@ -43,6 +43,7 @@ import io.cdap.cdap.datapipeline.oauth.OAuthStoreException;
 import io.cdap.cdap.datapipeline.oauth.PutOAuthCredentialRequest;
 import io.cdap.cdap.datapipeline.oauth.PutOAuthProviderRequest;
 import io.cdap.cdap.datapipeline.oauth.RefreshTokenResponse;
+import io.cdap.cdap.etl.common.HttpCodes;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.security.StandardPermission;
 import io.cdap.common.http.HttpRequest;
@@ -263,7 +264,7 @@ public class OAuthHandler extends AbstractSystemHttpServiceHandler {
 
       if (response.getResponseCode() != HttpURLConnection.HTTP_OK) {
         LOG.warn("Refresh token request for provider {} failed with status {}", provider, response.getResponseCode());
-        throw new OAuthServiceException(HttpURLConnection.HTTP_BAD_REQUEST,
+        throw new OAuthServiceException(mapUpstreamErrorStatus(response.getResponseCode()),
             "Request for refresh token did not return 200. Response code: " + response.getResponseCode());
       }
 
@@ -337,7 +338,7 @@ public class OAuthHandler extends AbstractSystemHttpServiceHandler {
 
     if (response.getResponseCode() != HttpURLConnection.HTTP_OK) {
       LOG.warn("Access token request for provider {} failed with status {}", provider, response.getResponseCode());
-      throw new OAuthServiceException(HttpURLConnection.HTTP_BAD_REQUEST,
+      throw new OAuthServiceException(mapUpstreamErrorStatus(response.getResponseCode()),
           "Request for access token did not return 200. Response code: " + response.getResponseCode(),
           null, true);
     }
@@ -665,6 +666,11 @@ public class OAuthHandler extends AbstractSystemHttpServiceHandler {
     } catch (MalformedURLException e) {
       throw new OAuthServiceException(HttpURLConnection.HTTP_INTERNAL_ERROR, "Malformed URL", e);
     }
+  }
+
+  private static int mapUpstreamErrorStatus(int upstreamStatus) {
+    return HttpCodes.isRetryable(upstreamStatus)
+        ? HttpURLConnection.HTTP_BAD_GATEWAY : HttpURLConnection.HTTP_BAD_REQUEST;
   }
 
   private RefreshTokenResponse tryParseTokenResponse(HttpResponse response) {
