@@ -38,6 +38,7 @@ import io.cdap.cdap.common.metrics.MetricsReporterHook;
 import io.cdap.cdap.common.security.HttpsEnabler;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.features.Feature;
+import io.cdap.cdap.internal.app.runtime.artifact.StagedArtifactCleanupService;
 import io.cdap.cdap.internal.app.store.AppMetadataStore;
 import io.cdap.cdap.internal.bootstrap.BootstrapService;
 import io.cdap.cdap.internal.credential.CredentialProviderService;
@@ -84,6 +85,7 @@ public class AppFabricServer extends AbstractIdleService {
   private final BootstrapService bootstrapService;
   private final SourceControlOperationRunner sourceControlOperationRunner;
   private final RepositoryCleanupService repositoryCleanupService;
+  private final StagedArtifactCleanupService stagedArtifactCleanupService;
   private final CConfiguration cConf;
   private final SConfiguration sConf;
   private final boolean sslEnabled;
@@ -113,7 +115,8 @@ public class AppFabricServer extends AbstractIdleService {
       TransactionRunner transactionRunner,
       CommonNettyHttpServiceFactory commonNettyHttpServiceFactory,
       SourceControlOperationRunner sourceControlOperationRunner,
-      RepositoryCleanupService repositoryCleanupService) {
+      RepositoryCleanupService repositoryCleanupService,
+      StagedArtifactCleanupService stagedArtifactCleanupService) {
     this.hostname = hostname;
     this.discoveryService = discoveryService;
     this.handlers = handlers;
@@ -132,6 +135,7 @@ public class AppFabricServer extends AbstractIdleService {
     this.commonNettyHttpServiceFactory = commonNettyHttpServiceFactory;
     this.sourceControlOperationRunner = sourceControlOperationRunner;
     this.repositoryCleanupService = repositoryCleanupService;
+    this.stagedArtifactCleanupService = stagedArtifactCleanupService;
   }
 
   /**
@@ -154,7 +158,8 @@ public class AppFabricServer extends AbstractIdleService {
         Services.start(bootstrapService),
         Services.start(credentialProviderService),
         Services.start(sourceControlOperationRunner),
-        Services.start(repositoryCleanupService)
+        Services.start(repositoryCleanupService),
+        Services.start(stagedArtifactCleanupService)
     ));
     Futures.allAsList(futuresList).get();
 
@@ -211,6 +216,7 @@ public class AppFabricServer extends AbstractIdleService {
     Services.stopAndWait(provisioningService);
     Services.stopAndWait(sourceControlOperationRunner);
     Services.stopAndWait(repositoryCleanupService);
+    Services.stopAndWait(stagedArtifactCleanupService);
     Services.stopAndWait(credentialProviderService);
     Services.stopAndWait(namespaceCredentialProviderService);
   }

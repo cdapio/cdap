@@ -101,7 +101,7 @@ import org.slf4j.LoggerFactory;
 /**
  * Inspects a jar file to determine metadata about the artifact.
  */
-final class DefaultArtifactInspector implements ArtifactInspector {
+public final class DefaultArtifactInspector implements ArtifactInspector {
 
   private static final Logger LOG = LoggerFactory.getLogger(DefaultArtifactInspector.class);
 
@@ -111,7 +111,10 @@ final class DefaultArtifactInspector implements ArtifactInspector {
   private final MetadataValidator metadataValidator;
   private final Impersonator impersonator;
 
-  DefaultArtifactInspector(CConfiguration cConf,
+  /**
+   * Creates a {@link DefaultArtifactInspector}.
+   */
+  public DefaultArtifactInspector(CConfiguration cConf,
       ArtifactClassLoaderFactory artifactClassLoaderFactory,
       Impersonator impersonator) {
     this.cConf = cConf;
