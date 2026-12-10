@@ -25,6 +25,7 @@ import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableMap;
 import io.cdap.cdap.api.app.ApplicationSpecification;
+import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.internal.app.runtime.SystemArguments;
 import io.cdap.cdap.internal.app.runtime.schedule.ScheduleManager;
 import io.cdap.cdap.internal.app.runtime.schedule.trigger.TimeTrigger;
@@ -75,7 +76,8 @@ public class DeleteAndCreateSchedulesStageTest {
     when(appWithPrograms.getSpecification()).thenReturn(appSpec);
 
     DeleteAndCreateSchedulesStage stage = new DeleteAndCreateSchedulesStage(
-        scheduleManager, new RuntimeImpersonationAuthorizer(contextAccessEnforcer));
+        CConfiguration.create(), scheduleManager,
+        new RuntimeImpersonationAuthorizer(contextAccessEnforcer));
 
     try {
       stage.process(appWithPrograms);
@@ -116,7 +118,8 @@ public class DeleteAndCreateSchedulesStageTest {
     when(pipelineContext.getUpStream()).thenReturn(appWithPrograms);
 
     DeleteAndCreateSchedulesStage stage = new DeleteAndCreateSchedulesStage(
-        scheduleManager, new RuntimeImpersonationAuthorizer(contextAccessEnforcer));
+        CConfiguration.create(), scheduleManager,
+        new RuntimeImpersonationAuthorizer(contextAccessEnforcer));
     stage.process(pipelineContext);
 
     verify(contextAccessEnforcer).enforce(new KerberosPrincipalId(allowedPrincipal),

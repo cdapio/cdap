@@ -518,6 +518,62 @@ public class KubeTwillPreparerTest {
         new LocalLocationFactory().create("yes"));
   }
 
+  @Test
+  public void testJvmOptionsRejectControlCharacters() throws Exception {
+    KubeTwillPreparer preparer = new KubeTwillPreparer(createMasterEnvironmentContext(), null,
+        "default", createPodInfo(), createTwillSpecification(), null, null, null, null, null);
+
+    // Valid operator options (including GC wildcards and <LOG_DIR>) must be accepted
+    preparer.setJVMOptions("-XX:+UseG1GC -Xlog:gc*:file=<LOG_DIR>/gc.log");
+    preparer.setJVMOptions(MainRunnable.class.getSimpleName(), "-Duser.timezone=UTC");
+    preparer.addJVMOptions("-XX:+ExitOnOutOfMemoryError");
+
+    String[] malicious = new String[] {
+        "-Dfoo=bar\n-XX:OnError=/bin/sh",
+        "-Dfoo=bar\r-XX:OnError=/bin/sh",
+        "-Dfoo=bar\0"
+    };
+    for (String payload : malicious) {
+      try {
+        preparer.setJVMOptions(payload);
+        Assert.fail("Expected IllegalArgumentException in setJVMOptions for: " + payload);
+      } catch (IllegalArgumentException expected) {
+        // expected
+      }
+      try {
+        preparer.setJVMOptions(MainRunnable.class.getSimpleName(), payload);
+        Assert.fail("Expected IllegalArgumentException in setJVMOptions(runnable) for: " + payload);
+      } catch (IllegalArgumentException expected) {
+        // expected
+      }
+      try {
+        preparer.addJVMOptions(payload);
+        Assert.fail("Expected IllegalArgumentException in addJVMOptions for: " + payload);
+      } catch (IllegalArgumentException expected) {
+        // expected
+      }
+    }
+
+    try {
+      preparer.setJVMOptions(null);
+      Assert.fail("Expected IllegalArgumentException for null setJVMOptions");
+    } catch (IllegalArgumentException expected) {
+      // expected
+    }
+    try {
+      preparer.setJVMOptions(MainRunnable.class.getSimpleName(), null);
+      Assert.fail("Expected IllegalArgumentException for null setJVMOptions(runnable)");
+    } catch (IllegalArgumentException expected) {
+      // expected
+    }
+    try {
+      preparer.addJVMOptions(null);
+      Assert.fail("Expected IllegalArgumentException for null addJVMOptions");
+    } catch (IllegalArgumentException expected) {
+      // expected
+    }
+  }
+
   private static Map<String, String> getTwillConfigs() {
     HashMap<String, String> cConf = new HashMap<>();
     cConf.put(Configs.Keys.JAVA_RESERVED_MEMORY_MB, "1024");

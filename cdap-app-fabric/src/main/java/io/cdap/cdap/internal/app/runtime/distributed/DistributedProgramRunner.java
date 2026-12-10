@@ -35,6 +35,7 @@ import io.cdap.cdap.app.runtime.ProgramController;
 import io.cdap.cdap.app.runtime.ProgramControllerCreator;
 import io.cdap.cdap.app.runtime.ProgramOptions;
 import io.cdap.cdap.app.runtime.ProgramRunner;
+import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.app.MainClassLoader;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.CConfigurationUtil;
@@ -48,6 +49,7 @@ import io.cdap.cdap.common.logging.LoggingContextAccessor;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
 import io.cdap.cdap.common.twill.TwillAppLifecycleEventHandler;
 import io.cdap.cdap.common.utils.DirUtils;
+import io.cdap.cdap.common.utils.JvmOptionsValidator;
 import io.cdap.cdap.internal.app.ApplicationSpecificationAdapter;
 import io.cdap.cdap.internal.app.program.LauncherUtils;
 import io.cdap.cdap.internal.app.runtime.BasicArguments;
@@ -158,7 +160,13 @@ public abstract class DistributedProgramRunner implements ProgramRunner, Program
    */
   protected void validateOptions(Program program, ProgramOptions options) {
     // this will throw an exception if the custom tx timeout is invalid
-    SystemArguments.validateTransactionTimeout(options.getUserArguments().asMap(), cConf);
+    Map<String, String> userArgs = options.getUserArguments().asMap();
+    SystemArguments.validateTransactionTimeout(userArgs, cConf);
+    try {
+      SystemArguments.validateJvmOpts(cConf, userArgs);
+    } catch (BadRequestException e) {
+      throw new IllegalArgumentException(e.getMessage(), e);
+    }
   }
 
   /**
@@ -467,6 +475,7 @@ public abstract class DistributedProgramRunner implements ProgramRunner, Program
     String jvmOpts = cConf.get(Constants.AppFabric.PROGRAM_JVM_OPTS);
     String runtimeJvmOpts = options.getUserArguments().getOption(SystemArguments.JVM_OPTS);
     if (!Strings.isNullOrEmpty(runtimeJvmOpts)) {
+      JvmOptionsValidator.validateUserJvmOptions(cConf, runtimeJvmOpts);
       if (!Strings.isNullOrEmpty(jvmOpts)) {
         jvmOpts = jvmOpts + " " + runtimeJvmOpts;
       } else {
