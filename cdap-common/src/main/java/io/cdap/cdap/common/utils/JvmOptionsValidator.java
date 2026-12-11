@@ -40,7 +40,6 @@ import javax.annotation.Nullable;
 public final class JvmOptionsValidator {
 
   private static final String DEFAULT_OPTION_NAME = "system.program.jvm.opts";
-  private static final String NON_PROXY_HOSTS_PROPERTY = "http.nonProxyHosts";
 
   /**
    * Strict regexes for user-supplied JVM option tokens (no whitespace, quotes, shell
@@ -49,8 +48,6 @@ public final class JvmOptionsValidator {
   private static final Pattern SAFE_SYSTEM_PROPERTY_KEY = Pattern.compile("^[A-Za-z0-9_.-]+$");
   private static final Pattern SAFE_SYSTEM_PROPERTY_VALUE =
       Pattern.compile("^[A-Za-z0-9_./:@+,-]*$");
-  private static final Pattern SAFE_NON_PROXY_HOSTS_VALUE =
-      Pattern.compile("^[A-Za-z0-9_./:@+,|*-]*$");
   private static final Pattern SAFE_NON_PROPERTY_FLAG =
       Pattern.compile("^-[A-Za-z0-9_.:+=/-]+$");
 
@@ -280,9 +277,7 @@ public final class JvmOptionsValidator {
                 "System property '%s' is not in the allowed list (%s) for %s.",
                 key, Constants.AppFabric.PROGRAM_USER_JVM_OPTS_ALLOWED_PROPERTIES, optLabel));
       }
-      Pattern valuePattern = NON_PROXY_HOSTS_PROPERTY.equals(key)
-          ? SAFE_NON_PROXY_HOSTS_VALUE : SAFE_SYSTEM_PROPERTY_VALUE;
-      if (!valuePattern.matcher(value).matches()) {
+      if (!SAFE_SYSTEM_PROPERTY_VALUE.matcher(value).matches()) {
         throw new IllegalArgumentException(
             String.format(
                 "Invalid value for system property '%s' in %s: disallowed characters detected.",
