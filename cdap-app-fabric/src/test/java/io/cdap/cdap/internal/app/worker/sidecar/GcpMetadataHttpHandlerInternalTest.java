@@ -18,6 +18,7 @@ package io.cdap.cdap.internal.app.worker.sidecar;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import io.cdap.cdap.api.service.ServiceUnavailableException;
 import io.cdap.cdap.common.ServiceException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
@@ -823,7 +824,83 @@ public class GcpMetadataHttpHandlerInternalTest {
 
       // Bob switching on a fallback namespace is allowed even though provision returns 404.
       setContext(service, "bob", "bob-token");
+      Assert.assertEquals(2, appFabric.provisionCount.get());
       assertToken(service, "default-token", 3600);
+    } finally {
+      service.stop();
+    }
+  }
+
+  @Test
+  public void testSetContextDifferentUserRetriesTransientUnavailable() throws Exception {
+    FakeAppFabric appFabric = new FakeAppFabric();
+    appFabric.issue("token-alice", START.plus(Duration.ofMinutes(60)));
+    appFabric.respond(FakeAppFabric.unavailable());
+    appFabric.respond(FakeAppFabric.unavailable());
+    appFabric.issue("token-bob", START.plus(Duration.ofMinutes(60)));
+    NettyHttpService service = startHandler(appFabric, new NoOpRemoteAuthenticator(),
+        new MutableClock(START));
+    try {
+      setContext(service, "alice", "alice-token");
+      assertToken(service, "token-alice", 3600);
+
+      setContext(service, "bob", "bob-token");
+      Assert.assertEquals(4, appFabric.provisionCount.get());
+      Assert.assertEquals("Bearer bob-token",
+          appFabric.lastAuthHeaders.get(Constants.Security.Headers.RUNTIME_TOKEN));
+
+      // Bob's token was cached by verifyUserAccess, so /token does not call App Fabric again.
+      assertToken(service, "token-bob", 3600);
+      Assert.assertEquals(4, appFabric.provisionCount.get());
+    } finally {
+      service.stop();
+    }
+  }
+
+  @Test
+  public void testSetContextDifferentUserUnavailableBeyondRetryLimitFails() throws Exception {
+    FakeAppFabric appFabric = new FakeAppFabric();
+    appFabric.issue("token-alice", START.plus(Duration.ofMinutes(60)));
+    appFabric.respond(FakeAppFabric.unavailable());
+    appFabric.respond(FakeAppFabric.unavailable());
+    appFabric.respond(FakeAppFabric.unavailable());
+    appFabric.respond(FakeAppFabric.unavailable());
+    NettyHttpService service = startHandler(appFabric, new NoOpRemoteAuthenticator(),
+        new MutableClock(START));
+    try {
+      setContext(service, "alice", "alice-token");
+      assertToken(service, "token-alice", 3600);
+
+      HttpResponse response = setContextResponse(service, "test", "bob", "bob-token");
+      Assert.assertEquals(503, response.getResponseCode());
+      Assert.assertEquals(5, appFabric.provisionCount.get());
+
+      // Alice's context and cached token were never overwritten.
+      assertToken(service, "token-alice", 3600);
+      Assert.assertEquals(5, appFabric.provisionCount.get());
+    } finally {
+      service.stop();
+    }
+  }
+
+  @Test
+  public void testSetContextDifferentUserServerErrorIsNotRetried() throws Exception {
+    FakeAppFabric appFabric = new FakeAppFabric();
+    appFabric.issue("token-alice", START.plus(Duration.ofMinutes(60)));
+    appFabric.respond(FakeAppFabric.serverError());
+    NettyHttpService service = startHandler(appFabric, new NoOpRemoteAuthenticator(),
+        new MutableClock(START));
+    try {
+      setContext(service, "alice", "alice-token");
+      assertToken(service, "token-alice", 3600);
+
+      HttpResponse response = setContextResponse(service, "test", "bob", "bob-token");
+      Assert.assertEquals(500, response.getResponseCode());
+      Assert.assertEquals(2, appFabric.provisionCount.get());
+
+      // Alice's context and cached token were never overwritten.
+      assertToken(service, "token-alice", 3600);
+      Assert.assertEquals(2, appFabric.provisionCount.get());
     } finally {
       service.stop();
     }
@@ -1014,6 +1091,13 @@ public class GcpMetadataHttpHandlerInternalTest {
     static Supplier<HttpResponse> forbidden() {
       return () -> {
         throw new UnauthorizedException("User is not authorized to provision credentials");
+      };
+    }
+
+    // Mirrors RemoteClient, which throws ServiceUnavailableException for a 503 response.
+    static Supplier<HttpResponse> unavailable() {
+      return () -> {
+        throw new ServiceUnavailableException(Constants.Service.APP_FABRIC_HTTP);
       };
     }
 
