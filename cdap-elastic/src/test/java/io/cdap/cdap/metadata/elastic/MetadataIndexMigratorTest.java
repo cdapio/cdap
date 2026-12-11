@@ -33,6 +33,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -285,8 +286,41 @@ public class MetadataIndexMigratorTest {
     Manifest manifest = readManifest();
     Assert.assertEquals(Status.UNAVAILABLE, manifest.getStatus());
     Assert.assertEquals(0, manifest.getDocCount());
-    Assert.assertTrue("Unblock should not run when write block was never applied",
+    Assert.assertTrue("No write block update can succeed while the cluster is unavailable",
         cluster.writeBlockUpdates.isEmpty());
+  }
+
+  @Test
+  public void testFailedExportUnblocksWritesLeftByEarlierAttempt() throws IOException {
+    cluster.addDocs(3);
+    // An earlier export process blocked writes and was killed before it could unblock them.
+    cluster.writesBlocked = true;
+    // This attempt fails before it blocks writes itself.
+    cluster.healthTimedOutResponses = Integer.MAX_VALUE;
+
+    assertIncompleteExportThrows();
+
+    Assert.assertEquals(Status.UNAVAILABLE, readManifest().getStatus());
+    Assert.assertEquals(Arrays.asList(false), cluster.writeBlockUpdates);
+    Assert.assertFalse(cluster.writesBlocked);
+  }
+
+  @Test
+  public void testExportUnblocksWritesWhenDirectoryCannotBeCreated() throws IOException {
+    cluster.addDocs(3);
+    cluster.writesBlocked = true;
+    // A file in place of the directory makes the export fail before it reads the index.
+    Files.createFile(dir);
+
+    try {
+      migrator().exportIndex();
+      Assert.fail("Expected the export to fail");
+    } catch (FileAlreadyExistsException e) {
+      // expected
+    }
+
+    Assert.assertEquals(Arrays.asList(false), cluster.writeBlockUpdates);
+    Assert.assertFalse(cluster.writesBlocked);
   }
 
   @Test
