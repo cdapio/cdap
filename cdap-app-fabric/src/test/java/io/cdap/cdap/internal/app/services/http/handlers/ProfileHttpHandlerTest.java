@@ -17,9 +17,11 @@
 package io.cdap.cdap.internal.app.services.http.handlers;
 
 import com.google.common.collect.ImmutableSet;
+import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.internal.AppFabricTestHelper;
 import io.cdap.cdap.internal.app.services.http.AppFabricTestBase;
+import io.cdap.cdap.internal.profile.ProfileService;
 import io.cdap.cdap.internal.provision.MockProvisioner;
 import io.cdap.cdap.internal.provision.MockProvisionerWithCpus;
 import io.cdap.cdap.proto.EntityScope;
@@ -42,8 +44,11 @@ import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.ClassRule;
@@ -434,6 +439,180 @@ public class ProfileHttpHandlerTest extends AppFabricTestBase {
 
     disableProfile(expectedProfileId, HttpURLConnection.HTTP_OK);
     deleteProfile(expectedProfileId, HttpURLConnection.HTTP_OK);
+  }
+
+  @Test
+  public void testMissingProvisionerProfileReadDisableDelete() throws Exception {
+    ProfileService profileService = getInjector().getInstance(ProfileService.class);
+
+    Profile healthyUser = new Profile("healthyDataproc", "Healthy", "healthy profile",
+        new ProvisionerInfo(MockProvisionerWithCpus.NAME, PROPERTY_SUMMARIES));
+    ProfileId healthyUserId = NamespaceId.DEFAULT.profile(healthyUser.getName());
+
+    ProfileId orphanedRemoteHadoopId = NamespaceId.DEFAULT.profile("legacyRemoteHadoop");
+    Profile orphanedRemoteHadoop = createLegacyProfileWithoutCpuLabel(
+        orphanedRemoteHadoopId.getProfile(), "Legacy Remote Hadoop", "remote-hadoop",
+        EntityScope.USER);
+
+    ProfileId orphanedAwsEmrId = NamespaceId.DEFAULT.profile("legacyAwsEmr");
+    Profile orphanedAwsEmr = createLegacyProfileWithoutCpuLabel(
+        orphanedAwsEmrId.getProfile(), "Legacy AWS EMR", "aws-emr", EntityScope.USER);
+
+    ProfileId orphanedSysEmrId = NamespaceId.SYSTEM.profile("legacySysAwsEmr");
+    Profile orphanedSysEmr = createLegacyProfileWithoutCpuLabel(
+        orphanedSysEmrId.getProfile(), "Legacy System AWS EMR", "aws-emr", EntityScope.SYSTEM);
+
+    ProfileId healthySysLegacyId = NamespaceId.SYSTEM.profile("legacySysHealthy");
+    Profile healthySysLegacy = createLegacyProfileWithoutCpuLabel(
+        healthySysLegacyId.getProfile(), "Legacy System Healthy", MockProvisionerWithCpus.NAME,
+        EntityScope.SYSTEM);
+
+    try {
+      putProfile(healthyUserId, healthyUser, HttpURLConnection.HTTP_OK);
+      // Persist legacy rows lacking totalProcessingCpusLabel directly into ProfileStore
+      profileService.saveProfile(orphanedRemoteHadoopId, orphanedRemoteHadoop);
+      profileService.saveProfile(orphanedAwsEmrId, orphanedAwsEmr);
+      profileService.saveProfile(orphanedSysEmrId, orphanedSysEmr);
+      profileService.saveProfile(healthySysLegacyId, healthySysLegacy);
+
+      Assert.assertNull(profileService.getProfile(orphanedRemoteHadoopId)
+          .getProvisioner().getTotalProcessingCpusLabel());
+      Assert.assertNull(profileService.getProfile(orphanedAwsEmrId)
+          .getProvisioner().getTotalProcessingCpusLabel());
+      Assert.assertNull(profileService.getProfile(orphanedSysEmrId)
+          .getProvisioner().getTotalProcessingCpusLabel());
+      Assert.assertNull(profileService.getProfile(healthySysLegacyId)
+          .getProvisioner().getTotalProcessingCpusLabel());
+
+      // Listing namespace profiles succeeds and includes healthy + orphaned user profiles
+      List<Profile> nsProfiles = listProfiles(NamespaceId.DEFAULT, false, HttpURLConnection.HTTP_OK);
+      Map<String, Profile> nsProfileMap = nsProfiles.stream()
+          .collect(Collectors.toMap(Profile::getScopedName, Function.identity()));
+      Assert.assertEquals(3, nsProfileMap.size());
+      Assert.assertEquals(MockProvisionerWithCpus.TEST_LABEL,
+          nsProfileMap.get("USER:healthyDataproc").getProvisioner().getTotalProcessingCpusLabel());
+      Assert.assertEquals(ProvisionerInfo.DEFAULT_PROCESSING_CPUS_LABEL,
+          nsProfileMap.get("USER:legacyRemoteHadoop")
+              .getProvisioner().getTotalProcessingCpusLabel());
+      Assert.assertEquals(ProvisionerInfo.DEFAULT_PROCESSING_CPUS_LABEL,
+          nsProfileMap.get("USER:legacyAwsEmr").getProvisioner().getTotalProcessingCpusLabel());
+
+      // Listing namespace profiles with includeSystem=true succeeds and scopes system backfill
+      // to NamespaceId.SYSTEM (not duplicated into NamespaceId.DEFAULT)
+      List<Profile> allProfiles = listProfiles(NamespaceId.DEFAULT, true, HttpURLConnection.HTTP_OK);
+      Map<String, Profile> allProfileMap = allProfiles.stream()
+          .collect(Collectors.toMap(Profile::getScopedName, Function.identity()));
+      Assert.assertTrue(allProfileMap.containsKey("SYSTEM:" + Profile.NATIVE_NAME));
+      Assert.assertEquals(ProvisionerInfo.DEFAULT_PROCESSING_CPUS_LABEL,
+          allProfileMap.get("SYSTEM:legacySysAwsEmr")
+              .getProvisioner().getTotalProcessingCpusLabel());
+      Assert.assertEquals(MockProvisionerWithCpus.TEST_LABEL,
+          allProfileMap.get("SYSTEM:legacySysHealthy")
+              .getProvisioner().getTotalProcessingCpusLabel());
+
+      // Verify healthy system profile was backfilled in system scope, not copied into default
+      List<Profile> nsOnlyAfterSystemList =
+          listProfiles(NamespaceId.DEFAULT, false, HttpURLConnection.HTTP_OK);
+      Assert.assertEquals(3, nsOnlyAfterSystemList.size());
+      Assert.assertEquals(MockProvisionerWithCpus.TEST_LABEL,
+          profileService.getProfile(healthySysLegacyId)
+              .getProvisioner().getTotalProcessingCpusLabel());
+
+      // Verify orphaned profiles were not mutated in ProfileStore on read
+      Assert.assertNull(profileService.getProfile(orphanedRemoteHadoopId)
+          .getProvisioner().getTotalProcessingCpusLabel());
+      Assert.assertNull(profileService.getProfile(orphanedAwsEmrId)
+          .getProvisioner().getTotalProcessingCpusLabel());
+      Assert.assertNull(profileService.getProfile(orphanedSysEmrId)
+          .getProvisioner().getTotalProcessingCpusLabel());
+
+      // Listing system profiles directly also succeeds
+      List<Profile> sysProfiles = listSystemProfiles(HttpURLConnection.HTTP_OK);
+      Map<String, Profile> sysProfileMap = sysProfiles.stream()
+          .collect(Collectors.toMap(Profile::getScopedName, Function.identity()));
+      Assert.assertEquals(ProvisionerInfo.DEFAULT_PROCESSING_CPUS_LABEL,
+          sysProfileMap.get("SYSTEM:legacySysAwsEmr")
+              .getProvisioner().getTotalProcessingCpusLabel());
+
+      // Reading single orphaned profiles and status succeeds
+      Profile actualRemoteHadoop = getProfile(orphanedRemoteHadoopId, HttpURLConnection.HTTP_OK)
+          .get();
+      Assert.assertEquals("remote-hadoop", actualRemoteHadoop.getProvisioner().getName());
+      Assert.assertEquals(ProvisionerInfo.DEFAULT_PROCESSING_CPUS_LABEL,
+          actualRemoteHadoop.getProvisioner().getTotalProcessingCpusLabel());
+      Assert.assertEquals(ProfileStatus.ENABLED,
+          getProfileStatus(orphanedRemoteHadoopId, HttpURLConnection.HTTP_OK).get());
+
+      Profile actualAwsEmr = getProfile(orphanedAwsEmrId, HttpURLConnection.HTTP_OK).get();
+      Assert.assertEquals("aws-emr", actualAwsEmr.getProvisioner().getName());
+      Assert.assertEquals(ProvisionerInfo.DEFAULT_PROCESSING_CPUS_LABEL,
+          actualAwsEmr.getProvisioner().getTotalProcessingCpusLabel());
+
+      Profile actualSysEmr = getSystemProfile(
+          orphanedSysEmrId.getProfile(), HttpURLConnection.HTTP_OK).get();
+      Assert.assertEquals("aws-emr", actualSysEmr.getProvisioner().getName());
+      Assert.assertEquals(ProvisionerInfo.DEFAULT_PROCESSING_CPUS_LABEL,
+          actualSysEmr.getProvisioner().getTotalProcessingCpusLabel());
+
+      // Creating or updating profiles referencing missing provisioners still returns HTTP 400
+      Profile newRemoteHadoop = new Profile("newRemoteHadoop", "New", "desc",
+          new ProvisionerInfo("remote-hadoop", PROPERTY_SUMMARIES));
+      putProfile(NamespaceId.DEFAULT.profile(newRemoteHadoop.getName()), newRemoteHadoop,
+          HttpURLConnection.HTTP_BAD_REQUEST);
+      putProfile(orphanedRemoteHadoopId, orphanedRemoteHadoop, HttpURLConnection.HTTP_BAD_REQUEST);
+      Profile newSysEmr = new Profile("newSysEmr", "New Sys", "desc", EntityScope.SYSTEM,
+          new ProvisionerInfo("aws-emr", PROPERTY_SUMMARIES));
+      putSystemProfile(newSysEmr.getName(), newSysEmr, HttpURLConnection.HTTP_BAD_REQUEST);
+      putSystemProfile(orphanedSysEmrId.getProfile(), orphanedSysEmr,
+          HttpURLConnection.HTTP_BAD_REQUEST);
+
+      // Disabling and deleting orphaned profiles succeeds
+      deleteProfile(orphanedRemoteHadoopId, HttpURLConnection.HTTP_CONFLICT);
+      disableProfile(orphanedRemoteHadoopId, HttpURLConnection.HTTP_OK);
+      Assert.assertEquals(ProfileStatus.DISABLED,
+          getProfileStatus(orphanedRemoteHadoopId, HttpURLConnection.HTTP_OK).get());
+      deleteProfile(orphanedRemoteHadoopId, HttpURLConnection.HTTP_OK);
+      getProfile(orphanedRemoteHadoopId, HttpURLConnection.HTTP_NOT_FOUND);
+
+      disableProfile(orphanedAwsEmrId, HttpURLConnection.HTTP_OK);
+      deleteProfile(orphanedAwsEmrId, HttpURLConnection.HTTP_OK);
+      getProfile(orphanedAwsEmrId, HttpURLConnection.HTTP_NOT_FOUND);
+
+      disableSystemProfile(orphanedSysEmrId.getProfile(), HttpURLConnection.HTTP_OK);
+      deleteSystemProfile(orphanedSysEmrId.getProfile(), HttpURLConnection.HTTP_OK);
+      getSystemProfile(orphanedSysEmrId.getProfile(), HttpURLConnection.HTTP_NOT_FOUND);
+
+      // Healthy profile remains intact and listed cleanly
+      List<Profile> remaining = listProfiles(NamespaceId.DEFAULT, false, HttpURLConnection.HTTP_OK);
+      Assert.assertEquals(1, remaining.size());
+      Assert.assertEquals(healthyUser.getName(), remaining.get(0).getName());
+    } finally {
+      cleanupProfileIfExists(profileService, healthyUserId);
+      cleanupProfileIfExists(profileService, orphanedRemoteHadoopId);
+      cleanupProfileIfExists(profileService, orphanedAwsEmrId);
+      cleanupProfileIfExists(profileService, orphanedSysEmrId);
+      cleanupProfileIfExists(profileService, healthySysLegacyId);
+    }
+  }
+
+  private Profile createLegacyProfileWithoutCpuLabel(String name, String label,
+      String provisionerName, EntityScope scope) {
+    ProvisionerInfo provisionerInfo = new ProvisionerInfo(provisionerName, PROPERTY_SUMMARIES);
+    provisionerInfo.setTotalProcessingCpusLabel(null);
+    return new Profile(name, label, "legacy profile", scope, provisionerInfo);
+  }
+
+  private void cleanupProfileIfExists(ProfileService profileService, ProfileId profileId)
+      throws Exception {
+    try {
+      Profile existing = profileService.getProfile(profileId);
+      if (existing.getStatus() == ProfileStatus.ENABLED) {
+        profileService.disableProfile(profileId);
+      }
+      profileService.deleteProfile(profileId);
+    } catch (NotFoundException e) {
+      // Already deleted during test
+    }
   }
 
 }

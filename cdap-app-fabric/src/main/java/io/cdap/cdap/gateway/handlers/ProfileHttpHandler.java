@@ -25,6 +25,7 @@ import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.internal.profile.ProfileService;
 import io.cdap.cdap.internal.provision.ProvisioningService;
+import io.cdap.cdap.proto.EntityScope;
 import io.cdap.cdap.proto.element.EntityType;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.ProfileId;
@@ -59,6 +60,8 @@ import javax.ws.rs.PUT;
 import javax.ws.rs.Path;
 import javax.ws.rs.PathParam;
 import javax.ws.rs.QueryParam;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * {@link io.cdap.http.HttpHandler} for managing profiles.
@@ -66,6 +69,7 @@ import javax.ws.rs.QueryParam;
 @Path(Constants.Gateway.API_VERSION_3)
 public class ProfileHttpHandler extends AbstractHttpHandler {
 
+  private static final Logger LOG = LoggerFactory.getLogger(ProfileHttpHandler.class);
   private static final Gson GSON = new GsonBuilder().create();
 
   private final AccessEnforcer accessEnforcer;
@@ -290,23 +294,35 @@ public class ProfileHttpHandler extends AbstractHttpHandler {
   }
 
   private List<Profile> verifyCpuLabelsProfiles(List<Profile> profileList, NamespaceId namespaceId)
-      throws BadRequestException,
-      MethodNotAllowedException {
+      throws BadRequestException, MethodNotAllowedException {
     List<Profile> verifiedProfiles = new ArrayList<>();
     for (Profile profile : profileList) {
-      ProfileId profileId = getValidatedProfile(namespaceId, profile.getName());
+      NamespaceId profileNamespace =
+          profile.getScope() == EntityScope.SYSTEM ? NamespaceId.SYSTEM : namespaceId;
+      ProfileId profileId = getValidatedProfile(profileNamespace, profile.getName());
       verifiedProfiles.add(verifyCpuLabelsProfile(profile, profileId));
     }
     return verifiedProfiles;
   }
 
   private Profile verifyCpuLabelsProfile(Profile profile, ProfileId profileId)
-      throws BadRequestException,
-      MethodNotAllowedException {
-    if (profile.getProvisioner().getTotalProcessingCpusLabel() == null) {
-      String label = getTotalProcessingCpusLabel(profile.getProvisioner());
-      profile.getProvisioner().setTotalProcessingCpusLabel(label);
-      //Native profile updates are not allowed
+      throws MethodNotAllowedException {
+    ProvisionerInfo provisionerInfo = profile.getProvisioner();
+    if (provisionerInfo.getTotalProcessingCpusLabel() == null) {
+      Map<String, String> properties =
+          convertProvisionerProperties(provisionerInfo.getProperties());
+      String label;
+      try {
+        label = provisioningService.getTotalProcessingCpusLabel(
+            provisionerInfo.getName(), properties);
+      } catch (NotFoundException e) {
+        LOG.warn("Provisioner '{}' for profile '{}' does not exist; returning default CPU label "
+            + "without persisting.", provisionerInfo.getName(), profileId);
+        provisionerInfo.setTotalProcessingCpusLabel(ProvisionerInfo.DEFAULT_PROCESSING_CPUS_LABEL);
+        return profile;
+      }
+      provisionerInfo.setTotalProcessingCpusLabel(label);
+      // Native profile updates are not allowed
       if (!profileId.equals(ProfileId.NATIVE)) {
         profileService.saveProfile(profileId, profile);
       }
