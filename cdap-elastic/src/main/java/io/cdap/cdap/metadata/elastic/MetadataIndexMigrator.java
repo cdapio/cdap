@@ -227,7 +227,6 @@ public final class MetadataIndexMigrator {
   private final long retryDelayMillis;
   @Nullable
   private final String exportId;
-  private boolean writeBlockApplied;
 
   /**
    * Creates a migrator.
@@ -361,12 +360,22 @@ public final class MetadataIndexMigrator {
    *
    * <p>Succeeds only when all documents are exported ({@link Status#OK}) or the index does not
    * exist ({@link Status#EMPTY}). If the cluster or index is not usable, writes the diagnostic
-   * manifest, unblocks writes if applied, and throws {@link IOException} so the old cluster is
+   * manifest, unblocks writes, and throws {@link IOException} so the old cluster is
    * kept in use.
    *
    * @throws IOException if the export is incomplete or the directory cannot be written
    */
   void exportIndex() throws IOException {
+    try {
+      export();
+    } catch (IOException | RuntimeException e) {
+      // The migration does not continue, and the old cluster stays in use.
+      unblockWrites();
+      throw e;
+    }
+  }
+
+  private void export() throws IOException {
     Files.createDirectories(dir);
     if (Files.exists(dir.resolve(IMPORT_COMPLETE_FILE))) {
       LOG.info("The import completed before. Nothing to export.");
@@ -381,19 +390,10 @@ public final class MetadataIndexMigrator {
       return;
     }
 
-    writeBlockApplied = false;
-    Manifest manifest;
-    try {
-      manifest = exportWhenUsable();
-      writeAtomically(dir.resolve(MANIFEST_FILE), manifest.toString());
-    } catch (IOException | RuntimeException e) {
-      // Without a manifest the migration does not continue, and the old cluster stays in use.
-      unblockWritesIfApplied();
-      throw e;
-    }
+    Manifest manifest = exportWhenUsable();
+    writeAtomically(dir.resolve(MANIFEST_FILE), manifest.toString());
     LOG.info("Export finished: {}", manifest);
     if (manifest.getStatus() == Status.UNAVAILABLE || manifest.getStatus() == Status.PARTIAL) {
-      unblockWritesIfApplied();
       throw new IOException("Incomplete export of index " + indexName + ": " + manifest);
     }
   }
@@ -670,19 +670,10 @@ public final class MetadataIndexMigrator {
   private boolean setWriteBlock(boolean blocked) {
     JsonObject settings = new JsonObject();
     settings.addProperty("index.blocks.write", blocked);
-    if (blocked) {
-      // Mark before sending so a response timeout after the cluster applied the block still
-      // triggers an idempotent unblock on cleanup.
-      writeBlockApplied = true;
-    }
     try {
       HttpResponse response = request("PUT", Arrays.asList(indexName, "_settings"), settings);
       if (response.isSuccess()) {
-        writeBlockApplied = blocked;
         return true;
-      }
-      if (blocked) {
-        writeBlockApplied = false;
       }
       LOG.warn("Unable to set the write block of index {} to {}: {}", indexName, blocked, response);
       return false;
@@ -693,10 +684,11 @@ public final class MetadataIndexMigrator {
     }
   }
 
-  private void unblockWritesIfApplied() {
-    if (!writeBlockApplied) {
-      return;
-    }
+  /**
+   * Allows writes to the index again. Always runs after a failed export, because an earlier
+   * export process that was killed can have blocked writes without this process knowing it.
+   */
+  private void unblockWrites() {
     boolean interrupted = Thread.interrupted();
     try {
       setWriteBlock(false);
