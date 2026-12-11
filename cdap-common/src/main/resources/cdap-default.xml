@@ -586,12 +586,14 @@
 
   <property>
     <name>app.program.user.jvm.opts.allowed.properties</name>
-    <value>user.timezone,file.encoding</value>
+    <value></value>
     <description>
-      Comma-separated allowlist of Java system property keys that may be supplied
-      via the user runtime argument system.program.jvm.opts (as -Dkey=value).
-      Internal CDAP configuration keys and security-sensitive JVM/logging/framework
-      properties are always blocked regardless of this setting.
+      Optional comma-separated allowlist of Java system property keys that may be supplied
+      via the user runtime argument system.program.jvm.opts (as -Dkey=value). When empty,
+      all system properties that pass syntax validation and are not on the immutable
+      security blocklist are permitted. Internal CDAP configuration keys and
+      security-sensitive JVM/logging/framework properties are always blocked regardless of
+      this setting.
     </description>
   </property>
 
@@ -600,8 +602,9 @@
     <value></value>
     <description>
       Optional comma-separated operator allowlist of exact non-property JVM option tokens
-      (for example, -XX:+UseG1GC,-Xss4m) permitted in user-supplied JVM options during
-      migration. Empty by default (fail-closed). Security-sensitive flags such as
+      (for example, -XX:+UseG1GC,-Xss4m) permitted in user-supplied JVM options. When empty,
+      all non-property flags that pass syntax validation and are not on the immutable
+      security blocklist are permitted. Security-sensitive flags such as
       -XX:OnOutOfMemoryError, -XX:OnError, -javaagent, -agentpath, -agentlib, -Xbootclasspath,
       -Xlog, -XX:Flags, -Xmx, -Xms, and @argfiles are always blocked regardless of this setting.
     </description>
