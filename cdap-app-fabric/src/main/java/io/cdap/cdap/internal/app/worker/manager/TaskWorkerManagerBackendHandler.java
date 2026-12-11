@@ -81,10 +81,13 @@ public class TaskWorkerManagerBackendHandler extends ChannelInboundHandlerAdapte
       // STEP 1: Update worker availability, rejection cooldown, or activity from the response.
       HttpResponse resp = (HttpResponse) msg;
 
-      if (isTerminating(resp)) {
-        // The worker restarts after this response, whatever its status code: back off instead of
-        // routing to it again or adopting its lease. This releases the slot now.
-        leaseManager.markUnavailable(targetWorkerAddress, "a TERMINATING status");
+      boolean terminating = isTerminating(resp);
+      if (terminating || resp.status().code() == HttpResponseStatus.SERVICE_UNAVAILABLE.code()) {
+        // A terminating worker restarts after this response, and a 503 means the worker is
+        // unavailable (e.g. client token validation failed): back off instead of routing to it
+        // again or adopting its lease. This releases the slot now.
+        leaseManager.markUnavailable(targetWorkerAddress,
+            terminating ? "a TERMINATING status" : "a 503 response");
         decremented = true;
       } else if (resp.status().code() == HttpResponseStatus.TOO_MANY_REQUESTS.code()) {
         String leasedNamespace =
