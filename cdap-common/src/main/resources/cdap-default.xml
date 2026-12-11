@@ -5813,14 +5813,6 @@
   </property>
 
   <property>
-    <name>task.worker.manager.probe.k8s.readiness.http.scheme</name>
-    <value>HTTPS</value>
-    <description>
-      Protocol scheme used by the task worker manager readiness probe.
-    </description>
-  </property>
-
-  <property>
     <name>task.worker.manager.probe.k8s.readiness.period.seconds</name>
     <value>2</value>
     <description>

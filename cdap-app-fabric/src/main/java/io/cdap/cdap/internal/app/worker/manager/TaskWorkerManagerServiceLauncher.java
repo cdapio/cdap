@@ -54,6 +54,8 @@ import org.slf4j.LoggerFactory;
 public class TaskWorkerManagerServiceLauncher extends AbstractScheduledService {
 
   private static final Logger LOG = LoggerFactory.getLogger(TaskWorkerManagerServiceLauncher.class);
+  // Readiness probe scheme key, relative to Constants.TaskWorkerManager.PROBE_PREFIX.
+  private static final String READINESS_HTTP_SCHEME = "k8s.readiness.http.scheme";
 
   private final CConfiguration cConf;
   private final Configuration hConf;
@@ -178,8 +180,7 @@ public class TaskWorkerManagerServiceLauncher extends AbstractScheduledService {
           if (cConf.getBoolean(Constants.TaskWorkerManager.PROBE_ENABLED)
               && twillPreparer instanceof ExtendedTwillPreparer) {
             twillPreparer = ((ExtendedTwillPreparer) twillPreparer).addProbes(
-                TaskWorkerManagerTwillRunnable.class.getSimpleName(),
-                cConf.getPropsWithPrefix(Constants.TaskWorkerManager.PROBE_PREFIX));
+                TaskWorkerManagerTwillRunnable.class.getSimpleName(), getProbeConfig(cConf));
           }
 
           // No SecurityContext: the manager runs under the system service account so it can
@@ -211,5 +212,18 @@ public class TaskWorkerManagerServiceLauncher extends AbstractScheduledService {
     } catch (IOException e) {
       LOG.warn("Failed to cleanup directory {}", dir, e);
     }
+  }
+
+  /**
+   * Returns the probe configuration for the manager. The readiness probe scheme always follows
+   * internal SSL, since the manager serves HTTPS only when it is enabled and a probe with the
+   * other scheme would never pass.
+   */
+  private static Map<String, String> getProbeConfig(CConfiguration cConf) {
+    Map<String, String> probeConfig =
+        cConf.getPropsWithPrefix(Constants.TaskWorkerManager.PROBE_PREFIX);
+    probeConfig.put(READINESS_HTTP_SCHEME,
+        cConf.getBoolean(Constants.Security.SSL.INTERNAL_ENABLED) ? "HTTPS" : "HTTP");
+    return probeConfig;
   }
 }
