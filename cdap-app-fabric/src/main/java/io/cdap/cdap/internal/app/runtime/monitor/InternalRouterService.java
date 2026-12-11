@@ -54,8 +54,10 @@ public class InternalRouterService extends AbstractIdleService {
       DiscoveryService discoveryService,
       InternalServiceRoutingHandler handler,
       CommonNettyHttpServiceFactory commonNettyHttpServiceFactory) {
+    // InternalRouterService proxies requests from workers verbatim to downstream CDAP services,
+    // which perform worker credential decryption and URI exemption validation on the unwrapped path.
     NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(
-            Service.INTERNAL_ROUTER)
+            Service.INTERNAL_ROUTER, false)
         .setHttpHandlers(Collections.singleton(handler))
         .setChannelPipelineModifier(new ChannelPipelineModifier() {
           @Override
