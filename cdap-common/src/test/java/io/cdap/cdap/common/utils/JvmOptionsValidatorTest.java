@@ -37,7 +37,6 @@ public class JvmOptionsValidatorTest {
         "-Duser.timezone=America/New_York -Dfile.encoding=UTF-8");
     JvmOptionsValidator.validateUserJvmOptions(cConf,
         "-Dhttps.proxyHost=proxy.internal -Dhttps.proxyPort=8080 "
-            + "-Dhttp.nonProxyHosts=127.0.0.1|localhost|*.internal "
             + "-XX:+UseG1GC -Xss4m -Dcustom.app.flag=true");
 
     cConf.unset(Constants.AppFabric.PROGRAM_USER_JVM_OPTS_ALLOWED_PROPERTIES);
@@ -156,6 +155,8 @@ public class JvmOptionsValidatorTest {
         "-Duser.timezone=`id`",
         "-Duser.timezone=UTC;id",
         "-Duser.timezone=UTC|cat",
+        "-Dhttp.nonProxyHosts=localhost|cat",
+        "-Dhttp.nonProxyHosts=*.internal",
         "-Duser.timezone=UTC&id",
         "-Duser.timezone=\"UTC\"",
         "-Duser.timezone='UTC'",
