@@ -1073,6 +1073,143 @@ public class TaskWorkerManagerHandlersTest {
     inboundClientChannel.finishAndReleaseAll();
   }
 
+  @Test
+  public void testServiceUnavailableBacksOffWorker() {
+    AtomicLong clock = new AtomicLong();
+    TaskWorkerLeaseManager leaseManager =
+        new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 1, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
+    EmbeddedChannel inboundClientChannel = new EmbeddedChannel();
+    EmbeddedChannel workerChannel = backendChannel(inboundClientChannel, leaseManager);
+
+    writeResponse(workerChannel,
+        new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.SERVICE_UNAVAILABLE));
+
+    HttpResponse relayed = inboundClientChannel.readOutbound();
+    assertEquals(HttpResponseStatus.SERVICE_UNAVAILABLE, relayed.status());
+    assertEquals(0, worker.getInflightRequests());
+    assertNull(worker.getLeasedNamespace());
+    assertFalse(worker.snapshot().isAvailableFor(null, clock.get()));
+    assertFalse(worker.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(10) - 1L));
+    assertTrue(worker.snapshot().isAvailableFor(null, TimeUnit.SECONDS.toNanos(10)));
+    clock.set(TimeUnit.SECONDS.toNanos(10) - 1L);
+    assertNull(leaseManager.acquireSlot("namespace-A"));
+    clock.set(TimeUnit.SECONDS.toNanos(10));
+    assertEquals("worker1:8080", leaseManager.acquireSlot("namespace-A"));
+    inboundClientChannel.finishAndReleaseAll();
+    workerChannel.finishAndReleaseAll();
+  }
+
+  @Test
+  public void testServiceUnavailableSendsRetryToAnotherWorker() {
+    AtomicLong clock = new AtomicLong();
+    TaskWorkerLeaseManager leaseManager =
+        new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
+    TaskWorkerStatus worker1 = new TaskWorkerStatus("namespace-A", 1, null, 0L);
+    TaskWorkerStatus worker2 = new TaskWorkerStatus(null, 0, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker1);
+    leaseManager.getRegistry().put("worker2:8080", worker2);
+
+    EmbeddedChannel firstCaller = new EmbeddedChannel();
+    EmbeddedChannel firstWorkerChannel = backendChannel(firstCaller, leaseManager);
+    writeResponse(firstWorkerChannel,
+        new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.SERVICE_UNAVAILABLE));
+
+    HttpResponse firstResponse = firstCaller.readOutbound();
+    assertEquals(HttpResponseStatus.SERVICE_UNAVAILABLE, firstResponse.status());
+
+    String retryWorker = leaseManager.acquireSlot("namespace-A");
+    assertEquals("worker2:8080", retryWorker);
+
+    EmbeddedChannel retryCaller = new EmbeddedChannel();
+    EmbeddedChannel secondWorkerChannel = new EmbeddedChannel(
+        backendHandler(retryCaller, leaseManager, retryWorker));
+    writeResponse(secondWorkerChannel,
+        new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK));
+
+    HttpResponse retryResponse = retryCaller.readOutbound();
+    assertEquals(HttpResponseStatus.OK, retryResponse.status());
+    assertEquals("namespace-A", worker2.getLeasedNamespace());
+    assertEquals(0, worker2.getInflightRequests());
+    firstCaller.finishAndReleaseAll();
+    firstWorkerChannel.finishAndReleaseAll();
+    retryCaller.finishAndReleaseAll();
+    secondWorkerChannel.finishAndReleaseAll();
+  }
+
+  @Test
+  public void testServiceUnavailableReleasesOneSlot() {
+    AtomicLong clock = new AtomicLong();
+    TaskWorkerLeaseManager leaseManager =
+        new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 2, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
+    EmbeddedChannel inboundClientChannel = new EmbeddedChannel();
+    EmbeddedChannel workerChannel = backendChannel(inboundClientChannel, leaseManager);
+
+    workerChannel.writeInbound(
+        new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.SERVICE_UNAVAILABLE));
+    assertEquals(1, worker.getInflightRequests());
+    assertFalse(worker.snapshot().isAvailableFor(null, clock.get()));
+    assertNull(worker.getLeasedNamespace());
+
+    // LastHttpContent and channel close must not decrement a second time.
+    workerChannel.writeInbound(LastHttpContent.EMPTY_LAST_CONTENT);
+    workerChannel.close();
+    assertEquals(1, worker.getInflightRequests());
+
+    HttpResponse relayed = inboundClientChannel.readOutbound();
+    assertEquals(HttpResponseStatus.SERVICE_UNAVAILABLE, relayed.status());
+    inboundClientChannel.finishAndReleaseAll();
+  }
+
+  @Test
+  public void testForbiddenKeepsWorkerInRotation() {
+    AtomicLong clock = new AtomicLong(100L);
+    TaskWorkerLeaseManager leaseManager =
+        new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 1, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
+    EmbeddedChannel inboundClientChannel = new EmbeddedChannel();
+    EmbeddedChannel workerChannel = backendChannel(inboundClientChannel, leaseManager);
+
+    writeResponse(workerChannel,
+        new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.FORBIDDEN));
+
+    HttpResponse relayed = inboundClientChannel.readOutbound();
+    assertEquals(HttpResponseStatus.FORBIDDEN, relayed.status());
+    assertEquals("namespace-A", worker.getLeasedNamespace());
+    assertEquals(0, worker.getInflightRequests());
+    assertTrue(worker.snapshot().isAvailableFor("namespace-A", clock.get()));
+    assertEquals("worker1:8080", leaseManager.acquireSlot("namespace-A"));
+    inboundClientChannel.finishAndReleaseAll();
+    workerChannel.finishAndReleaseAll();
+  }
+
+  @Test
+  public void testServerErrorWithoutTerminatingKeepsWorkerInRotation() {
+    AtomicLong clock = new AtomicLong(100L);
+    TaskWorkerLeaseManager leaseManager =
+        new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
+    TaskWorkerStatus worker = new TaskWorkerStatus("namespace-A", 1, null, 0L);
+    leaseManager.getRegistry().put("worker1:8080", worker);
+    EmbeddedChannel inboundClientChannel = new EmbeddedChannel();
+    EmbeddedChannel workerChannel = backendChannel(inboundClientChannel, leaseManager);
+
+    writeResponse(workerChannel, workerResponse(
+        HttpResponseStatus.INTERNAL_SERVER_ERROR, TaskWorkerState.RUNNING.name()));
+
+    HttpResponse relayed = inboundClientChannel.readOutbound();
+    assertEquals(HttpResponseStatus.INTERNAL_SERVER_ERROR, relayed.status());
+    assertEquals("namespace-A", worker.getLeasedNamespace());
+    assertEquals(0, worker.getInflightRequests());
+    assertTrue(worker.snapshot().isAvailableFor("namespace-A", clock.get()));
+    assertEquals("worker1:8080", leaseManager.acquireSlot("namespace-A"));
+    inboundClientChannel.finishAndReleaseAll();
+    workerChannel.finishAndReleaseAll();
+  }
+
   private static EmbeddedChannel backendChannel(EmbeddedChannel inboundClientChannel,
       TaskWorkerLeaseManager leaseManager) {
     return new EmbeddedChannel(
