@@ -263,7 +263,7 @@ public class OAuthHandler extends AbstractSystemHttpServiceHandler {
 
       if (response.getResponseCode() != HttpURLConnection.HTTP_OK) {
         LOG.warn("Refresh token request for provider {} failed with status {}", provider, response.getResponseCode());
-        throw new OAuthServiceException(mapUpstreamErrorStatus(response.getResponseCode()),
+        throw new OAuthServiceException(statusForProviderError(response.getResponseCode()),
             "Request for refresh token did not return 200. Response code: " + response.getResponseCode());
       }
 
@@ -337,7 +337,7 @@ public class OAuthHandler extends AbstractSystemHttpServiceHandler {
 
     if (response.getResponseCode() != HttpURLConnection.HTTP_OK) {
       LOG.warn("Access token request for provider {} failed with status {}", provider, response.getResponseCode());
-      throw new OAuthServiceException(mapUpstreamErrorStatus(response.getResponseCode()),
+      throw new OAuthServiceException(statusForProviderError(response.getResponseCode()),
           "Request for access token did not return 200. Response code: " + response.getResponseCode(),
           null, true);
     }
@@ -667,8 +667,8 @@ public class OAuthHandler extends AbstractSystemHttpServiceHandler {
     }
   }
 
-  private static int mapUpstreamErrorStatus(int upstreamStatus) {
-    return HttpCodes.isRetryable(upstreamStatus)
+  private static int statusForProviderError(int providerStatus) {
+    return HttpCodes.isRetryable(providerStatus)
         ? HttpURLConnection.HTTP_BAD_GATEWAY : HttpURLConnection.HTTP_BAD_REQUEST;
   }
 
