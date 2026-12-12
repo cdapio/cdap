@@ -726,8 +726,8 @@ public class ProgramLifecycleService {
               profileId.getProfile(), profileId.getNamespace(),
               programId.toString()), profileId);
     }
-    if (userProgramLaunchDisabled && profileId == ProfileId.NATIVE
-        && programId.getNamespaceId() != NamespaceId.SYSTEM) {
+    if (userProgramLaunchDisabled && ProfileId.NATIVE.equals(profileId)
+        && !NamespaceId.SYSTEM.equals(programId.getNamespaceId())) {
       throw new ProgramRunForbiddenException(programId);
     }
     ProvisionerDetail spec = provisioningService.getProvisionerDetail(
