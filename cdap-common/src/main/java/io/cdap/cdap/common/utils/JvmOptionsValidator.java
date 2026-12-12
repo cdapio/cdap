@@ -28,28 +28,18 @@ import javax.annotation.Nullable;
 /**
  * Validates JVM options and MasterEnvironment Spark configs supplied to CDAP program containers.
  *
- * <p>User-supplied JVM options (such as {@code system.program.jvm.opts}) are restricted to a strict
- * allowlist of {@code -D<key>[=<value>]} system properties (and optional operator-configured exact
- * non-property flags) with safe keys and values to prevent JVM flag injection (e.g.,
- * {@code -XX:OnOutOfMemoryError}, {@code -javaagent}, {@code -Xmx}), {@link CConfiguration}
- * variable substitution hijacking, class-loading / native-library property injection, and OS
- * command injection.
+ * <p>User-supplied JVM options (such as {@code system.program.jvm.opts}) are validated against
+ * strict syntax rules (no whitespace/quotes/shell metacharacters/variable expansion) and an
+ * immutable blocklist of dangerous JVM flags and sensitive system properties to prevent JVM flag
+ * injection (e.g., {@code -XX:OnOutOfMemoryError}, {@code -javaagent}, {@code -Xmx}),
+ * {@link CConfiguration} variable substitution hijacking, class-loading / native-library property
+ * injection, and OS command injection. Operators may optionally restrict permitted keys or flags
+ * further via {@link Constants.AppFabric#PROGRAM_USER_JVM_OPTS_ALLOWED_PROPERTIES} and
+ * {@link Constants.AppFabric#PROGRAM_USER_JVM_OPTS_ALLOWED_FLAGS}.
  */
 public final class JvmOptionsValidator {
 
   private static final String DEFAULT_OPTION_NAME = "system.program.jvm.opts";
-
-  private static final String[] DEFAULT_ALLOWED_USER_PROPERTIES = {
-      "user.timezone",
-      "file.encoding"
-  };
-
-  /**
-   * Default allowlist of non-sensitive Java system properties permitted in user-supplied
-   * {@code system.program.jvm.opts} when no {@link CConfiguration} override is provided.
-   */
-  public static final Set<String> DEFAULT_ALLOWED_USER_PROPERTY_KEYS =
-      ImmutableSet.copyOf(DEFAULT_ALLOWED_USER_PROPERTIES);
 
   /**
    * Strict regexes for user-supplied JVM option tokens (no whitespace, quotes, shell
@@ -193,10 +183,10 @@ public final class JvmOptionsValidator {
   }
 
   /**
-   * Validates user-supplied JVM options (e.g. {@code system.program.jvm.opts}) against a strict
-   * allowlist configured via {@link Constants.AppFabric#PROGRAM_USER_JVM_OPTS_ALLOWED_PROPERTIES}
-   * (defaulting to {@link #DEFAULT_ALLOWED_USER_PROPERTY_KEYS} when unset) and optional exact
-   * non-property flags via {@link Constants.AppFabric#PROGRAM_USER_JVM_OPTS_ALLOWED_FLAGS}.
+   * Validates user-supplied JVM options (e.g. {@code system.program.jvm.opts}) against syntax rules
+   * and an immutable blocklist of dangerous properties/flags, plus optional operator allowlists
+   * configured via {@link Constants.AppFabric#PROGRAM_USER_JVM_OPTS_ALLOWED_PROPERTIES} and
+   * {@link Constants.AppFabric#PROGRAM_USER_JVM_OPTS_ALLOWED_FLAGS}.
    *
    * @param cConf {@link CConfiguration} providing the operator allowlist and config keys
    * @param jvmOpts raw JVM options string from user runtime arguments, preferences, or schedules
@@ -213,8 +203,10 @@ public final class JvmOptionsValidator {
    *
    * <p>Every property key is checked against an immutable set of dangerous JVM/framework prefixes
    * and against {@code cConf.getRaw(key)} to prevent overriding {@code ${var}} substitutions inside
-   * container {@code cConf.xml}. Optional operator-allowlisted non-property flags are likewise
-   * checked against an immutable set of dangerous JVM flags.
+   * container {@code cConf.xml}. Non-property flags are likewise checked against an immutable set of
+   * dangerous JVM flags. When {@link Constants.AppFabric#PROGRAM_USER_JVM_OPTS_ALLOWED_PROPERTIES}
+   * or {@link Constants.AppFabric#PROGRAM_USER_JVM_OPTS_ALLOWED_FLAGS} is non-empty, only tokens
+   * listed in the corresponding allowlist are permitted.
    *
    * @param cConf {@link CConfiguration} providing operator allowlists and config keys
    * @param jvmOpts raw JVM options string from user runtime arguments, preferences, or schedules
@@ -236,8 +228,7 @@ public final class JvmOptionsValidator {
     }
 
     Set<String> allowedKeys = ImmutableSet.copyOf(cConf.getTrimmedStrings(
-        Constants.AppFabric.PROGRAM_USER_JVM_OPTS_ALLOWED_PROPERTIES,
-        DEFAULT_ALLOWED_USER_PROPERTIES));
+        Constants.AppFabric.PROGRAM_USER_JVM_OPTS_ALLOWED_PROPERTIES));
     Set<String> allowedFlags = ImmutableSet.copyOf(cConf.getTrimmedStrings(
         Constants.AppFabric.PROGRAM_USER_JVM_OPTS_ALLOWED_FLAGS));
     String[] tokens = trimmed.split("[ \t]+");
@@ -250,11 +241,11 @@ public final class JvmOptionsValidator {
           throw new IllegalArgumentException(
               String.format("JVM option '%s' is not allowed in %s.", token, optLabel));
         }
-        if (!SAFE_NON_PROPERTY_FLAG.matcher(token).matches() || !allowedFlags.contains(token)) {
+        if (!SAFE_NON_PROPERTY_FLAG.matcher(token).matches()
+            || (!allowedFlags.isEmpty() && !allowedFlags.contains(token))) {
           throw new IllegalArgumentException(
               String.format(
-                  "Invalid user JVM option '%s' in %s: only allowlisted -D<key>[=<value>] system "
-                      + "properties (or explicitly allowlisted flags in %s) are permitted.",
+                  "Invalid user JVM option '%s' in %s: disallowed flag or not in %s.",
                   token, optLabel, Constants.AppFabric.PROGRAM_USER_JVM_OPTS_ALLOWED_FLAGS));
         }
         continue;
@@ -280,7 +271,7 @@ public final class JvmOptionsValidator {
         throw new IllegalArgumentException(
             String.format("System property '%s' is not allowed in %s.", key, optLabel));
       }
-      if (!allowedKeys.contains(key)) {
+      if (!allowedKeys.isEmpty() && !allowedKeys.contains(key)) {
         throw new IllegalArgumentException(
             String.format(
                 "System property '%s' is not in the allowed list (%s) for %s.",

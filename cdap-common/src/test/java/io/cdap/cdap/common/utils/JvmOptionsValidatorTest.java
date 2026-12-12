@@ -35,9 +35,13 @@ public class JvmOptionsValidatorTest {
     JvmOptionsValidator.validateUserJvmOptions(cConf, "-Duser.timezone=UTC");
     JvmOptionsValidator.validateUserJvmOptions(cConf,
         "-Duser.timezone=America/New_York -Dfile.encoding=UTF-8");
+    JvmOptionsValidator.validateUserJvmOptions(cConf,
+        "-Dhttps.proxyHost=proxy.internal -Dhttps.proxyPort=8080 "
+            + "-XX:+UseG1GC -Xss4m -Dcustom.app.flag=true");
 
     cConf.unset(Constants.AppFabric.PROGRAM_USER_JVM_OPTS_ALLOWED_PROPERTIES);
-    JvmOptionsValidator.validateUserJvmOptions(cConf, "-Duser.timezone=UTC");
+    cConf.unset(Constants.AppFabric.PROGRAM_USER_JVM_OPTS_ALLOWED_FLAGS);
+    JvmOptionsValidator.validateUserJvmOptions(cConf, "-Duser.timezone=UTC -XX:+UseG1GC");
   }
 
   @Test(expected = NullPointerException.class)
@@ -65,16 +69,18 @@ public class JvmOptionsValidatorTest {
   }
 
   @Test
-  public void testEmptyAllowlistRejectsAllUserProperties() {
+  public void testEmptyAllowlistUsesBlocklistOnly() {
     CConfiguration cConf = CConfiguration.create();
     cConf.set(Constants.AppFabric.PROGRAM_USER_JVM_OPTS_ALLOWED_PROPERTIES, "");
+    cConf.set(Constants.AppFabric.PROGRAM_USER_JVM_OPTS_ALLOWED_FLAGS, "");
 
-    JvmOptionsValidator.validateUserJvmOptions(cConf, "");
-    assertRejected(cConf, "-Duser.timezone=UTC");
+    JvmOptionsValidator.validateUserJvmOptions(cConf, "-Duser.timezone=UTC -XX:+UseG1GC");
+    assertRejected(cConf, "-Djava.home=/tmp/evil");
+    assertRejected(cConf, "-XX:OnOutOfMemoryError=/bin/id");
   }
 
   @Test
-  public void testRejectsUnlistedAndSecuritySensitivePropertiesByDefault() {
+  public void testRejectsSecuritySensitivePropertiesByDefault() {
     CConfiguration cConf = CConfiguration.create();
     String[] rejected = new String[] {
         // CConfiguration ${var} substitution hijack vectors
@@ -83,11 +89,6 @@ public class JvmOptionsValidatorTest {
         "-Dsecurity.authorization.enabled=false",
         "-Dlocal.data.dir=/tmp/evil",
         "-Dhdfs.user=root",
-        // Proxy / network redirection properties (must not be allowed by default)
-        "-Dhttp.proxyHost=attacker.example",
-        "-Dhttps.proxyHost=attacker.example",
-        "-DsocksProxyHost=attacker.example",
-        "-Dftp.proxyHost=attacker.example",
         // Classloading / native library / JVM internals
         "-Djava.util.concurrent.ForkJoinPool.common.threadFactory=evil.Factory",
         "-Djava.nio.channels.spi.SelectorProvider=evil.Provider",
@@ -99,8 +100,7 @@ public class JvmOptionsValidatorTest {
         "-Dlogback.configurationFile=/tmp/evil.xml",
         "-Dlog4j2.configurationFile=/tmp/evil.xml",
         "-Dcdap.runtime.service.routing.base.uri=http://evil",
-        "-Duser.dir=/tmp/evil",
-        "-Dunknown.arbitrary.key=val"
+        "-Duser.dir=/tmp/evil"
     };
     for (String payload : rejected) {
       assertRejected(cConf, payload);
@@ -132,7 +132,6 @@ public class JvmOptionsValidatorTest {
         "-Xmx1m -XX:OnOutOfMemoryError=\"/bin/sh -c id\"",
         "-XX:OnOutOfMemoryError=/bin/id",
         "-XX:OnError=/bin/sh",
-        "-XX:+UseG1GC",
         "-Xmx512m",
         "-Xms64m",
         "-javaagent:/tmp/evil.jar",
@@ -156,6 +155,8 @@ public class JvmOptionsValidatorTest {
         "-Duser.timezone=`id`",
         "-Duser.timezone=UTC;id",
         "-Duser.timezone=UTC|cat",
+        "-Dhttp.nonProxyHosts=localhost|cat",
+        "-Dhttp.nonProxyHosts=*.internal",
         "-Duser.timezone=UTC&id",
         "-Duser.timezone=\"UTC\"",
         "-Duser.timezone='UTC'",
@@ -170,13 +171,12 @@ public class JvmOptionsValidatorTest {
   }
 
   @Test
-  public void testOperatorAllowedFlagsEscapeHatchAndSafetyFloor() {
+  public void testOperatorAllowedFlagsOptInAndSafetyFloor() {
     CConfiguration cConf = CConfiguration.create();
-    // Default (empty) rejects non-property flags
-    assertRejected(cConf, "-XX:+UseG1GC");
-    assertRejected(cConf, "-Xss4m");
+    // By default (empty), safe non-property flags are permitted
+    JvmOptionsValidator.validateUserJvmOptions(cConf, "-XX:+UseG1GC -Xss4m");
 
-    // Operator explicitly opts in safe non-property flags
+    // Operator explicitly opts into strict allowlist mode for non-property flags
     cConf.set(Constants.AppFabric.PROGRAM_USER_JVM_OPTS_ALLOWED_FLAGS,
         "-XX:+UseG1GC,-Xss4m,-XX:OnOutOfMemoryError=/bin/id,-javaagent:/tmp/a.jar,"
             + "-Xmx8m,-Xlog:gc:/tmp/gc,-XX:Flags=/tmp/f,@/tmp/argfile");

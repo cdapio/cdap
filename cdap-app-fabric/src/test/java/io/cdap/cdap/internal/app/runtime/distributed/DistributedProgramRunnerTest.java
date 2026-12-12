@@ -119,9 +119,7 @@ public class DistributedProgramRunnerTest {
         "-javaagent:/tmp/evil.jar",
         "-Dfoo=$(id)",
         "-Dlogback.configurationFile=/tmp/evil.xml",
-        "-Droot.namespace=evil",
-        "-Dhttp.proxyHost=evil.example",
-        "-Dkey2=val2"
+        "-Droot.namespace=evil"
     };
     for (String payload : maliciousPayloads) {
       BasicArguments userArgs =
