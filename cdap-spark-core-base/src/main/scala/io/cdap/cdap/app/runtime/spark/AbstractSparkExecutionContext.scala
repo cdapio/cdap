@@ -99,8 +99,11 @@ abstract class AbstractSparkExecutionContext(sparkClassLoader: SparkClassLoader,
   private val transactional = new SparkTransactional(runtimeContext)
   private val workflowInfo = Option(runtimeContext.getWorkflowInfo)
   private val sparkTxHandler = new SparkTransactionHandler(runtimeContext.getTransactionSystemClient)
+  private val sparkRuntimeToken = SparkRuntimeUtils.resolveSparkRuntimeToken(runtimeContext.getCConfiguration)
   private val sparkDriveHttpService = new SparkDriverHttpService(runtimeContext.getProgramName,
                                                                  runtimeContext.getHostname,
+                                                                 runtimeContext.getCommonNettyHttpServiceFactory,
+                                                                 sparkRuntimeToken,
                                                                  sparkTxHandler)
   private val applicationEndLatch = new CountDownLatch(1)
   private val accessEnforcer = runtimeContext.getAccessEnforcer
@@ -482,9 +485,11 @@ abstract class AbstractSparkExecutionContext(sparkClassLoader: SparkClassLoader,
 
     sc.runJob(rdd, (context: TaskContext, itor: Iterator[T]) => {
       // This executes in the Exeuctor
-      val sparkTxClient = new SparkTransactionClient(txServiceBaseURI.value)
+      val runtimeCtx = SparkRuntimeContextProvider.get()
+      val txToken = SparkRuntimeUtils.resolveSparkRuntimeToken(runtimeCtx.getCConfiguration)
+      val sparkTxClient = new SparkTransactionClient(txServiceBaseURI.value, txToken)
       val metricsWriter = metricsWriterFactory(context)
-      val datasetCache = SparkRuntimeContextProvider.get().getDatasetCache
+      val datasetCache = runtimeCtx.getDatasetCache
       val dataset: Dataset = datasetCache.getDataset(namespace, datasetName,
                                                      arguments, true, AccessType.WRITE)
       try {

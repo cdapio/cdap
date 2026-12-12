@@ -80,10 +80,12 @@ import io.cdap.cdap.metrics.guice.MetricsStoreModule;
 import io.cdap.cdap.operations.OperationalStatsService;
 import io.cdap.cdap.operations.guice.OperationalStatsModule;
 import io.cdap.cdap.security.TokenSecureStoreRenewer;
+import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AccessControllerInstantiator;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.guice.SecureStoreServerModule;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.cdap.security.store.SecureStoreService;
@@ -544,6 +546,7 @@ public class MasterServiceMain extends DaemonMain {
         new AuditLogWriterModule(cConf).getDistributedModules(),
         new UserCredentialAeadEncryptionModule(),
         CoreSecurityRuntimeModule.getDistributedModule(cConf),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new AuthenticationContextModules().getMasterModule(),
         new AuthorizationModule(),
         new AuthorizationEnforcementModule().getMasterModule(),
@@ -626,6 +629,11 @@ public class MasterServiceMain extends DaemonMain {
       }
 
       accessControllerInstantiator = injector.getInstance(AccessControllerInstantiator.class);
+      if (SecurityUtil.isInternalAuthEnabled(cConf)) {
+        TokenManager tokenManager = injector.getInstance(TokenManager.class);
+        Services.startAndWait(tokenManager);
+        services.add(tokenManager);
+      }
       services.add(injector.getInstance(KafkaClientService.class));
       services.add(injector.getInstance(MetricsCollectionService.class));
       services.add(injector.getInstance(OperationalStatsService.class));

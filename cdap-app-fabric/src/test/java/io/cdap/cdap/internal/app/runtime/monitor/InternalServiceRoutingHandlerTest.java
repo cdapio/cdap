@@ -29,6 +29,7 @@ import io.cdap.cdap.common.conf.Constants.Service;
 import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
+import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.guice.LocalLocationModule;
 import io.cdap.cdap.common.guice.NoOpAuditLogModule;
@@ -41,6 +42,8 @@ import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.gateway.handlers.PingHandler;
+import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.spi.authenticator.RemoteAuthenticator;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.common.http.HttpMethod;
@@ -86,8 +89,11 @@ public class InternalServiceRoutingHandlerTest {
 
     injector = Guice.createInjector(
         new ConfigModule(cConf),
+        new IOModule(),
         new LocalLocationModule(),
         new InMemoryDiscoveryModule(),
+        new CoreSecurityRuntimeModule().getInMemoryModules(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new NoOpAuditLogModule(),
         new UserCredentialAeadEncryptionModule(),
         new AbstractModule() {

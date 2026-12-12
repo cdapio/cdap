@@ -29,6 +29,7 @@ import io.cdap.cdap.common.discovery.ResolvingDiscoverable;
 import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.internal.provision.ProvisioningService;
 import io.cdap.cdap.security.auth.TokenManager;
@@ -82,7 +83,7 @@ public class SystemWorkerService extends AbstractIdleService {
     this.provisioningService = provisioningService;
 
     NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(
-            Constants.Service.SYSTEM_WORKER)
+            Constants.Service.SYSTEM_WORKER, ChannelAuthenticationMode.STRICT)
         .setHost(cConf.get(Constants.SystemWorker.ADDRESS))
         .setPort(cConf.getInt(Constants.SystemWorker.PORT))
         .setExecThreadPoolSize(cConf.getInt(Constants.SystemWorker.EXEC_THREADS))

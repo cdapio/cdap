@@ -20,6 +20,7 @@ import com.google.gson.Gson;
 import com.google.inject.Guice;
 import com.google.inject.Injector;
 import com.google.inject.Key;
+import com.google.inject.Provider;
 import com.google.inject.TypeLiteral;
 import io.cdap.cdap.api.artifact.ArtifactManager;
 import io.cdap.cdap.api.metrics.MetricsCollectionService;
@@ -39,6 +40,8 @@ import io.cdap.cdap.common.internal.remote.NoOpRemoteAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.CredentialVerifier;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.internal.app.worker.sidecar.ArtifactLocalizer;
 import io.cdap.cdap.internal.app.worker.sidecar.ArtifactLocalizerService;
@@ -48,6 +51,7 @@ import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.common.http.HttpRequest;
@@ -64,6 +68,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -304,16 +309,22 @@ public class TaskWorkerClientAuthTest {
         (namespaceId, retryStrategy) -> Mockito.mock(ArtifactManager.class));
     artifactLocalizerService = new ArtifactLocalizerService(cConf, artifactLocalizer,
         new CommonNettyHttpServiceFactory(cConf, METRICS, auditLogContexts -> { },
-            new NoOpAeadCipher()),
+            new NoOpAeadCipher(), Collections.emptyMap()),
         remoteClientFactory, new NoOpRemoteAuthenticator(), injector);
     Services.startAndWait(artifactLocalizerService);
   }
 
   private void startTaskWorkerOnly(CConfiguration cConf,
       InMemoryDiscoveryService discoveryService) {
+    Map<ChannelAuthenticationMode, Provider<CredentialVerifier>> verifiers =
+        Guice.createInjector(new ConfigModule(cConf),
+                new HttpServerSecurityModule(HttpServerSecurityModule.Profile.WORKER))
+            .getInstance(
+                Key.get(new TypeLiteral<Map<ChannelAuthenticationMode,
+                    Provider<CredentialVerifier>>>() { }));
     taskWorkerService = new TaskWorkerService(cConf, SConfiguration.create(), discoveryService,
         discoveryService, METRICS, new CommonNettyHttpServiceFactory(cConf, METRICS,
-            auditLogContexts -> { }, new NoOpAeadCipher()));
+            auditLogContexts -> { }, new NoOpAeadCipher(), verifiers));
     Services.startAndWait(taskWorkerService);
   }
 

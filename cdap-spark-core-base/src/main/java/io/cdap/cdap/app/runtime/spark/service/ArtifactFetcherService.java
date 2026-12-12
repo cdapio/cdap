@@ -18,14 +18,14 @@ package io.cdap.cdap.app.runtime.spark.service;
 
 import com.google.common.util.concurrent.AbstractIdleService;
 import io.cdap.cdap.app.runtime.spark.Constant;
+import io.cdap.cdap.app.runtime.spark.SparkRuntimeUtils;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.http.NettyHttpService;
+import java.util.concurrent.TimeUnit;
 import org.apache.twill.filesystem.Location;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-
-import java.util.concurrent.TimeUnit;
 
 /**
  * Launches an HTTP server for fetching artifacts.
@@ -36,9 +36,18 @@ public class ArtifactFetcherService extends AbstractIdleService {
 
   private final NettyHttpService httpService;
 
+  /**
+   * Creates an {@link ArtifactFetcherService} protected by per-submission runtime token
+   * authentication.
+   *
+   * @param cConf cluster configuration
+   * @param bundleLocation location of the artifact bundle
+   * @param commonNettyHttpServiceFactory HTTP service factory
+   */
   public ArtifactFetcherService(CConfiguration cConf, Location bundleLocation,
                                 CommonNettyHttpServiceFactory commonNettyHttpServiceFactory) {
-    httpService = commonNettyHttpServiceFactory.builder("artifact.fetcher")
+    String sparkToken = SparkRuntimeUtils.resolveSparkRuntimeToken(cConf);
+    httpService = commonNettyHttpServiceFactory.perRunTokenBuilder("artifact.fetcher", sparkToken)
       .setHttpHandlers(
         new ArtifactFetcherHttpHandler(bundleLocation)
       )

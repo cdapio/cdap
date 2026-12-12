@@ -21,6 +21,11 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.Service;
 import io.cdap.cdap.api.workflow.Value;
 import io.cdap.cdap.common.app.RunIds;
+import io.cdap.cdap.common.conf.CConfiguration;
+import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.encryption.NoOpAeadCipher;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
+import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.utils.Tasks;
 import io.cdap.cdap.internal.app.runtime.workflow.BasicWorkflowToken;
@@ -48,7 +53,10 @@ import org.junit.rules.TemporaryFolder;
 
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
+import java.net.URL;
+import java.util.Collections;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -64,6 +72,7 @@ public class SparkExecutionServiceTest {
 
   private static LocationFactory locationFactory;
   private static MiniDFSCluster dfsCluster;
+  private static CommonNettyHttpServiceFactory httpServiceFactory;
 
   @BeforeClass
   public static void init() throws IOException {
@@ -72,6 +81,9 @@ public class SparkExecutionServiceTest {
     dfsCluster = new MiniDFSCluster.Builder(hConf).numDataNodes(1).build();
     dfsCluster.waitClusterUp();
     locationFactory = new FileContextLocationFactory(dfsCluster.getFileSystem().getConf());
+    httpServiceFactory = new CommonNettyHttpServiceFactory(CConfiguration.create(),
+        new NoOpMetricsCollectionService(), auditLogContexts -> { }, new NoOpAeadCipher(),
+        Collections.emptyMap());
   }
 
   @AfterClass
@@ -86,7 +98,7 @@ public class SparkExecutionServiceTest {
     // Start a service that no token is supported
     SparkExecutionService service = new SparkExecutionService(locationFactory,
                                                               InetAddress.getLoopbackAddress().getCanonicalHostName(),
-                                                              programRunId, null);
+                                                              programRunId, null, httpServiceFactory, null);
     Services.startAndWait(service);
     try {
       SparkExecutionClient client = new SparkExecutionClient(service.getBaseURI(), programRunId);
@@ -111,7 +123,7 @@ public class SparkExecutionServiceTest {
     // Start a service that no token is supported
     SparkExecutionService service = new SparkExecutionService(locationFactory,
                                                               InetAddress.getLoopbackAddress().getCanonicalHostName(),
-                                                              programRunId, null);
+                                                              programRunId, null, httpServiceFactory, null);
     Services.startAndWait(service);
     try {
       final SparkExecutionClient client = new SparkExecutionClient(service.getBaseURI(), programRunId);
@@ -153,7 +165,7 @@ public class SparkExecutionServiceTest {
     token.setCurrentNode("spark");
     SparkExecutionService service = new SparkExecutionService(locationFactory,
                                                               InetAddress.getLoopbackAddress().getCanonicalHostName(),
-                                                              programRunId, token);
+                                                              programRunId, token, httpServiceFactory, null);
     Services.startAndWait(service);
     try {
       SparkExecutionClient client = new SparkExecutionClient(service.getBaseURI(), programRunId);
@@ -199,7 +211,7 @@ public class SparkExecutionServiceTest {
     // Start a service that doesn't support workflow token
     SparkExecutionService service = new SparkExecutionService(locationFactory,
                                                               InetAddress.getLoopbackAddress().getCanonicalHostName(),
-                                                              programRunId, null);
+                                                              programRunId, null, httpServiceFactory, null);
     Services.startAndWait(service);
     try {
       SparkExecutionClient client = new SparkExecutionClient(service.getBaseURI(), programRunId);
@@ -227,6 +239,71 @@ public class SparkExecutionServiceTest {
 
       // Call complete to notify the service it has been stopped
       client.completed(null);
+    } finally {
+      Services.stopAndWait(service);
+    }
+  }
+
+  /**
+   * Verifies {@link SparkExecutionService} enforces {@code PER_RUN_TOKEN} authentication when
+   * security is enabled: valid token succeeds while missing or wrong tokens are rejected with
+   * {@code 401}.
+   */
+  @Test
+  public void testPerRunTokenAuthentication() throws Exception {
+    CConfiguration secureConf = CConfiguration.create();
+    secureConf.setBoolean(Constants.Security.ENABLED, true);
+    secureConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
+    CommonNettyHttpServiceFactory secureFactory = new CommonNettyHttpServiceFactory(secureConf,
+        new NoOpMetricsCollectionService(), auditLogContexts -> { }, new NoOpAeadCipher(),
+        Collections.emptyMap());
+
+    ProgramRunId programRunId = new ProgramRunId("ns", "app", ProgramType.SPARK, "secure-spark",
+        RunIds.generate().getId());
+    String secretToken = "spark-exec-per-run-secret";
+    SparkExecutionService service = new SparkExecutionService(locationFactory,
+        InetAddress.getLoopbackAddress().getCanonicalHostName(),
+        programRunId, null, secureFactory, secretToken);
+    Services.startAndWait(service);
+    try {
+      URL heartbeatUrl = service.getBaseURI().resolve(String.format(
+          "/v1/spark/%s/runs/%s/heartbeat", programRunId.getProgram(), programRunId.getRun()))
+          .toURL();
+
+      // Missing token -> 401
+      HttpURLConnection noTokenConn = (HttpURLConnection) heartbeatUrl.openConnection();
+      noTokenConn.setRequestMethod("POST");
+      noTokenConn.setDoOutput(true);
+      try {
+        Assert.assertEquals(HttpURLConnection.HTTP_UNAUTHORIZED, noTokenConn.getResponseCode());
+      } finally {
+        noTokenConn.disconnect();
+      }
+
+      // Wrong token -> 401
+      HttpURLConnection wrongTokenConn = (HttpURLConnection) heartbeatUrl.openConnection();
+      wrongTokenConn.setRequestMethod("POST");
+      wrongTokenConn.setRequestProperty(Constants.Security.Headers.RUNTIME_TOKEN, "wrong-token");
+      wrongTokenConn.setDoOutput(true);
+      try {
+        Assert.assertEquals(HttpURLConnection.HTTP_UNAUTHORIZED, wrongTokenConn.getResponseCode());
+      } finally {
+        wrongTokenConn.disconnect();
+      }
+
+      // Client with wrong token fails
+      try {
+        new SparkExecutionClient(service.getBaseURI(), programRunId, "wrong-token").heartbeat(null);
+        Assert.fail("Expected SparkExecutionClient heartbeat with wrong token to fail");
+      } catch (Exception expected) {
+        // expected
+      }
+
+      // Client with valid token succeeds
+      SparkExecutionClient validClient =
+          new SparkExecutionClient(service.getBaseURI(), programRunId, secretToken);
+      Assert.assertNull(validClient.heartbeat(null));
+      validClient.completed(null);
     } finally {
       Services.stopAndWait(service);
     }

@@ -28,7 +28,6 @@ import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.internal.guice.AppFabricTestModule;
 import io.cdap.cdap.security.auth.TokenValidator;
 import io.cdap.cdap.security.auth.UserIdentityExtractor;
-import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.guice.ExternalAuthenticationModule;
 import java.net.InetSocketAddress;
 import java.util.HashMap;
@@ -59,7 +58,7 @@ class RouterResource extends ExternalResource {
   @Override
   protected void before() {
     CConfiguration cConf = CConfiguration.create();
-    Injector injector = Guice.createInjector(new CoreSecurityRuntimeModule().getStandaloneModules(),
+    Injector injector = Guice.createInjector(
         new ExternalAuthenticationModule(),
         new InMemoryDiscoveryModule(),
         new AppFabricTestModule(cConf));

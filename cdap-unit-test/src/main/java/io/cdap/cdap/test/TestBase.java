@@ -130,11 +130,15 @@ import io.cdap.cdap.proto.security.StandardPermission;
 import io.cdap.cdap.runtime.spi.SparkCompat;
 import io.cdap.cdap.scheduler.CoreSchedulerService;
 import io.cdap.cdap.scheduler.Scheduler;
+import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AccessControllerInstantiator;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.authorization.RoleController;
+import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.guice.SecureStoreServerModule;
+import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authorization.AccessControllerSpi;
 import io.cdap.cdap.security.spi.authorization.PermissionManager;
@@ -228,6 +232,7 @@ public class TestBase {
   private static PreviewRunnerManager previewRunnerManager;
   private static MetadataService metadataService;
   private static MetadataSubscriberService metadataSubscriberService;
+  private static TokenManager tokenManager;
   private static MetadataStorage metadataStorage;
   private static MetadataAdmin metadataAdmin;
   private static FieldLineageAdmin fieldLineageAdmin;
@@ -328,6 +333,8 @@ public class TestBase {
         new MockProvisionerModule(),
         new NoOpAuditLogModule(),
         new UserCredentialAeadEncryptionModule(),
+        new CoreSecurityRuntimeModule().getInMemoryModules(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new AbstractModule() {
           @Override
           protected void configure() {
@@ -346,6 +353,14 @@ public class TestBase {
           }
         }
     );
+
+    if (cConf.getBoolean(Constants.Security.ENABLED)
+        || SecurityUtil.isInternalAuthEnabled(cConf)) {
+      tokenManager = injector.getInstance(TokenManager.class);
+      Services.startAndWait(tokenManager);
+    } else {
+      tokenManager = null;
+    }
 
     messagingService = injector.getInstance(MessagingService.class);
     if (messagingService instanceof Service) {
@@ -653,6 +668,10 @@ public class TestBase {
     }
     Services.stopAndWait(appFabricServer);
     Services.stopAndWait(appFabricProcessorService);
+    if (tokenManager != null) {
+      Services.stopAndWait(tokenManager);
+      tokenManager = null;
+    }
   }
 
   protected MetricsManager getMetricsManager() {

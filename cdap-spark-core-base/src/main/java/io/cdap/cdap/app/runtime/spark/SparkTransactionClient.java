@@ -19,6 +19,7 @@ package io.cdap.cdap.app.runtime.spark;
 import com.google.common.base.Stopwatch;
 import com.google.common.io.ByteStreams;
 import io.cdap.cdap.api.common.Bytes;
+import io.cdap.cdap.common.conf.Constants;
 import org.apache.tephra.Transaction;
 import org.apache.tephra.TransactionCodec;
 import org.apache.tephra.TransactionFailureException;
@@ -42,14 +43,44 @@ public final class SparkTransactionClient {
 
   private final URI txServiceBaseURI;
   private final long txPollIntervalMillis;
+  @Nullable
+  private final String runtimeToken;
 
   public SparkTransactionClient(URI txServiceBaseURI) {
-    this(txServiceBaseURI, DEFAULT_TX_POLL_INTERVAL_MS);
+    this(txServiceBaseURI, DEFAULT_TX_POLL_INTERVAL_MS,
+        SparkRuntimeUtils.resolveSparkRuntimeTokenFromEnv());
   }
 
   public SparkTransactionClient(URI txServiceBaseURI, long txPollIntervalMillis) {
+    this(txServiceBaseURI, txPollIntervalMillis,
+        SparkRuntimeUtils.resolveSparkRuntimeTokenFromEnv());
+  }
+
+  /**
+   * Creates a {@link SparkTransactionClient} attaching the per-submission runtime token when
+   * present.
+   *
+   * @param txServiceBaseURI driver transaction HTTP service base URI
+   * @param runtimeToken optional per-submission shared secret
+   */
+  public SparkTransactionClient(URI txServiceBaseURI, @Nullable String runtimeToken) {
+    this(txServiceBaseURI, DEFAULT_TX_POLL_INTERVAL_MS, runtimeToken);
+  }
+
+  /**
+   * Creates a {@link SparkTransactionClient} with explicit poll interval and optional runtime
+   * token.
+   *
+   * @param txServiceBaseURI driver transaction HTTP service base URI
+   * @param txPollIntervalMillis polling interval in milliseconds
+   * @param runtimeToken optional per-submission shared secret
+   */
+  public SparkTransactionClient(URI txServiceBaseURI, long txPollIntervalMillis,
+      @Nullable String runtimeToken) {
     this.txServiceBaseURI = txServiceBaseURI;
     this.txPollIntervalMillis = txPollIntervalMillis;
+    String trimmed = runtimeToken == null ? null : runtimeToken.trim();
+    this.runtimeToken = (trimmed == null || trimmed.isEmpty()) ? null : trimmed;
   }
 
   /**
@@ -88,6 +119,9 @@ public final class SparkTransactionClient {
     try {
       URL url = txServiceBaseURI.resolve("/spark/stages/" + stageId + "/transaction").toURL();
       HttpURLConnection urlConn = (HttpURLConnection) url.openConnection();
+      if (runtimeToken != null) {
+        urlConn.setRequestProperty(Constants.Security.Headers.RUNTIME_TOKEN, runtimeToken);
+      }
       try {
         int responseCode = urlConn.getResponseCode();
         if (responseCode == 200) {
