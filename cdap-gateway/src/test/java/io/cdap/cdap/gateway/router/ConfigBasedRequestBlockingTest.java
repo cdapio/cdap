@@ -21,7 +21,7 @@ import io.cdap.cdap.api.common.Bytes;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
+import io.cdap.cdap.common.encryption.DisabledCredentialCipherService;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.security.auth.TokenValidator;
 import io.cdap.http.NettyHttpService;
@@ -68,7 +68,7 @@ public class ConfigBasedRequestBlockingTest {
         new RouterServiceLookup(cConf, discoveryService, new RouterPathLookup()),
         successValidator,
         new MockAccessTokenIdentityExtractor(successValidator), discoveryService,
-        new NoOpAeadCipher());
+        new DisabledCredentialCipherService());
     Services.startAndWait(router);
 
     httpService = NettyHttpService.builder("test").setHttpHandlers(new AuditLogTest.TestHandler())

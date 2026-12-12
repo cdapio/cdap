@@ -24,7 +24,7 @@ import com.google.inject.Injector;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
+import io.cdap.cdap.common.encryption.DisabledCredentialCipherService;
 import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.utils.Networks;
@@ -83,7 +83,7 @@ public class RoutingToDataSetsTest {
     nettyRouter = new NettyRouter(cConf, sConf, InetAddresses.forString("127.0.0.1"),
         new RouterServiceLookup(cConf, discoveryServiceClient, new RouterPathLookup()),
         new SuccessTokenValidator(), userIdentityExtractor, discoveryServiceClient,
-        new NoOpAeadCipher());
+        new DisabledCredentialCipherService());
     Services.startAndWait(nettyRouter);
 
     // Starting mock DataSet service

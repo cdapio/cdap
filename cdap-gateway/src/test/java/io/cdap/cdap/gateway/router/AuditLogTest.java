@@ -28,7 +28,7 @@ import com.google.common.io.ByteStreams;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
+import io.cdap.cdap.common.encryption.DisabledCredentialCipherService;
 import io.cdap.cdap.common.security.AuditDetail;
 import io.cdap.cdap.common.security.AuditPolicy;
 import io.cdap.cdap.common.service.Services;
@@ -103,7 +103,7 @@ public class AuditLogTest {
     router = new NettyRouter(cConf, sConf, InetAddress.getLoopbackAddress(), serviceLookup,
         successValidator,
         new MockAccessTokenIdentityExtractor(successValidator), discoveryService,
-        new NoOpAeadCipher());
+        new DisabledCredentialCipherService());
     Services.startAndWait(router);
 
     httpService = NettyHttpService.builder("test").setHttpHandlers(new TestHandler()).build();
