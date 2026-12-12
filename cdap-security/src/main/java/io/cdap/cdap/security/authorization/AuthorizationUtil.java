@@ -22,11 +22,11 @@ import com.google.common.collect.Iterables;
 import io.cdap.cdap.api.metrics.MetricsContext;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.http.DefaultInternalSystemContextRunner;
 import io.cdap.cdap.common.service.Retries;
 import io.cdap.cdap.proto.id.ApplicationId;
 import io.cdap.cdap.proto.id.EntityId;
 import io.cdap.cdap.proto.id.KerberosPrincipalId;
-import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.proto.security.Principal;
 import io.cdap.cdap.security.impersonation.OwnerAdmin;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
@@ -43,6 +43,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 import org.apache.hadoop.security.UserGroupInformation;
 import org.apache.hadoop.security.authentication.util.KerberosName;
@@ -55,6 +56,8 @@ import org.slf4j.LoggerFactory;
 public final class AuthorizationUtil {
 
   private static final Logger LOG = LoggerFactory.getLogger(AuthorizationUtil.class);
+  private static final DefaultInternalSystemContextRunner SYSTEM_CONTEXT_RUNNER =
+      new DefaultInternalSystemContextRunner();
 
   private AuthorizationUtil() {
   }
@@ -114,28 +117,34 @@ public final class AuthorizationUtil {
   }
 
   /**
-   * Runs {@code callable} with request user details (user ID, IP, and credential) cleared so
-   * downstream calls use the system identity, then restores the previous user details.
+   * Runs {@code callable} with request caller context ({@code VerifiedCallerContext} and
+   * {@code SecurityRequestContext} user ID, IP, and credential) cleared so downstream calls use
+   * the system identity, then restores the previous caller context.
    */
   public static <V, T extends Throwable> V callAsSystem(Retries.Callable<V, T> callable) throws T {
-    String oldUserId = SecurityRequestContext.getUserId();
-    String oldUserIp = SecurityRequestContext.getUserIp();
-    Credential oldUserCredential = SecurityRequestContext.getUserCredential();
-    SecurityRequestContext.resetUserDetails();
-    try {
-      return callable.call();
-    } finally {
-      SecurityRequestContext.resetUserDetails();
-      if (oldUserId != null) {
-        SecurityRequestContext.setUserId(oldUserId);
+    AtomicReference<Throwable> thrown = new AtomicReference<>();
+    V result = SYSTEM_CONTEXT_RUNNER.runAsSystem(
+        () -> {
+          try {
+            return callable.call();
+          } catch (Throwable t) {
+            thrown.set(t);
+            return null;
+          }
+        });
+    Throwable failure = thrown.get();
+    if (failure != null) {
+      if (failure instanceof RuntimeException) {
+        throw (RuntimeException) failure;
       }
-      if (oldUserIp != null) {
-        SecurityRequestContext.setUserIp(oldUserIp);
+      if (failure instanceof Error) {
+        throw (Error) failure;
       }
-      if (oldUserCredential != null) {
-        SecurityRequestContext.setUserCredential(oldUserCredential);
-      }
+      @SuppressWarnings("unchecked")
+      T typed = (T) failure;
+      throw typed;
     }
+    return result;
   }
 
   /**

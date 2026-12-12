@@ -62,10 +62,21 @@ public class ArtifactLocalizerHttpHandlerInternal extends AbstractHttpHandler {
       @PathParam("artifact-version") String artifactVersion,
       @QueryParam("unpack") @DefaultValue("true") boolean unpack) throws Exception {
     ArtifactId artifactId = new ArtifactId(namespaceId, artifactName, artifactVersion);
+    ArtifactLocalizer.CallerAuthHeaders callerHeaders = new ArtifactLocalizer.CallerAuthHeaders(
+        request.headers().get(Constants.Security.Headers.USER_ID),
+        request.headers().get(Constants.Security.Headers.RUNTIME_TOKEN),
+        request.headers().get(Constants.Security.Headers.USER_IP));
     try {
-      File artifactPath = unpack
-          ? artifactLocalizer.getAndUnpackArtifact(artifactId)
-          : artifactLocalizer.getArtifact(artifactId);
+      File artifactPath;
+      if (callerHeaders.isEmpty()) {
+        artifactPath = unpack
+            ? artifactLocalizer.getAndUnpackArtifact(artifactId)
+            : artifactLocalizer.getArtifact(artifactId);
+      } else {
+        artifactPath = unpack
+            ? artifactLocalizer.getAndUnpackArtifact(artifactId, callerHeaders)
+            : artifactLocalizer.getArtifact(artifactId, callerHeaders);
+      }
       responder.sendString(HttpResponseStatus.OK, artifactPath.toString());
     } catch (Exception ex) {
       if (ex instanceof HttpErrorStatusProvider) {

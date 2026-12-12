@@ -352,10 +352,20 @@ public class RuntimeServiceRoutingTest {
                                                 MOCK_SERVICE, "get", 200))
         .build();
 
-    HttpResponse response = remoteClient.execute(request);
-    Assert.assertEquals(HttpURLConnection.HTTP_UNAUTHORIZED, response.getResponseCode());
-    Assert.assertTrue(
-        response.getHeaders().get(Constants.Security.Headers.RUNTIME_TOKEN_FAILURE).isEmpty());
+    try {
+      remoteClient.execute(request);
+      Assert.fail("Expected UnauthenticatedException (401)");
+    } catch (UnauthenticatedException expected) {
+      // expected
+    }
+    assertRoutingResponse(remoteClient,
+        String.format("%s/apps/%s/versions/%s/%s/%s/runs/%s/services/%s/mock/%s/%d",
+            programRunId.getNamespace(), programRunId.getApplication(),
+            programRunId.getVersion(),
+            programRunId.getType().getCategoryName(),
+            programRunId.getProgram(), programRunId.getRun(),
+            MOCK_SERVICE, "get", 200),
+        HttpURLConnection.HTTP_UNAUTHORIZED, null);
   }
 
   @Test

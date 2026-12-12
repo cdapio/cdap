@@ -16,6 +16,7 @@
 
 package io.cdap.cdap.internal.app.worker;
 
+import com.google.inject.Guice;
 import io.cdap.cdap.api.annotation.Category;
 import io.cdap.cdap.api.annotation.Description;
 import io.cdap.cdap.api.annotation.Macro;
@@ -32,14 +33,20 @@ import io.cdap.cdap.common.InvalidArtifactException;
 import io.cdap.cdap.common.ServiceException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.discovery.URIScheme;
+import io.cdap.cdap.common.encryption.CredentialCipherService;
 import io.cdap.cdap.common.encryption.NoOpAeadCipher;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
+import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
 import io.cdap.cdap.common.id.Id;
 import io.cdap.cdap.common.internal.remote.DefaultInternalAuthenticator;
+import io.cdap.cdap.common.internal.remote.DefaultRemoteTaskExecutorFactory;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.internal.remote.RemoteTaskExecutor;
+import io.cdap.cdap.common.internal.remote.RemoteTaskExecutorFactory;
 import io.cdap.cdap.common.internal.remote.TaskWorkerHttpHandlerInternal;
 import io.cdap.cdap.common.io.Locations;
 import io.cdap.cdap.common.lang.jar.BundleJarUtil;
@@ -98,6 +105,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.jar.Manifest;
 import javax.annotation.Nullable;
+import org.apache.hadoop.conf.Configuration;
 import org.apache.twill.discovery.InMemoryDiscoveryService;
 import org.apache.twill.filesystem.LocalLocationFactory;
 import org.apache.twill.filesystem.Location;
@@ -322,9 +330,14 @@ public class ArtifactInspectionTaskTest {
 
     RemoteClientFactory remoteClientFactory = new RemoteClientFactory(
         discoveryService, new DefaultInternalAuthenticator(new AuthenticationTestContext()));
+    CredentialCipherService cipherService = Guice.createInjector(
+        new ConfigModule(poolConf, new Configuration(), SConfiguration.create()),
+        new UserCredentialAeadEncryptionModule())
+        .getInstance(CredentialCipherService.class);
+    RemoteTaskExecutorFactory taskExecutorFactory = new DefaultRemoteTaskExecutorFactory(
+        poolConf, new NoOpMetricsCollectionService(), remoteClientFactory, cipherService);
     DefaultArtifactRepository repo = new DefaultArtifactRepository(
-        poolConf, artifactStore, null, null, impersonator,
-        new NoOpMetricsCollectionService(), remoteClientFactory, new NoOpAeadCipher());
+        poolConf, artifactStore, null, null, impersonator, taskExecutorFactory);
 
     Manifest manifest = new Manifest();
     manifest.getMainAttributes().put(
@@ -341,9 +354,7 @@ public class ArtifactInspectionTaskTest {
         artifactId, appJar, Collections.emptyList(), Collections.emptySet());
 
     Assert.assertNotNull(repo);
-    RemoteTaskExecutor executor = new RemoteTaskExecutor(
-        poolConf, new NoOpMetricsCollectionService(), remoteClientFactory,
-        RemoteTaskExecutor.Type.TASK_WORKER, new NoOpAeadCipher());
+    RemoteTaskExecutor executor = taskExecutorFactory.create(RemoteTaskExecutor.Type.TASK_WORKER);
     EntityImpersonator entityImpersonator =
         new EntityImpersonator(artifactId.toEntityId(), impersonator);
     String stagingId = artifactStore.stageArtifact(artifactId, appJar, entityImpersonator);

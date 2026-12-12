@@ -83,7 +83,9 @@ public class PreviewManagerModule extends PrivateModule {
     Multibinder<HttpHandler> handlerBinder = Multibinder.newSetBinder(binder(), HttpHandler.class);
     handlerBinder.addBinding().to(PreviewHttpHandler.class);
     handlerBinder.addBinding().to(PreviewErrorClassificationHttpHandler.class);
-    handlerBinder.addBinding().to(PreviewHttpHandlerInternal.class);
+    if (distributedRunner) {
+      handlerBinder.addBinding().to(PreviewHttpHandlerInternal.class);
+    }
 
     if (!cConf.getBoolean(MessagingSystem.MESSAGING_SERVICE_ENABLED)) {
       // Add these handlers only if messaging service endpoint doesn't exist and preview runners need to

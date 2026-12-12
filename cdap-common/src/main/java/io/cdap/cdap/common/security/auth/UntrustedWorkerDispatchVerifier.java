@@ -17,10 +17,12 @@
 package io.cdap.cdap.common.security.auth;
 
 import com.google.inject.Inject;
+import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.security.spi.authentication.UnauthenticatedException;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import java.util.Objects;
+import javax.annotation.Nullable;
 
 /**
  * {@link CredentialVerifier} for {@link ChannelAuthenticationMode#UNTRUSTED_WORKER_DISPATCH}
@@ -64,14 +66,54 @@ public final class UntrustedWorkerDispatchVerifier implements CredentialVerifier
     }
     Credential credential = request.parseRuntimeTokenCredential();
 
-    VerifiedCaller caller = new VerifiedCaller.Builder(CallerTrustTier.EXTERNAL_USER, userId)
-        .setCredential(credential)
-        .setDelegatedViaWorker(WorkerScope.TASK_WORKER)
-        .setUserIp(request.getUserIp())
-        .build();
+    String taskId = extractSingleHeader(request, Constants.Security.Headers.TASK_ID);
+    VerifiedCaller caller = buildCaller(userId, credential, taskId, request.getUserIp());
     if (!rule.isAllowed(caller)) {
       throw new UnauthorizedException("Forbidden");
     }
     return caller;
+  }
+
+  /**
+   * Builds a {@link VerifiedCaller} preserving the wire credential and classifying the dispatch
+   * tier without attempting AEAD decryption (the worker pod never holds master keys). Rejects
+   * unwrapped {@code CDAP-Internal} credentials so untrusted worker dispatch never grants
+   * {@link CallerTrustTier#SYSTEM}.
+   */
+  private VerifiedCaller buildCaller(String userId, Credential credential, @Nullable String taskId,
+      @Nullable String userIp) throws UnauthenticatedException {
+    String rawValue = credential.getValue();
+    VerifiedCaller.Builder builder;
+    if (credential.getType() == Credential.CredentialType.INTERNAL) {
+      if (rawValue != null && rawValue.startsWith("w1:TW:")) {
+        builder = new VerifiedCaller.Builder(CallerTrustTier.TASK_DELEGATION, userId)
+            .setDelegatedViaWorker(WorkerScope.TASK_WORKER);
+      } else if (rawValue != null && rawValue.startsWith("w1:PR:")) {
+        builder = new VerifiedCaller.Builder(CallerTrustTier.TASK_DELEGATION, userId)
+            .setDelegatedViaWorker(WorkerScope.PREVIEW_RUNNER);
+      } else {
+        throw new UnauthenticatedException("Unauthorized");
+      }
+    } else if (rawValue != null && rawValue.startsWith("w1:PR:")) {
+      builder = new VerifiedCaller.Builder(CallerTrustTier.EXTERNAL_USER, userId)
+          .setDelegatedViaWorker(WorkerScope.PREVIEW_RUNNER);
+    } else {
+      builder = new VerifiedCaller.Builder(CallerTrustTier.EXTERNAL_USER, userId)
+          .setDelegatedViaWorker(WorkerScope.TASK_WORKER);
+    }
+    return builder
+        .setCredential(credential)
+        .setTaskId(taskId)
+        .setUserIp(userIp)
+        .build();
+  }
+
+  /**
+   * Returns the single non-blank value for {@code headerName}, or {@code null} if absent.
+   */
+  @Nullable
+  private String extractSingleHeader(AuthenticationRequest request, String headerName) {
+    String value = request.getFirstHeader(headerName);
+    return (value == null || value.trim().isEmpty()) ? null : value.trim();
   }
 }

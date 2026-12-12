@@ -67,6 +67,9 @@ import io.cdap.cdap.metadata.MetadataAdmin;
 import io.cdap.cdap.metadata.PreferencesFetcher;
 import io.cdap.cdap.metadata.RemotePreferencesFetcherInternal;
 import io.cdap.cdap.pipeline.PipelineFactory;
+import io.cdap.cdap.proto.element.EntityType;
+import io.cdap.cdap.proto.id.EntityId;
+import io.cdap.cdap.proto.security.Permission;
 import io.cdap.cdap.scheduler.NoOpScheduler;
 import io.cdap.cdap.scheduler.Scheduler;
 import io.cdap.cdap.securestore.spi.SecretStore;
@@ -77,7 +80,9 @@ import io.cdap.cdap.security.impersonation.OwnerStore;
 import io.cdap.cdap.security.impersonation.UGIProvider;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 import io.cdap.cdap.security.spi.authorization.ContextAccessEnforcer;
+import io.cdap.cdap.security.spi.authorization.NoOpAccessController;
 import io.cdap.cdap.store.DefaultOwnerStore;
+import java.util.Set;
 import org.apache.twill.filesystem.LocationFactory;
 
 /**
@@ -204,6 +209,34 @@ public class PreviewRunnerModule extends PrivateModule {
     expose(OwnerAdmin.class);
 
     bind(CapabilityReader.class).to(CapabilityStatusStore.class);
+  }
+
+  /**
+   * Returns a copy of this module using {@link NoOpAccessController} for preview's ephemeral local
+   * storage sandbox (matching distributed {@code PreviewRunnerTwillRunnable}). Real master
+   * resources continue enforcing RBAC through Master's strict HTTP services and outer-injector
+   * frameworks.
+   */
+  PreviewRunnerModule withNoOpAuthorization() {
+    NoOpAccessController noOp = new NoOpAccessController();
+    ContextAccessEnforcer noOpContextEnforcer = new ContextAccessEnforcer() {
+      @Override
+      public void enforce(EntityId entity, Set<? extends Permission> permissions) {
+        // no-op for ephemeral local preview storage
+      }
+
+      @Override
+      public void enforceOnParent(EntityType entityType, EntityId parentId, Permission permission) {
+        // no-op for ephemeral local preview storage
+      }
+
+      @Override
+      public Set<? extends EntityId> isVisible(Set<? extends EntityId> entityIds) {
+        return entityIds;
+      }
+    };
+    return new PreviewRunnerModule(cConf, noOp, noOpContextEnforcer, programRuntimeProviderLoader,
+        messagingService);
   }
 
   /**

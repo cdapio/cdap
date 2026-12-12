@@ -21,6 +21,8 @@ import io.cdap.cdap.api.macro.InvalidMacroException;
 import io.cdap.cdap.api.macro.MacroEvaluator;
 import io.cdap.cdap.api.macro.MacroParserOptions;
 import io.cdap.cdap.api.security.AccessException;
+import io.cdap.cdap.api.security.store.SecureStore;
+import io.cdap.cdap.api.security.store.SecureStoreManager;
 import io.cdap.cdap.api.service.SystemNamespaceAdmin;
 import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
 import io.cdap.cdap.security.spi.authorization.ContextAccessEnforcer;
@@ -116,5 +118,29 @@ public interface SystemHttpServiceContext extends HttpServiceContext, Transactio
    */
   default Map<String, String> getConfiguration(String prefix) {
     throw new UnsupportedOperationException("Not implemented");
+  }
+
+  /**
+   * Returns a {@link SecureStore} restricted to the {@code system} namespace that executes using
+   * the platform's system identity. System service handlers must explicitly authorize the invoking
+   * caller before reading system-owned secrets.
+   *
+   * @return a system-namespace {@link SecureStore}
+   * @throws IllegalStateException if called from a service outside the {@code system} namespace
+   */
+  default SecureStore getSystemSecureStore() {
+    return this;
+  }
+
+  /**
+   * Returns a {@link SecureStoreManager} restricted to the {@code system} namespace that executes
+   * using the platform's system identity. System service handlers must explicitly authorize the
+   * invoking caller before mutating system-owned secrets or managing secret leases.
+   *
+   * @return a system-namespace {@link SecureStoreManager}
+   * @throws IllegalStateException if called from a service outside the {@code system} namespace
+   */
+  default SecureStoreManager getSystemSecureStoreManager() {
+    return getAdmin();
   }
 }

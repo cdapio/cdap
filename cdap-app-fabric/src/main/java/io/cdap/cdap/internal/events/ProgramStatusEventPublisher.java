@@ -24,6 +24,7 @@ import io.cdap.cdap.common.MetricRetrievalException;
 import io.cdap.cdap.common.app.RunIds;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.security.auth.TaskWorkerClientAuthHeaders;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.utils.ImmutablePair;
 import io.cdap.cdap.internal.app.runtime.ProgramOptionConstants;
@@ -45,12 +46,14 @@ import io.cdap.cdap.spi.events.StartMetadata;
 import java.lang.reflect.Type;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -73,6 +76,7 @@ public class ProgramStatusEventPublisher extends AbstractNotificationSubscriberS
   private final MetricsProvider metricsProvider;
   private Collection<EventWriter> eventWriters;
   private MetricsCollectionService metricsCollectionService;
+  private volatile Supplier<Map<String, String>> tokenAuthHeadersSupplier = Collections::emptyMap;
 
   @Inject
   protected ProgramStatusEventPublisher(CConfiguration cConf,
@@ -93,12 +97,23 @@ public class ProgramStatusEventPublisher extends AbstractNotificationSubscriberS
     this.metricsCollectionService = metricsCollectionService;
   }
 
+  /**
+   * Optionally injects {@link TaskWorkerClientAuthHeaders} used to authenticate remote
+   * token-endpoint calls made by event writer extensions.
+   *
+   * @param authHeaders remote token-endpoint authentication header supplier
+   */
+  @Inject(optional = true)
+  public void setTaskWorkerClientAuthHeaders(@Nullable TaskWorkerClientAuthHeaders authHeaders) {
+    this.tokenAuthHeadersSupplier = authHeaders != null ? authHeaders : Collections::emptyMap;
+  }
+
   @Override
   public void initialize(Collection<EventWriter> eventWriters) {
     this.eventWriters = eventWriters;
     this.eventWriters.forEach(eventWriter -> {
       DefaultEventWriterContext eventWriterContext = new DefaultEventWriterContext(cConf,
-          eventWriter.getID());
+          eventWriter.getID(), () -> tokenAuthHeadersSupplier.get());
       try {
         eventWriter.initialize(eventWriterContext);
       } catch (Throwable e) {

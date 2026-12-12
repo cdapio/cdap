@@ -212,6 +212,13 @@ public class ArtifactLocalizerTwillRunnable extends AbstractTwillRunnable {
     cConf.clear();
     cConf.addResource(new File(getArgument("cConf")).toURI().toURL());
 
+    if (cConf.get(Constants.Security.Authentication.SIDECAR_POD_ID) == null) {
+      String podId = resolvePodId();
+      if (podId != null && !podId.isEmpty()) {
+        cConf.set(Constants.Security.Authentication.SIDECAR_POD_ID, podId);
+      }
+    }
+
     Configuration hConf = new Configuration();
     hConf.clear();
     hConf.addResource(new File(getArgument("hConf")).toURI().toURL());
@@ -231,5 +238,20 @@ public class ArtifactLocalizerTwillRunnable extends AbstractTwillRunnable {
     Services.startAndWait(tokenManager);
 
     artifactLocalizerService = injector.getInstance(ArtifactLocalizerService.class);
+  }
+
+  /**
+   * Resolves a stable pod identifier for sidecar-minted worker role tokens.
+   */
+  private String resolvePodId() {
+    String hostname = System.getenv("HOSTNAME");
+    if (hostname != null && !hostname.trim().isEmpty()) {
+      return hostname.trim();
+    }
+    TwillContext context = getContext();
+    if (context != null) {
+      return context.getRunId().getId() + "-" + context.getInstanceId();
+    }
+    return "local-sidecar";
   }
 }

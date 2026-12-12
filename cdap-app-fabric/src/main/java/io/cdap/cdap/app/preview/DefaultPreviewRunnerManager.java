@@ -23,6 +23,7 @@ import com.google.inject.AbstractModule;
 import com.google.inject.Guice;
 import com.google.inject.Inject;
 import com.google.inject.Injector;
+import com.google.inject.Module;
 import com.google.inject.Provides;
 import com.google.inject.Scopes;
 import com.google.inject.name.Named;
@@ -40,6 +41,9 @@ import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.RemoteAuthenticatorModules;
 import io.cdap.cdap.common.guice.preview.PreviewDiscoveryRuntimeModule;
+import io.cdap.cdap.common.internal.remote.DefaultInternalAuthenticator;
+import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
+import io.cdap.cdap.common.internal.remote.NoOpInternalAuthenticator;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.utils.Networks;
 import io.cdap.cdap.config.guice.ConfigStoreModule;
@@ -58,11 +62,16 @@ import io.cdap.cdap.messaging.guice.MessagingServerRuntimeModule;
 import io.cdap.cdap.metadata.MetadataReaderWriterModules;
 import io.cdap.cdap.metrics.guice.MetricsClientRuntimeModule;
 import io.cdap.cdap.proto.id.ApplicationId;
+import io.cdap.cdap.proto.security.Credential;
+import io.cdap.cdap.proto.security.Principal;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.guice.preview.PreviewSecureStoreModule;
+import io.cdap.cdap.security.impersonation.SecurityUtil;
+import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
+import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 import io.cdap.cdap.security.spi.authorization.NoOpAccessController;
 import java.net.InetAddress;
@@ -83,6 +92,8 @@ import org.slf4j.LoggerFactory;
 public class DefaultPreviewRunnerManager extends AbstractIdleService implements
     PreviewRunnerManager {
 
+  static final String DISTRIBUTED_RUNNER = "preview.distributed.runner";
+
   private static final Logger LOG = LoggerFactory.getLogger(DefaultPreviewRunnerManager.class);
 
   private final CConfiguration previewCConf;
@@ -97,6 +108,7 @@ public class DefaultPreviewRunnerManager extends AbstractIdleService implements
   private final Set<PreviewRunnerService> previewRunnerServices;
   private final LevelDBTableService previewLevelDBTableService;
   private final PreviewRunnerServiceFactory previewRunnerServiceFactory;
+  private final boolean distributedRunner;
   private PreviewRunner runner;
 
   @Inject
@@ -109,7 +121,8 @@ public class DefaultPreviewRunnerManager extends AbstractIdleService implements
       TransactionSystemClient transactionSystemClient,
       PreviewRunnerModule previewRunnerModule,
       @Named(PreviewConfigModule.PREVIEW_LEVEL_DB) LevelDBTableService previewLevelDBService,
-      PreviewRunnerServiceFactory previewRunnerServiceFactory) {
+      PreviewRunnerServiceFactory previewRunnerServiceFactory,
+      @Named(DISTRIBUTED_RUNNER) boolean distributedRunner) {
     this.previewCConf = previewCConf;
     this.previewHConf = previewHConf;
     this.previewSConf = previewSConf;
@@ -122,6 +135,7 @@ public class DefaultPreviewRunnerManager extends AbstractIdleService implements
     this.previewRunnerModule = previewRunnerModule;
     this.previewLevelDBTableService = previewLevelDBService;
     this.previewRunnerServiceFactory = previewRunnerServiceFactory;
+    this.distributedRunner = distributedRunner;
   }
 
   @Override
@@ -184,6 +198,12 @@ public class DefaultPreviewRunnerManager extends AbstractIdleService implements
    */
   @VisibleForTesting
   public Injector createPreviewInjector() {
+    Module authContextModule = distributedRunner
+        ? new AuthenticationContextModules().getMasterWorkerModule()
+        : createInProcessPreviewAuthModule();
+    PreviewRunnerModule effectivePreviewRunnerModule = distributedRunner
+        ? previewRunnerModule
+        : previewRunnerModule.withNoOpAuthorization();
     return Guice.createInjector(
         new ConfigModule(previewCConf, previewHConf, previewSConf),
         new IOModule(),
@@ -192,11 +212,11 @@ public class DefaultPreviewRunnerManager extends AbstractIdleService implements
         new AuditLogWriterModule(previewCConf).getInMemoryModules(),
         new UserCredentialAeadEncryptionModule(),
         new HttpServerSecurityModule(HttpServerSecurityModule.Profile.PREVIEW_RUNNER),
-        new AuthenticationContextModules().getMasterWorkerModule(),
+        authContextModule,
         new PreviewSecureStoreModule(secureStore),
         new PreviewDiscoveryRuntimeModule(discoveryServiceClient),
         new ConfigStoreModule(),
-        previewRunnerModule,
+        effectivePreviewRunnerModule,
         new ProgramRunnerRuntimeModule().getStandaloneModules(),
         new PreviewDataModules().getDataFabricModule(transactionSystemClient,
             previewLevelDBTableService),
@@ -238,6 +258,40 @@ public class DefaultPreviewRunnerManager extends AbstractIdleService implements
           }
         }
     );
+  }
+
+  /**
+   * Returns an {@link AuthenticationContext} and {@link InternalAuthenticator} module for
+   * in-process single-JVM preview runners where no worker sidecar is running. Propagates verified
+   * caller credentials from {@link SecurityRequestContext} to outbound Master calls while allowing
+   * preview's own {@code LOOPBACK_LOCAL} ephemeral services (whose requests carry no wire
+   * credential) to resolve a local loopback principal without contacting a worker sidecar.
+   */
+  private Module createInProcessPreviewAuthModule() {
+    return new AbstractModule() {
+      @Override
+      protected void configure() {
+        AuthenticationContext authContext = () -> {
+          String userId = SecurityRequestContext.getUserId();
+          Credential credential = SecurityRequestContext.getUserCredential();
+          if (userId != null && credential != null) {
+            return new Principal(userId, Principal.PrincipalType.USER, credential);
+          }
+          return new Principal(userId != null ? userId : "preview-local",
+              Principal.PrincipalType.USER);
+        };
+        InternalAuthenticator internalAuthenticator =
+            SecurityUtil.isInternalAuthEnabled(previewCConf)
+                ? new DefaultInternalAuthenticator(authContext)
+                : new NoOpInternalAuthenticator();
+        bind(AuthenticationContext.class).toInstance(authContext);
+        bind(InternalAuthenticator.class).toInstance(internalAuthenticator);
+        bind(InternalAuthenticator.class)
+            .annotatedWith(
+                Names.named(Constants.Security.Authentication.SERVICE_INTERNAL_AUTHENTICATOR))
+            .toInstance(internalAuthenticator);
+      }
+    };
   }
 
   /**

@@ -22,6 +22,7 @@ import com.google.inject.Injector;
 import com.google.inject.Key;
 import com.google.inject.Provider;
 import com.google.inject.TypeLiteral;
+import com.sun.net.httpserver.HttpServer;
 import io.cdap.cdap.api.artifact.ArtifactManager;
 import io.cdap.cdap.api.metrics.MetricsCollectionService;
 import io.cdap.cdap.api.service.worker.RunnableTask;
@@ -31,6 +32,7 @@ import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.encryption.NoOpAeadCipher;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
@@ -42,6 +44,8 @@ import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.security.auth.CredentialVerifier;
+import io.cdap.cdap.common.security.auth.TaskWorkerClientAuthHeaders;
+import io.cdap.cdap.common.security.auth.TokenClaimsCodec;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.internal.app.worker.sidecar.ArtifactLocalizer;
 import io.cdap.cdap.internal.app.worker.sidecar.ArtifactLocalizerService;
@@ -102,6 +106,7 @@ public class TaskWorkerClientAuthTest {
   private TokenManager tokenManager;
   private Codec<AccessToken> accessTokenCodec;
   private AuthenticationContext authenticationContext;
+  private TaskWorkerClientAuthHeaders workerClientAuthHeaders;
 
   @After
   public void afterTest() {
@@ -135,7 +140,10 @@ public class TaskWorkerClientAuthTest {
     Services.startAndWait(otherTokenManager);
     try {
       String expectedIdentity = UserGroupInformation.getCurrentUser().getShortUserName();
-      String systemToken = getSystemClientToken();
+      String dispatchToken = getSystemClientToken();
+      SecurityRequestContext.reset();
+      Credential rawSysCred = authenticationContext.getPrincipal().getFullCredential();
+      String rawSystemToken = rawSysCred.getType().getQualifiedName() + " " + rawSysCred.getValue();
 
       List<String> clientTokens = Arrays.asList(
           null,
@@ -143,25 +151,29 @@ public class TaskWorkerClientAuthTest {
           "CDAP-Internal AAAA",
           "CDAP-Internal BP7///8P",
           "CDAP-Internal BAE=",
-          systemToken.replace("CDAP-Internal", "CDAP-External"),
+          dispatchToken.replace("CDAP-Internal", "CDAP-External"),
+          // Raw SYSTEM INTERNAL tokens must be rejected (only TASK_DISPATCH is valid).
+          rawSystemToken,
           internalToken(tokenManager, expectedIdentity, UserIdentity.IdentifierType.INTERNAL,
-              -ONE_MINUTE),
-          internalToken(otherTokenManager, expectedIdentity, UserIdentity.IdentifierType.INTERNAL,
               ONE_MINUTE),
+          internalToken(tokenManager, expectedIdentity, UserIdentity.IdentifierType.TASK_DISPATCH,
+              -ONE_MINUTE),
+          internalToken(otherTokenManager, expectedIdentity,
+              UserIdentity.IdentifierType.TASK_DISPATCH, ONE_MINUTE),
           internalToken(tokenManager, "user", UserIdentity.IdentifierType.EXTERNAL, ONE_MINUTE),
           // A program run token.
           internalToken(tokenManager, Constants.Security.Authentication.RUNTIME_IDENTITY,
-              UserIdentity.IdentifierType.INTERNAL, TimeUnit.DAYS.toMillis(365)),
+              UserIdentity.IdentifierType.TASK_DISPATCH, TimeUnit.DAYS.toMillis(365)),
           // Another internal identity not on the system service allowlist.
           internalToken(tokenManager, "other-internal-service",
-              UserIdentity.IdentifierType.INTERNAL, ONE_MINUTE));
+              UserIdentity.IdentifierType.TASK_DISPATCH, ONE_MINUTE));
       for (String clientToken : clientTokens) {
         Assert.assertEquals(String.valueOf(clientToken), HttpURLConnection.HTTP_FORBIDDEN,
             runTask(clientToken).getResponseCode());
       }
 
       // Rejected tasks do not take the only task slot.
-      Assert.assertEquals(HttpURLConnection.HTTP_OK, runTask(systemToken).getResponseCode());
+      Assert.assertEquals(HttpURLConnection.HTTP_OK, runTask(dispatchToken).getResponseCode());
     } finally {
       Services.stopAndWait(otherTokenManager);
     }
@@ -264,6 +276,95 @@ public class TaskWorkerClientAuthTest {
     Assert.assertEquals(HttpURLConnection.HTTP_NOT_FOUND, response.getResponseCode());
   }
 
+  @Test
+  public void testTokenEndpointRequiresSystemClientToken() throws IOException {
+    HttpServer metadataServer = startMockMetadataServer();
+    try {
+      CConfiguration cConf = createConf(true);
+      cConf.set(Constants.TaskWorker.METADATA_SERVICE_END_POINT,
+          String.format("http://127.0.0.1:%d/token", metadataServer.getAddress().getPort()));
+      startWithSidecar(cConf, true);
+
+      // Missing, invalid, raw SYSTEM, and runtime client tokens must be rejected with 403.
+      String expectedIdentity = UserGroupInformation.getCurrentUser().getShortUserName();
+      List<String> rejectedTokens = Arrays.asList(
+          null,
+          "CDAP-Internal not-a-token",
+          internalToken(tokenManager, expectedIdentity, UserIdentity.IdentifierType.INTERNAL,
+              ONE_MINUTE),
+          internalToken(tokenManager, expectedIdentity, UserIdentity.IdentifierType.TASK_DISPATCH,
+              -ONE_MINUTE),
+          internalToken(tokenManager, Constants.Security.Authentication.RUNTIME_IDENTITY,
+              UserIdentity.IdentifierType.TASK_DISPATCH, ONE_MINUTE),
+          internalToken(tokenManager, "other-internal-service",
+              UserIdentity.IdentifierType.TASK_DISPATCH, ONE_MINUTE));
+      for (String clientToken : rejectedTokens) {
+        Assert.assertEquals(String.valueOf(clientToken), HttpURLConnection.HTTP_FORBIDDEN,
+            fetchWorkerToken(clientToken).getResponseCode());
+      }
+
+      // A valid TASK_DISPATCH token minted via TaskWorkerClientAuthHeaders succeeds with 200.
+      Assert.assertTrue(workerClientAuthHeaders.isAvailable());
+      String mintedHeader = workerClientAuthHeaders.get()
+          .get(Constants.Security.Headers.WORKER_CLIENT_TOKEN);
+      Assert.assertNotNull(mintedHeader);
+
+      HttpResponse okResponse = fetchWorkerToken(mintedHeader);
+      Assert.assertEquals(HttpURLConnection.HTTP_OK, okResponse.getResponseCode());
+      Assert.assertEquals("{\"access_token\":\"mock-sa-token\",\"expires_in\":3600}",
+          okResponse.getResponseBodyAsString());
+
+      // When sidecar validation is unavailable, /token fails closed with 503.
+      Services.stopAndWait(artifactLocalizerService);
+      Assert.assertEquals(HttpURLConnection.HTTP_UNAVAILABLE,
+          fetchWorkerToken(getSystemClientToken()).getResponseCode());
+    } finally {
+      metadataServer.stop(0);
+    }
+  }
+
+  @Test
+  public void testTokenEndpointAllowsUnauthenticatedWhenInternalAuthDisabled() throws IOException {
+    HttpServer metadataServer = startMockMetadataServer();
+    try {
+      CConfiguration cConf = createConf(false);
+      cConf.set(Constants.TaskWorker.METADATA_SERVICE_END_POINT,
+          String.format("http://127.0.0.1:%d/token", metadataServer.getAddress().getPort()));
+      startTaskWorkerOnly(cConf, new InMemoryDiscoveryService());
+
+      HttpResponse response = fetchWorkerToken(null);
+      Assert.assertEquals(HttpURLConnection.HTTP_OK, response.getResponseCode());
+      Assert.assertEquals("{\"access_token\":\"mock-sa-token\",\"expires_in\":3600}",
+          response.getResponseBodyAsString());
+    } finally {
+      metadataServer.stop(0);
+    }
+  }
+
+  private HttpServer startMockMetadataServer() throws IOException {
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext("/token", exchange -> {
+      byte[] body = "{\"access_token\":\"mock-sa-token\",\"expires_in\":3600}"
+          .getBytes(StandardCharsets.UTF_8);
+      exchange.sendResponseHeaders(HttpURLConnection.HTTP_OK, body.length);
+      exchange.getResponseBody().write(body);
+      exchange.close();
+    });
+    server.start();
+    return server;
+  }
+
+  private HttpResponse fetchWorkerToken(@Nullable String clientToken) throws IOException {
+    InetSocketAddress address = taskWorkerService.getBindAddress();
+    URL url = new URL(String.format("http://%s:%d/v3Internal/worker/token",
+        address.getHostName(), address.getPort()));
+    HttpRequest.Builder builder = HttpRequest.get(url);
+    if (clientToken != null) {
+      builder.addHeader(Constants.Security.Headers.WORKER_CLIENT_TOKEN, clientToken);
+    }
+    return HttpRequests.execute(builder.build(), new DefaultHttpRequestConfig(false));
+  }
+
   private CConfiguration createConf(boolean internalAuthEnabled) {
     CConfiguration cConf = CConfiguration.create();
     cConf.set(Constants.TaskWorker.ADDRESS, "localhost");
@@ -284,6 +385,7 @@ public class TaskWorkerClientAuthTest {
     accessTokenCodec = injector.getInstance(Key.get(new TypeLiteral<Codec<AccessToken>>() {
     }));
     authenticationContext = injector.getInstance(AuthenticationContext.class);
+    workerClientAuthHeaders = injector.getInstance(TaskWorkerClientAuthHeaders.class);
     if (startTokenManager) {
       Services.startAndWait(tokenManager);
     }
@@ -307,10 +409,20 @@ public class TaskWorkerClientAuthTest {
         new NoOpInternalAuthenticator());
     ArtifactLocalizer artifactLocalizer = new ArtifactLocalizer(cConf, remoteClientFactory,
         (namespaceId, retryStrategy) -> Mockito.mock(ArtifactManager.class));
-    artifactLocalizerService = new ArtifactLocalizerService(cConf, artifactLocalizer,
-        new CommonNettyHttpServiceFactory(cConf, METRICS, auditLogContexts -> { },
-            new NoOpAeadCipher(), Collections.emptyMap()),
-        remoteClientFactory, new NoOpRemoteAuthenticator(), injector);
+    if (cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED)) {
+      artifactLocalizerService = new ArtifactLocalizerService(cConf, artifactLocalizer,
+          new CommonNettyHttpServiceFactory(cConf, METRICS, auditLogContexts -> { },
+              new NoOpAeadCipher(), Collections.emptyMap()),
+          remoteClientFactory, new NoOpRemoteAuthenticator(),
+          injector.getInstance(TokenManager.class),
+          injector.getInstance(Key.get(new TypeLiteral<Codec<AccessToken>>() { })),
+          new TokenClaimsCodec());
+    } else {
+      artifactLocalizerService = new ArtifactLocalizerService(cConf, artifactLocalizer,
+          new CommonNettyHttpServiceFactory(cConf, METRICS, auditLogContexts -> { },
+              new NoOpAeadCipher(), Collections.emptyMap()),
+          remoteClientFactory, new NoOpRemoteAuthenticator());
+    }
     Services.startAndWait(artifactLocalizerService);
   }
 
@@ -330,16 +442,16 @@ public class TaskWorkerClientAuthTest {
 
   private static Injector createSecurityInjector(CConfiguration cConf) {
     return Guice.createInjector(new ConfigModule(cConf), new IOModule(),
+        new UserCredentialAeadEncryptionModule(),
         new CoreSecurityRuntimeModule().getInMemoryModules(),
-        new AuthenticationContextModules().getMasterModule());
+        new AuthenticationContextModules().getMasterModule(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT));
   }
 
-  private String getSystemClientToken() {
-    SecurityRequestContext.reset();
-    Credential credential = authenticationContext.getPrincipal().getFullCredential();
-    Assert.assertNotNull(credential);
-    Assert.assertEquals(Credential.CredentialType.INTERNAL, credential.getType());
-    return credential.getType().getQualifiedName() + " " + credential.getValue();
+  private String getSystemClientToken() throws IOException {
+    String expectedIdentity = UserGroupInformation.getCurrentUser().getShortUserName();
+    return internalToken(tokenManager, expectedIdentity,
+        UserIdentity.IdentifierType.TASK_DISPATCH, ONE_MINUTE);
   }
 
   private String internalToken(TokenManager signer, String username,
@@ -362,7 +474,11 @@ public class TaskWorkerClientAuthTest {
         .withParam("0").withNamespace("testNamespace").build();
     URL url = new URL(String.format("http://%s:%d/v3Internal/worker/run", address.getHostName(),
         address.getPort()));
-    HttpRequest.Builder builder = HttpRequest.post(url).withBody(GSON.toJson(request));
+    HttpRequest.Builder builder = HttpRequest.post(url)
+        .withBody(GSON.toJson(request))
+        .addHeader(Constants.Security.Headers.USER_ID, "testuser")
+        .addHeader(Constants.Security.Headers.RUNTIME_TOKEN,
+            "CDAP-External-Encrypted w1:TW:dummy");
     if (clientToken != null) {
       builder.addHeader(Constants.Security.Headers.WORKER_CLIENT_TOKEN, clientToken);
     }

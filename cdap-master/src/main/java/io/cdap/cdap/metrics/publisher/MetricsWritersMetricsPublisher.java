@@ -23,12 +23,16 @@ import io.cdap.cdap.api.metrics.MetricsWriter;
 import io.cdap.cdap.api.metrics.NoopMetricsContext;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.security.auth.TaskWorkerClientAuthHeaders;
 import io.cdap.cdap.metrics.process.DefaultMetricsWriterContext;
 import io.cdap.cdap.metrics.process.loader.MetricsWriterProvider;
 import java.io.File;
 import java.io.IOException;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Map;
+import java.util.function.Supplier;
+import javax.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -42,6 +46,7 @@ public class MetricsWritersMetricsPublisher extends AbstractMetricsPublisher {
   private Map<String, MetricsWriter> metricsWriters;
   private final CConfiguration cConf;
   private final MetricsWriterProvider writerProvider;
+  private volatile Supplier<Map<String, String>> tokenAuthHeadersSupplier = Collections::emptyMap;
   private static final String METRICSWRITERS = "metricswriters";
 
   @Inject
@@ -49,6 +54,17 @@ public class MetricsWritersMetricsPublisher extends AbstractMetricsPublisher {
       CConfiguration cConf) {
     this.writerProvider = writerProvider;
     this.cConf = cConf;
+  }
+
+  /**
+   * Optionally injects {@link TaskWorkerClientAuthHeaders} used to authenticate remote
+   * token-endpoint calls made by metrics writer extensions.
+   *
+   * @param authHeaders remote token-endpoint authentication header supplier
+   */
+  @Inject(optional = true)
+  public void setTaskWorkerClientAuthHeaders(@Nullable TaskWorkerClientAuthHeaders authHeaders) {
+    this.tokenAuthHeadersSupplier = authHeaders != null ? authHeaders : Collections::emptyMap;
   }
 
   @Override
@@ -76,7 +92,8 @@ public class MetricsWritersMetricsPublisher extends AbstractMetricsPublisher {
         // Metrics context used by MetricsStoreMetricsWriter only, which we don't use here
         // So we can pass no-op context
         DefaultMetricsWriterContext metricsWriterContext =
-            new DefaultMetricsWriterContext(new NoopMetricsContext(), cConf, writer.getID());
+            new DefaultMetricsWriterContext(new NoopMetricsContext(), cConf, writer.getID(),
+                () -> tokenAuthHeadersSupplier.get());
         writer.initialize(metricsWriterContext);
         if (!initStateFile.exists()) {
           if (!baseDir.exists()) {

@@ -19,9 +19,11 @@ package io.cdap.cdap.internal.app.preview;
 import com.google.common.base.Charsets;
 import com.google.gson.Gson;
 import com.google.inject.Inject;
+import com.google.inject.name.Named;
 import io.cdap.cdap.app.preview.PreviewRequest;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
+import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
@@ -43,13 +45,20 @@ public class RemotePreviewRequestFetcher implements PreviewRequestFetcher {
   private final RemoteClient remoteClientInternal;
   private final PreviewRequestPollerInfoProvider pollerInfoProvider;
 
+  /**
+   * Creates a {@link RemotePreviewRequestFetcher} authenticated with the pod's
+   * {@code PREVIEW_RUNNER} worker role credential.
+   */
   @Inject
   RemotePreviewRequestFetcher(PreviewRequestPollerInfoProvider pollerInfoProvider,
-      RemoteClientFactory remoteClientFactory) {
+      RemoteClientFactory remoteClientFactory,
+      @Named(Constants.Security.Authentication.WORKER_ROLE_INTERNAL_AUTHENTICATOR)
+      InternalAuthenticator workerRoleAuthenticator) {
     this.remoteClientInternal = remoteClientFactory.createRemoteClient(
         Constants.Service.PREVIEW_HTTP,
         new DefaultHttpRequestConfig(false),
-        Constants.Gateway.INTERNAL_API_VERSION_3 + "/previews");
+        Constants.Gateway.INTERNAL_API_VERSION_3 + "/previews",
+        workerRoleAuthenticator);
     this.pollerInfoProvider = pollerInfoProvider;
   }
 

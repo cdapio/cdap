@@ -1863,6 +1863,40 @@ public final class Constants {
        * Per-submission secret used by Spark internal runtime HTTP servers ({@code PER_RUN_TOKEN}).
        */
       public static final String SPARK_RUNTIME_TOKEN = "security.authentication.spark.runtime.token";
+      /**
+       * Guice {@code @Named} binding key for the master-service {@code SYSTEM}
+       * {@code InternalAuthenticator}. Bound strictly in master/control-plane injectors.
+       */
+      public static final String SYSTEM_INTERNAL_AUTHENTICATOR = "system";
+      /**
+       * Guice {@code @Named} binding key for the untrusted worker pod role-token
+       * {@code InternalAuthenticator}.
+       */
+      public static final String WORKER_ROLE_INTERNAL_AUTHENTICATOR = "worker-role";
+      /**
+       * Guice {@code @Named} binding key for the pod-appropriate background service
+       * {@code InternalAuthenticator} ({@code SYSTEM} in master pods, worker role token in worker
+       * pods, {@code RUNTIME} in program containers).
+       */
+      public static final String SERVICE_INTERNAL_AUTHENTICATOR = "service-internal";
+      /**
+       * TTL in milliseconds for sidecar-minted worker role tokens.
+       */
+      public static final String WORKER_ROLE_TOKEN_TTL_MS =
+          "security.authentication.worker.role.token.ttl.ms";
+      /**
+       * Default TTL (5 minutes) for sidecar-minted worker role tokens.
+       */
+      public static final long DEFAULT_WORKER_ROLE_TOKEN_TTL_MS = 5L * 60L * 1000L;
+      /**
+       * TTL in milliseconds for short-lived read-only {@code TASK_DELEGATION} tokens.
+       */
+      public static final String TASK_DELEGATION_TOKEN_TTL_MS =
+          "security.authentication.task.delegation.token.ttl.ms";
+      /**
+       * Default TTL (5 minutes) for short-lived read-only {@code TASK_DELEGATION} tokens.
+       */
+      public static final long DEFAULT_TASK_DELEGATION_TOKEN_TTL_MS = 5L * 60L * 1000L;
     }
 
     /**

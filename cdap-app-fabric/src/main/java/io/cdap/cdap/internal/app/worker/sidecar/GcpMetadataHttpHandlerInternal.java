@@ -21,6 +21,7 @@ import com.google.common.base.Strings;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
+import com.google.common.collect.Iterators;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.gson.Gson;
@@ -55,8 +56,12 @@ import java.io.IOException;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.annotation.Nullable;
 import javax.ws.rs.DELETE;
 import javax.ws.rs.GET;
@@ -67,13 +72,15 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Internal {@link HttpHandler} for Artifact Localizer.
+ * Internal {@link HttpHandler} for Artifact Localizer serving task-isolated GCP workload identity
+ * metadata tokens on loopback.
  */
 @Singleton
 @Path("/")
 public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler {
   protected static final String METADATA_FLAVOR_HEADER_KEY = "Metadata-Flavor";
   protected static final String METADATA_FLAVOR_HEADER_VALUE = "Google";
+  private static final String DEFAULT_TASK_KEY = "default";
   private static final Logger LOG = LoggerFactory.getLogger(GcpMetadataHttpHandlerInternal.class);
   private static final Gson GSON = new GsonBuilder().registerTypeAdapter(BasicThrowable.class,
       new BasicThrowableCodec()).create();
@@ -85,15 +92,9 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
   private final CConfiguration cConf;
   private final Clock clock;
   private final RemoteClientFactory remoteClientFactory;
-  private final NamespaceCredentialProvider credentialProvider;
   private final RemoteAuthenticator remoteAuthenticator;
-  private final GcpWorkloadIdentityInternalAuthenticator gcpWorkloadIdentityInternalAuthenticator;
-  private volatile GcpMetadataTaskContext gcpMetadataTaskContext;
+  private final ConcurrentMap<String, TaskContextEntry> taskContexts = new ConcurrentHashMap<>();
   private final LoadingCache<ProvisionedCredentialCacheKey, CachedToken> credentialLoadingCache;
-  // The context whose provision call returned NotFound; requests under it fall back to the
-  // default credential.
-  @Nullable
-  private volatile GcpMetadataTaskContext contextWithoutCredentialIdentity;
 
   /**
    * Constructs the {@link GcpMetadataHttpHandlerInternal}.
@@ -112,10 +113,6 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
     this.clock = clock;
     this.remoteClientFactory = remoteClientFactory;
     this.remoteAuthenticator = remoteAuthenticator;
-    this.gcpWorkloadIdentityInternalAuthenticator =
-        new GcpWorkloadIdentityInternalAuthenticator(gcpMetadataTaskContext);
-    this.credentialProvider = new RemoteNamespaceCredentialProvider(remoteClientFactory,
-        this.gcpWorkloadIdentityInternalAuthenticator);
     // Token expiry is checked against CachedToken.expiry; this TTL only drops entries nobody
     // requests again. It must not be shorter than a token's 60-minute lifetime, or it would evict
     // a still-valid token before it expires.
@@ -156,21 +153,13 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
   @GET
   @Path("/")
   public void status(HttpRequest request, HttpResponder responder) throws Exception {
-
-    // check that metadata header is present in the request.
-    if (!request.headers().contains(METADATA_FLAVOR_HEADER_KEY,
-        METADATA_FLAVOR_HEADER_VALUE, true)) {
-      throw new ForbiddenException(
-          String.format("Request is missing required %s header. To access the metadata server, "
-              + "you must add the %s: %s header to your request.", METADATA_FLAVOR_HEADER_KEY,
-              METADATA_FLAVOR_HEADER_KEY, METADATA_FLAVOR_HEADER_VALUE));
-    }
+    requireMetadataFlavorHeader(request);
     responder.sendStatus(HttpResponseStatus.OK,
         new DefaultHttpHeaders().add(METADATA_FLAVOR_HEADER_KEY, METADATA_FLAVOR_HEADER_VALUE));
   }
 
   /**
-   * Returns the token of metadata server.
+   * Returns the token of metadata server scoped to the requesting task context.
    *
    * @param request The {@link HttpRequest}.
    * @param responder a {@link HttpResponder} for sending response.
@@ -180,18 +169,10 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
   @Path("/computeMetadata/v1/instance/service-accounts/default/token")
   public void token(HttpRequest request, HttpResponder responder,
       @QueryParam("scopes") String scopes) throws Exception {
+    requireMetadataFlavorHeader(request);
 
-    // check that metadata header is present in the request.
-    if (!request.headers().contains(METADATA_FLAVOR_HEADER_KEY,
-        METADATA_FLAVOR_HEADER_VALUE, true)) {
-      throw new ForbiddenException(
-          String.format("Request is missing required %s header. To access the metadata server, "
-                  + "you must add the %s: %s header to your request.", METADATA_FLAVOR_HEADER_KEY,
-              METADATA_FLAVOR_HEADER_KEY, METADATA_FLAVOR_HEADER_VALUE));
-    }
-
-    GcpMetadataTaskContext taskContext = this.gcpMetadataTaskContext;
-    if (taskContext == null) {
+    TaskContextEntry contextEntry = resolveTaskContextForToken();
+    if (contextEntry == null) {
       // needed when initializing
       // io.cdap.cdap.common.guice.DFSLocationModule$LocationFactoryProvider#get
       // in io.cdap.cdap.internal.app.worker.TaskWorkerTwillRunnable.
@@ -201,10 +182,10 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
       return;
     }
 
-    if (taskContext != contextWithoutCredentialIdentity) {
+    if (contextEntry.credentialIdentityPresent.get()) {
       try {
         GcpTokenResponse gcpTokenResponse =
-            getTokenResponse(new ProvisionedCredentialCacheKey(taskContext, scopes));
+            getTokenResponse(new ProvisionedCredentialCacheKey(contextEntry.context, scopes));
         responder.sendJson(HttpResponseStatus.OK, GSON.toJson(gcpTokenResponse));
         return;
       } catch (ExecutionException e) {
@@ -212,9 +193,9 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
           LOG.error("Failed to fetch token from credential provider", e.getCause());
           throw e;
         }
-        // Credential identity not found; remember this context so requests under it fall back to
-        // the GCP metadata server for backward compatibility.
-        contextWithoutCredentialIdentity = taskContext;
+        // if credential identity not found for this task's namespace,
+        // fallback to gcp metadata server for backward compatibility.
+        contextEntry.credentialIdentityPresent.set(false);
       }
     }
 
@@ -271,14 +252,21 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
     }
   }
 
+  /**
+   * Provisions a GCP token using a per-request immutable authenticator snapshot bound to the
+   * specified {@link GcpMetadataTaskContext} so concurrent tasks cannot cross-contaminate
+   * credentials.
+   */
   private CachedToken fetchTokenFromCredentialProvider(
       @Nullable GcpMetadataTaskContext gcpMetadataTaskContext, String scopes) throws Exception {
     if (gcpMetadataTaskContext == null) {
       return convert(remoteAuthenticator.getCredentials(scopes));
     }
 
+    NamespaceCredentialProvider requestCredentialProvider = new RemoteNamespaceCredentialProvider(
+        remoteClientFactory, new GcpWorkloadIdentityInternalAuthenticator(gcpMetadataTaskContext));
     ProvisionedCredential provisionedCredential = Retries.callWithRetries(() ->
-            this.credentialProvider.provision(gcpMetadataTaskContext.getNamespace(), scopes),
+            requestCredentialProvider.provision(gcpMetadataTaskContext.getNamespace(), scopes),
         RetryStrategies.fromConfiguration(cConf, Constants.Service.TASK_WORKER + "."));
     return convert(provisionedCredential);
   }
@@ -301,7 +289,8 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
   }
 
   /**
-   * Sets the CDAP Namespace information.
+   * Sets the CDAP Namespace information scoped to {@code X-CDAP-Task-Id} (or default scope when
+   * omitted).
    *
    * @param request The {@link HttpRequest}.
    * @param responder a {@link HttpResponder} for sending response.
@@ -312,12 +301,12 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
       throws Exception {
     requireMetadataFlavorHeader(request);
     GcpMetadataTaskContext context = getGcpMetadataTaskContext(request);
-    GcpMetadataTaskContext current = this.gcpMetadataTaskContext;
-    if (current != null && !Objects.equals(current.getUserId(), context.getUserId())) {
+    String taskKey = extractTaskKey(request);
+    TaskContextEntry current = taskContexts.get(taskKey);
+    if (current != null && !Objects.equals(current.context.getUserId(), context.getUserId())) {
       verifyUserAccess(context);
     }
-    this.gcpWorkloadIdentityInternalAuthenticator.setGcpMetadataTaskContext(context);
-    this.gcpMetadataTaskContext = context;
+    taskContexts.put(taskKey, new TaskContextEntry(context));
     responder.sendJson(HttpResponseStatus.OK,
         String.format("Context was set successfully with namespace '%s'.",
             context.getNamespace()));
@@ -347,7 +336,8 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
   }
 
   /**
-   * Clears the CDAP Namespace information.
+   * Clears the CDAP Namespace information for the given {@code X-CDAP-Task-Id} (or default scope
+   * when omitted) and invalidates cached tokens belonging to that task context.
    *
    * @param request The {@link HttpRequest}.
    * @param responder a {@link HttpResponder} for sending response.
@@ -357,12 +347,79 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
   public void clearContext(HttpRequest request, HttpResponder responder)
       throws ForbiddenException {
     requireMetadataFlavorHeader(request);
-    this.gcpMetadataTaskContext = null;
-    this.gcpWorkloadIdentityInternalAuthenticator.setGcpMetadataTaskContext(null);
-    this.credentialLoadingCache.invalidateAll();
-    this.contextWithoutCredentialIdentity = null;
+    String explicitTaskId = extractExplicitTaskId(request);
+    if (explicitTaskId == null) {
+      taskContexts.clear();
+      credentialLoadingCache.invalidateAll();
+    } else {
+      TaskContextEntry removed = taskContexts.remove(explicitTaskId);
+      if (removed != null) {
+        invalidateContextCacheEntries(removed.context);
+      }
+    }
     LOG.trace("Context cleared.");
     responder.sendStatus(HttpResponseStatus.OK);
+  }
+
+  /**
+   * Resolves the sole active task context for a metadata token request (whether default-keyed
+   * under a sticky namespace lease or task-keyed in unleased mode), failing closed with
+   * {@link ForbiddenException} if multiple distinct concurrent task contexts are active.
+   */
+  @Nullable
+  private TaskContextEntry resolveTaskContextForToken() throws ForbiddenException {
+    try {
+      return Iterators.getOnlyElement(taskContexts.values().iterator(), null);
+    } catch (IllegalArgumentException e) {
+      // Fail closed when multiple distinct concurrent task contexts are active simultaneously.
+      LOG.debug("Rejected ambiguous GCP metadata token request while {} tasks active.",
+          taskContexts.size());
+      throw new ForbiddenException(
+          "Ambiguous metadata token request across concurrent task contexts.");
+    }
+  }
+
+  private void invalidateContextCacheEntries(GcpMetadataTaskContext clearedContext) {
+    for (ProvisionedCredentialCacheKey key : credentialLoadingCache.asMap().keySet()) {
+      if (clearedContext.equals(key.getGcpMetadataTaskContext())
+          || (key.getGcpMetadataTaskContext() != null
+              && Objects.equals(clearedContext.getNamespace(),
+                  key.getGcpMetadataTaskContext().getNamespace())
+              && Objects.equals(clearedContext.getUserId(),
+                  key.getGcpMetadataTaskContext().getUserId()))) {
+        credentialLoadingCache.invalidate(key);
+      }
+    }
+  }
+
+  /**
+   * Extracts the trimmed, non-empty {@code X-CDAP-Task-Id} header value, or {@code null} if absent
+   * or blank.
+   */
+  @Nullable
+  private static String extractExplicitTaskId(HttpRequest request) {
+    return Optional.ofNullable(request.headers().get(Constants.Security.Headers.TASK_ID))
+        .map(String::trim)
+        .filter(id -> !id.isEmpty())
+        .orElse(null);
+  }
+
+  /**
+   * Resolves the map key for {@code setContext}, falling back to {@link #DEFAULT_TASK_KEY} when
+   * {@code X-CDAP-Task-Id} is absent or blank.
+   */
+  private static String extractTaskKey(HttpRequest request) {
+    String explicitTaskId = extractExplicitTaskId(request);
+    return explicitTaskId != null ? explicitTaskId : DEFAULT_TASK_KEY;
+  }
+
+  private static final class TaskContextEntry {
+    private final GcpMetadataTaskContext context;
+    private final AtomicBoolean credentialIdentityPresent = new AtomicBoolean(true);
+
+    private TaskContextEntry(GcpMetadataTaskContext context) {
+      this.context = context;
+    }
   }
 
   /**
@@ -389,6 +446,9 @@ public class GcpMetadataHttpHandlerInternal extends AbstractAppFabricHttpHandler
     return GSON.toJson(basicThrowable);
   }
 
+  /**
+   * Parses and validates the {@link GcpMetadataTaskContext} from the request body.
+   */
   private GcpMetadataTaskContext getGcpMetadataTaskContext(FullHttpRequest httpRequest)
       throws BadRequestException {
     GcpMetadataTaskContext context;
