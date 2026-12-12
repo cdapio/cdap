@@ -21,6 +21,7 @@ import com.google.common.base.Strings;
 import com.google.inject.Inject;
 import io.cdap.cdap.api.common.HttpErrorStatusProvider;
 import io.cdap.cdap.api.security.AccessException;
+import io.cdap.cdap.api.service.ServiceUnavailableException;
 import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.GoneException;
 import io.cdap.cdap.common.conf.Constants;
@@ -193,7 +194,15 @@ public class RuntimeServiceRoutingHandler extends AbstractServiceRoutingHandler 
     ProgramRunId tokenRunId = validated.getTokenRunId();
     RuntimeCallbackAllowlist.MatchResult match = allowlist.match(
         servicePath, service, request.method().name(), tokenRunId, validated.getRuntimeScopes());
-    if (!match.isAllowed() || (!hasBody && match.requiresBodyCheck())) {
+    if (match.isAllowlistUnavailable()) {
+      if (validationReporter.isValidationEnabled()) {
+        throw new ServiceUnavailableException(Constants.Service.RUNTIME,
+            "Runtime callback allowlist extra rules have not been loaded yet");
+      }
+      LOG.debug("Extra runtime callback allowlist rules not yet loaded; forwarding request in "
+              + "report-only mode: run={}, service={}, method={}, path={}",
+          tokenRunId, service, request.method().name(), match.getLogPath());
+    } else if (!match.isAllowed() || (!hasBody && match.requiresBodyCheck())) {
       RuntimeValidationFailure failure = match.isAllowed()
           ? RuntimeValidationFailure.API_NOT_ALLOWED : match.getFailure();
       boolean enforce = validationReporter.reportFailure(

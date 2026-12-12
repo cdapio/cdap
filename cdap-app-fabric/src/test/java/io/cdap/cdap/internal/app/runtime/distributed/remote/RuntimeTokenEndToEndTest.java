@@ -1603,6 +1603,13 @@ public class RuntimeTokenEndToEndTest {
     }
 
     @GET
+    @Path(Constants.Gateway.INTERNAL_API_VERSION_3 + "/runtime/allowlist/extra")
+    public void getAllowlistExtra(io.netty.handler.codec.http.HttpRequest request,
+        HttpResponder responder) {
+      responder.sendJson(HttpResponseStatus.OK, "[]");
+    }
+
+    @GET
     @Path(Constants.Gateway.INTERNAL_API_VERSION_3
         + "/namespaces/{namespace}/apps/{app}/versions/{version}/{program-type}/{program}/runs/{run}")
     public void getRunRecord(io.netty.handler.codec.http.HttpRequest request,
