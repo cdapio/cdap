@@ -31,6 +31,7 @@ import io.cdap.cdap.common.guice.ZkClientModule;
 import io.cdap.cdap.common.guice.ZkDiscoveryModule;
 import io.cdap.cdap.common.runtime.DaemonMain;
 import io.cdap.cdap.security.auth.TokenManager;
+import io.cdap.cdap.security.auth.verifier.SecurityStartupValidator;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.guice.ExternalAuthenticationModule;
 import io.cdap.cdap.security.guice.HttpServerSecurityModule;
@@ -98,6 +99,9 @@ public class RouterMain extends DaemonMain {
       }
 
       Injector injector = createGuiceInjector(cConf);
+      injector.getInstance(
+              SecurityStartupValidator.class)
+          .validateRouterStartup();
       zkClientService = injector.getInstance(ZKClientService.class);
       if (cConf.getBoolean(Constants.Security.ENABLED)
           || SecurityUtil.isInternalAuthEnabled(cConf)) {

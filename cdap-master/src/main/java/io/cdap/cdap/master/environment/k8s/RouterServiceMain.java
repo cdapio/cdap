@@ -32,6 +32,7 @@ import io.cdap.cdap.master.spi.environment.MasterEnvironment;
 import io.cdap.cdap.master.spi.environment.MasterEnvironmentContext;
 import io.cdap.cdap.messaging.guice.MessagingServiceModule;
 import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.security.auth.verifier.SecurityStartupValidator;
 import io.cdap.cdap.security.guice.ExternalAuthenticationModule;
 import java.util.ArrayList;
 import java.util.List;
@@ -65,6 +66,13 @@ public class RouterServiceMain extends AbstractServiceMain<EnvironmentOptions> {
     modules.add(new ExternalAuthenticationModule());
 
     return modules;
+  }
+
+  @Override
+  protected void validateSecurityStartup(Injector injector) {
+    injector.getInstance(
+            SecurityStartupValidator.class)
+        .validateRouterStartup();
   }
 
   @Override

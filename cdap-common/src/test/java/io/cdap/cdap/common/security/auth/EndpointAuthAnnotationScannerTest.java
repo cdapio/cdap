@@ -283,8 +283,7 @@ public class EndpointAuthAnnotationScannerTest {
     NettyHttpService strictServer = new CommonNettyHttpServiceBuilder(
         cConf, "strict-annotation-test", new NoOpMetricsCollectionService(),
         ChannelAuthenticationMode.STRICT, new ServiceEndpointAuthPolicy(),
-        anonymousOnlyVerifier, null, null)
-        .setResolvedHandlerAuthEnabled(true)
+        anonymousOnlyVerifier, null)
         .setHost("127.0.0.1")
         .setPort(0)
         .setHttpHandlers(new SampleHandler())
@@ -308,8 +307,7 @@ public class EndpointAuthAnnotationScannerTest {
     NettyHttpService userProgramServer = new CommonNettyHttpServiceBuilder(
         cConf, "user-program-no-scan-test", new NoOpMetricsCollectionService(),
         ChannelAuthenticationMode.USER_PROGRAM_SERVICE, new ServiceEndpointAuthPolicy(),
-        anonymousOnlyVerifier, null, null)
-        .setResolvedHandlerAuthEnabled(true)
+        anonymousOnlyVerifier, null)
         .setHost("127.0.0.1")
         .setPort(0)
         .setHttpHandlers(new SampleHandler())
@@ -329,7 +327,7 @@ public class EndpointAuthAnnotationScannerTest {
     CommonNettyHttpServiceBuilder nullCheckBuilder = new CommonNettyHttpServiceBuilder(
         cConf, "null-check-test", new NoOpMetricsCollectionService(),
         ChannelAuthenticationMode.STRICT, new ServiceEndpointAuthPolicy(),
-        anonymousOnlyVerifier, null, null);
+        anonymousOnlyVerifier, null);
     try {
       nullCheckBuilder.setHttpHandlers((Iterable<AbstractHttpHandler>) null);
       Assert.fail("Expected NullPointerException for null handlers iterable");

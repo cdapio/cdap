@@ -1391,13 +1391,10 @@ public class TestBase {
         CConfiguration cConf,
         MetricsCollectionService metricsCollectionService,
         AuditLogWriter auditLogWriter,
-        @Named(UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION)
-        AeadCipher userEncryptionAeadCipher,
         Map<ChannelAuthenticationMode, Provider<CredentialVerifier>> verifierProviders,
         @Named(StrictCredentialVerifier.BINDING_NAME) CredentialVerifier strictVerifier,
         UserProgramServiceVerifier userProgramServiceVerifier) {
-      super(cConf, metricsCollectionService, auditLogWriter, userEncryptionAeadCipher,
-          verifierProviders);
+      super(cConf, metricsCollectionService, auditLogWriter, verifierProviders);
       Objects.requireNonNull(strictVerifier, "strictVerifier");
       Objects.requireNonNull(userProgramServiceVerifier, "userProgramServiceVerifier");
       this.inMemoryUserServiceVerifier = new CredentialVerifier() {

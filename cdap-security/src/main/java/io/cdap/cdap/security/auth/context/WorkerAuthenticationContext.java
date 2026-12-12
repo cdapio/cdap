@@ -38,16 +38,6 @@ public class WorkerAuthenticationContext implements AuthenticationContext {
 
   private static final Logger LOG = LoggerFactory.getLogger(WorkerAuthenticationContext.class);
 
-  /**
-   * Legacy placeholder retained strictly during Phase 2 dual-accept before deletion in Phase 4.
-   */
-  public static final String EMPTY_WORKER_CREDENTIAL = "empty-worker-user-credential";
-
-  private static final Principal EMPTY_PRINCIPAL = new Principal("empty-worker-user-id",
-      Principal.PrincipalType.USER,
-      new Credential(EMPTY_WORKER_CREDENTIAL,
-          Credential.CredentialType.INTERNAL));
-
   @Nullable
   private volatile WorkerRoleTokenSupplier workerRoleTokenSupplier;
 
@@ -81,8 +71,10 @@ public class WorkerAuthenticationContext implements AuthenticationContext {
         return supplier.getRolePrincipal();
       } catch (IOException e) {
         LOG.debug("Sidecar worker role token unavailable: {}", e.getMessage());
+        throw new IllegalStateException("Worker role token unavailable", e);
       }
     }
-    return EMPTY_PRINCIPAL;
+    throw new IllegalStateException(
+        "No request credential or WorkerRoleTokenSupplier is available in worker context");
   }
 }

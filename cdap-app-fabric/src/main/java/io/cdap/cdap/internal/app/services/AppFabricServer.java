@@ -30,7 +30,6 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.discovery.ResolvingDiscoverable;
 import io.cdap.cdap.common.discovery.URIScheme;
-import io.cdap.cdap.common.encryption.EncryptionExemptionHook;
 import io.cdap.cdap.common.feature.DefaultFeatureFlagsProvider;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.logging.LoggingContextAccessor;
@@ -176,12 +175,6 @@ public class AppFabricServer extends AbstractIdleService {
       .collect(Collectors.toList());
 
     handlerHooks.addAll(auditHandlerHooks);
-    if (!cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED)) {
-      List<EncryptionExemptionHook> encryptionHandlerHooks = handlerHookNames.stream()
-          .map(name -> new EncryptionExemptionHook())
-          .collect(Collectors.toList());
-      handlerHooks.addAll(encryptionHandlerHooks);
-    }
 
     // Run http service on random port
     NettyHttpService.Builder httpServiceBuilder = commonNettyHttpServiceFactory

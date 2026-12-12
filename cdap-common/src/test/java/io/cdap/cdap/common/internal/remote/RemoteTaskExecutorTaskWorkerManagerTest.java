@@ -100,7 +100,6 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
 
   private static NettyHttpService httpService;
   private static StubWorkerHandler workerHandler;
-  private static AeadCipher mockAeadCipher;
   private static CredentialCipherService noOpCipherService;
 
   private InMemoryDiscoveryService discoveryService;
@@ -108,7 +107,6 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
 
   @BeforeClass
   public static void init() throws Exception {
-    mockAeadCipher = createMockAeadCipher();
     noOpCipherService = Guice.createInjector(
         new ConfigModule(CConfiguration.create(), new Configuration(), SConfiguration.create()),
         new UserCredentialAeadEncryptionModule())
@@ -116,7 +114,7 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
     workerHandler = new StubWorkerHandler();
     httpService = new CommonNettyHttpServiceBuilder(CConfiguration.create(), "test",
         new NoOpMetricsCollectionService(), false, auditLogContexts -> {
-    }, mockAeadCipher)
+    })
         .setHttpHandlers(workerHandler)
         .build();
     httpService.start();
@@ -672,20 +670,6 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
         .withParam("param")
         .withNamespace(namespace)
         .build();
-  }
-
-  private static AeadCipher createMockAeadCipher() {
-    return new AeadCipher() {
-      @Override
-      public byte[] encrypt(byte[] plainData, byte[] associatedData) throws CipherException {
-        return new byte[0];
-      }
-
-      @Override
-      public byte[] decrypt(byte[] cipherData, byte[] associatedData) throws CipherException {
-        return new byte[0];
-      }
-    };
   }
 
   private static CredentialCipherService createEncryptingCipherService() throws Exception {

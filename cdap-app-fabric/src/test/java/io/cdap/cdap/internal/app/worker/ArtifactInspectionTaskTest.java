@@ -36,7 +36,6 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.encryption.CredentialCipherService;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
@@ -204,7 +203,7 @@ public class ArtifactInspectionTaskTest {
 
     httpService = new CommonNettyHttpServiceBuilder(
         cConf, "test-artifact-inspection", new NoOpMetricsCollectionService(), true,
-        auditLogContexts -> { }, new NoOpAeadCipher())
+        auditLogContexts -> { })
         .setHttpHandlers(
             new TaskWorkerHttpHandlerInternal(cConf, discoveryService, discoveryService,
                 className -> { }, new NoOpMetricsCollectionService(),

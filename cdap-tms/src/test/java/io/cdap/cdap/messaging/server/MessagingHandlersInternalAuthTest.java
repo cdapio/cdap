@@ -59,7 +59,6 @@ import io.cdap.cdap.security.auth.AccessToken;
 import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
-import io.cdap.cdap.security.auth.context.WorkerAuthenticationContext;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
 import io.cdap.cdap.security.authorization.InternalAccessEnforcer;
@@ -370,16 +369,17 @@ public class MessagingHandlersInternalAuthTest {
   @Test
   public void testWorkerPlaceholderBackdoorRejectedOnAllTopics() throws Exception {
     // EXTERNAL credential carrying the legacy worker placeholder string must be rejected.
+    String legacyPlaceholder = "empty-worker-user-credential";
     CALLER.set(new Principal("alice", Principal.PrincipalType.USER,
-        new Credential(WorkerAuthenticationContext.EMPTY_WORKER_CREDENTIAL,
+        new Credential(legacyPlaceholder,
             Credential.CredentialType.EXTERNAL)));
     assertThrowsUnauthorized(() ->
         client.publish(StoreRequestBuilder.of(SYSTEM_METRICS_TOPIC).addPayload("forged").build()));
 
-    // Legacy EMPTY_WORKER_CREDENTIAL (INTERNAL) backdoor is unconditionally removed:
+    // Legacy empty-worker-user-credential (INTERNAL) backdoor is unconditionally removed:
     // workers must authenticate with signed TASK_WORKER or PREVIEW_RUNNER role tokens.
     CALLER.set(new Principal("empty-worker-user-id", Principal.PrincipalType.USER,
-        new Credential(WorkerAuthenticationContext.EMPTY_WORKER_CREDENTIAL,
+        new Credential(legacyPlaceholder,
             Credential.CredentialType.INTERNAL)));
     assertThrowsUnauthorized(() ->
         client.publish(StoreRequestBuilder.of(SYSTEM_METRICS_TOPIC).addPayload("m1").build()));

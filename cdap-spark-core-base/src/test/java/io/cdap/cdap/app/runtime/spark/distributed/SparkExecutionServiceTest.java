@@ -23,7 +23,6 @@ import io.cdap.cdap.api.workflow.Value;
 import io.cdap.cdap.common.app.RunIds;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.service.Services;
@@ -82,8 +81,7 @@ public class SparkExecutionServiceTest {
     dfsCluster.waitClusterUp();
     locationFactory = new FileContextLocationFactory(dfsCluster.getFileSystem().getConf());
     httpServiceFactory = new CommonNettyHttpServiceFactory(CConfiguration.create(),
-        new NoOpMetricsCollectionService(), auditLogContexts -> { }, new NoOpAeadCipher(),
-        Collections.emptyMap());
+        new NoOpMetricsCollectionService(), auditLogContexts -> { }, Collections.emptyMap());
   }
 
   @AfterClass
@@ -255,8 +253,7 @@ public class SparkExecutionServiceTest {
     secureConf.setBoolean(Constants.Security.ENABLED, true);
     secureConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
     CommonNettyHttpServiceFactory secureFactory = new CommonNettyHttpServiceFactory(secureConf,
-        new NoOpMetricsCollectionService(), auditLogContexts -> { }, new NoOpAeadCipher(),
-        Collections.emptyMap());
+        new NoOpMetricsCollectionService(), auditLogContexts -> { }, Collections.emptyMap());
 
     ProgramRunId programRunId = new ProgramRunId("ns", "app", ProgramType.SPARK, "secure-spark",
         RunIds.generate().getId());

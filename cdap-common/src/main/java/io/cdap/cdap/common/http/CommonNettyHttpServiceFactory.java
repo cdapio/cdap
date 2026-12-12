@@ -18,13 +18,10 @@ package io.cdap.cdap.common.http;
 
 import com.google.inject.Inject;
 import com.google.inject.Provider;
-import com.google.inject.name.Named;
 import io.cdap.cdap.api.auditlogging.AuditLogWriter;
 import io.cdap.cdap.api.metrics.MetricsCollectionService;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
-import io.cdap.cdap.common.encryption.AeadCipher;
-import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.security.auth.CredentialVerifier;
 import io.cdap.cdap.common.security.auth.PerRunTokenVerifier;
@@ -45,8 +42,6 @@ public class CommonNettyHttpServiceFactory {
   private final MetricsCollectionService metricsCollectionService;
   @Nullable
   private final AuditLogWriter auditLogWriter;
-  @Nullable
-  private final AeadCipher userEncryptionAeadCipher;
   private final Map<ChannelAuthenticationMode, Provider<CredentialVerifier>> verifierProviders;
   private final ServiceEndpointAuthPolicy defaultPolicy;
 
@@ -57,21 +52,17 @@ public class CommonNettyHttpServiceFactory {
    * @param cConf cluster configuration
    * @param metricsCollectionService metrics collection service
    * @param auditLogWriter audit log writer
-   * @param userEncryptionAeadCipher user credential AEAD cipher
    * @param verifierProviders map of {@link ChannelAuthenticationMode} to verifier providers
    */
   @Inject
   public CommonNettyHttpServiceFactory(CConfiguration cConf,
       MetricsCollectionService metricsCollectionService,
       AuditLogWriter auditLogWriter,
-      @Named(UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION)
-      AeadCipher userEncryptionAeadCipher,
       Map<ChannelAuthenticationMode, Provider<CredentialVerifier>> verifierProviders) {
     this.cConf = Objects.requireNonNull(cConf, "cConf");
     this.metricsCollectionService = Objects.requireNonNull(metricsCollectionService,
         "metricsCollectionService");
     this.auditLogWriter = auditLogWriter;
-    this.userEncryptionAeadCipher = userEncryptionAeadCipher;
     this.verifierProviders = Collections.unmodifiableMap(
         Objects.requireNonNull(verifierProviders, "verifierProviders"));
     this.defaultPolicy = new ServiceEndpointAuthPolicy();
@@ -127,18 +118,12 @@ public class CommonNettyHttpServiceFactory {
 
     CredentialVerifier verifier = resolveVerifier(serviceName, mode, verifierOverride);
     return new CommonNettyHttpServiceBuilder(cConf, serviceName, metricsCollectionService,
-        mode, policy, verifier, auditLogWriter, userEncryptionAeadCipher);
+        mode, policy, verifier, auditLogWriter);
   }
 
   /**
    * Creates a {@link CommonNettyHttpServiceBuilder} configured for
    * {@link ChannelAuthenticationMode#PER_RUN_TOKEN} using the supplied per-submission secret.
-   *
-   * <p>When a non-empty {@code runtimeToken} is provided, resolved-handler authentication is
-   * enabled immediately so {@link PerRunTokenVerifier} validates bare per-run secrets instead of
-   * falling through to legacy {@link AuthenticationChannelHandler} (which rejects bare secrets
-   * lacking a {@code "<type> <value>"} prefix). Once resolved-handler authentication becomes
-   * unconditional for all services, the explicit toggle here is removed.
    *
    * @param serviceName name of the HTTP service
    * @param runtimeToken optional per-submission shared secret
@@ -149,15 +134,7 @@ public class CommonNettyHttpServiceFactory {
     String trimmed = runtimeToken == null ? null : runtimeToken.trim();
     CredentialVerifier verifier = (trimmed != null && !trimmed.isEmpty())
         ? new PerRunTokenVerifier(trimmed) : null;
-    CommonNettyHttpServiceBuilder builder = builder(serviceName,
-        ChannelAuthenticationMode.PER_RUN_TOKEN, defaultPolicy, verifier);
-    if (verifier != null) {
-      // Enable resolved-handler authentication for PER_RUN_TOKEN servers right away so bare
-      // per-submission secrets are validated by PerRunTokenVerifier rather than rejected by legacy
-      // AuthenticationChannelHandler before the global pipeline switchover.
-      builder.setResolvedHandlerAuthEnabled(true);
-    }
-    return builder;
+    return builder(serviceName, ChannelAuthenticationMode.PER_RUN_TOKEN, defaultPolicy, verifier);
   }
 
   /**
@@ -174,7 +151,8 @@ public class CommonNettyHttpServiceFactory {
     if (provider != null) {
       return provider.get();
     }
-    if (cConf.getBoolean(Constants.Security.ENABLED)) {
+    if (cConf.getBoolean(Constants.Security.ENABLED)
+        || cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED)) {
       throw new IllegalStateException(
           "No CredentialVerifier bound for ChannelAuthenticationMode " + mode
               + " on service '" + serviceName + "'");
