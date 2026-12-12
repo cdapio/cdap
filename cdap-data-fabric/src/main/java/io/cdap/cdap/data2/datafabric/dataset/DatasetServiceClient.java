@@ -81,6 +81,7 @@ public class DatasetServiceClient {
   private final CallerIdentityAccessor callerIdentityAccessor;
   private final NamespaceId namespaceId;
   private final boolean securityEnabled;
+  private final boolean internalAuthEnabled;
   private final boolean authorizationEnabled;
   private final AuthenticationContext authenticationContext;
   private final String masterShortUserName;
@@ -106,6 +107,7 @@ public class DatasetServiceClient {
     this.callerIdentityAccessor = callerIdentityAccessor;
     this.namespaceId = namespaceId;
     this.securityEnabled = cConf.getBoolean(Constants.Security.ENABLED);
+    this.internalAuthEnabled = cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED);
     this.authorizationEnabled = cConf.getBoolean(Constants.Security.Authorization.ENABLED);
     this.authenticationContext = authenticationContext;
     this.masterShortUserName = AuthorizationUtil.getEffectiveMasterUser(cConf);
@@ -394,13 +396,22 @@ public class DatasetServiceClient {
       return serviceInternalRemoteClient;
     }
 
-    if (serviceInternalRemoteClient != null && callerIdentityAccessor != null) {
-      VerifiedCaller verifiedCaller = callerIdentityAccessor.getVerifiedCaller().orElse(null);
+    if (internalAuthEnabled && serviceInternalRemoteClient != null) {
+      VerifiedCaller verifiedCaller = callerIdentityAccessor != null
+          ? callerIdentityAccessor.getVerifiedCaller().orElse(null)
+          : null;
+      boolean isRequestThread = callerIdentityAccessor != null
+          && callerIdentityAccessor.isRequestThread();
       String requestedUserId = SecurityRequestContext.getUserId();
-      if (verifiedCaller != null && requestedUserId != null
-          && !requestedUserId.equals(verifiedCaller.getPrincipalName())) {
-        // Inside AuthorizationUtil.authorizeAs(impersonatedUser, ...): authenticate this hop as
-        // SYSTEM and pass the impersonated target user explicitly instead of forging CDAP-UserId.
+      if (requestedUserId != null
+          && ((verifiedCaller != null && !requestedUserId.equals(verifiedCaller.getPrincipalName()))
+              || AuthorizationUtil.isAuthorizingAs(requestedUserId)
+              || (!isRequestThread && SecurityRequestContext.getUserCredential() == null))) {
+        // Inside AuthorizationUtil.authorizeAs(impersonatedUser, ...) or a non-request thread
+        // carrying only a userId without a caller credential (e.g. in-memory Spark/MapReduce):
+        // authenticate this hop as SYSTEM and pass the target user via X-CDAP-Impersonation-User
+        // so DatasetImpersonationEnforcer enforces target-user RBAC rather than falling back to
+        // SYSTEM without impersonation.
         builder.addHeader(Constants.Security.Headers.IMPERSONATION_USER, requestedUserId);
         return serviceInternalRemoteClient;
       }

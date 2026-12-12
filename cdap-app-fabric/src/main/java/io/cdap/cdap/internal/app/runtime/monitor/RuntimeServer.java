@@ -66,6 +66,7 @@ public class RuntimeServer extends AbstractIdleService {
       CommonNettyHttpServiceFactory commonNettyHttpServiceFactory) {
     NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(
             Constants.Service.RUNTIME, ChannelAuthenticationMode.STRICT)
+        .setResolvedHandlerAuthEnabled(false)
         .setHttpHandlers(handlers)
         .setExceptionHandler(new RuntimeHttpExceptionHandler())
         .setChannelPipelineModifier(new ChannelPipelineModifier() {

@@ -17,7 +17,6 @@
 package io.cdap.cdap.data2.datafabric.dataset.service;
 
 import com.google.gson.Gson;
-import com.google.inject.Inject;
 import io.cdap.cdap.common.DatasetAlreadyExistsException;
 import io.cdap.cdap.common.DatasetTypeNotFoundException;
 import io.cdap.cdap.common.HandlerException;
@@ -29,7 +28,10 @@ import io.cdap.cdap.data2.datafabric.dataset.DatasetServiceClient;
 import io.cdap.cdap.internal.guava.reflect.TypeToken;
 import io.cdap.cdap.proto.DatasetInstanceConfiguration;
 import io.cdap.cdap.proto.DatasetMeta;
+import io.cdap.cdap.proto.element.EntityType;
 import io.cdap.cdap.proto.id.DatasetId;
+import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.proto.security.StandardPermission;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HttpResponder;
 import io.netty.buffer.ByteBuf;
@@ -62,20 +64,32 @@ public class DatasetInstanceHandler extends AbstractHttpHandler {
   private static final Logger LOG = LoggerFactory.getLogger(DatasetInstanceHandler.class);
 
   private final DatasetInstanceService instanceService;
+  private final DatasetImpersonationEnforcer impersonationEnforcer;
   private static final Gson GSON = new Gson();
 
-  @Inject
-  public DatasetInstanceHandler(DatasetInstanceService instanceService) {
+  /**
+   * Constructs a {@link DatasetInstanceHandler}.
+   *
+   * @param instanceService delegate managing dataset instances
+   * @param impersonationEnforcer enforcer gating {@code SYSTEM}-only impersonation headers and
+   *     authorizing the impersonated user
+   */
+  DatasetInstanceHandler(DatasetInstanceService instanceService,
+      DatasetImpersonationEnforcer impersonationEnforcer) {
     this.instanceService = instanceService;
+    this.impersonationEnforcer = impersonationEnforcer;
   }
 
   @GET
   @Path("/data/datasets/")
   public void list(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId) throws Exception {
+    NamespaceId ns = ConversionHelpers.toNamespaceId(namespaceId);
+    impersonationEnforcer.enforceOnParentIfImpersonating(request, EntityType.DATASET, ns,
+        StandardPermission.LIST);
     logCallReceived(request);
     responder.sendJson(HttpResponseStatus.OK, GSON.toJson(ConversionHelpers.spec2Summary(
-        instanceService.list(ConversionHelpers.toNamespaceId(namespaceId)))));
+        instanceService.list(ns))));
     logCallResponded(request);
   }
 
@@ -83,10 +97,12 @@ public class DatasetInstanceHandler extends AbstractHttpHandler {
   @Path("/data/datasets/")
   public void listWithSpecifiedProperties(FullHttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId) throws Exception {
+    NamespaceId ns = ConversionHelpers.toNamespaceId(namespaceId);
+    impersonationEnforcer.enforceOnParentIfImpersonating(request, EntityType.DATASET, ns,
+        StandardPermission.LIST);
     logCallReceived(request);
     responder.sendJson(HttpResponseStatus.OK, GSON.toJson(ConversionHelpers.spec2Summary(
-        instanceService.list(ConversionHelpers.toNamespaceId(namespaceId),
-            getDatasetProperties(request)))));
+        instanceService.list(ns, getDatasetProperties(request)))));
     logCallResponded(request);
   }
 
@@ -102,10 +118,11 @@ public class DatasetInstanceHandler extends AbstractHttpHandler {
   public void get(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("name") String name) throws Exception {
+    DatasetId instance = ConversionHelpers.toDatasetInstanceId(namespaceId, name);
+    impersonationEnforcer.enforceIfImpersonating(request, instance, StandardPermission.GET);
     logCallReceived(request);
     responder.sendJson(HttpResponseStatus.OK,
-        GSON.toJson(instanceService.get(ConversionHelpers.toDatasetInstanceId(namespaceId, name)),
-            DatasetMeta.class));
+        GSON.toJson(instanceService.get(instance), DatasetMeta.class));
     logCallResponded(request);
   }
 
@@ -121,6 +138,8 @@ public class DatasetInstanceHandler extends AbstractHttpHandler {
   public void create(FullHttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("name") String name) throws Exception {
+    DatasetId instance = ConversionHelpers.toDatasetInstanceId(namespaceId, name);
+    impersonationEnforcer.enforceIfImpersonating(request, instance, StandardPermission.CREATE);
     logCallReceived(request);
     DatasetInstanceConfiguration creationProperties = ConversionHelpers.getInstanceConfiguration(
         request);
@@ -144,8 +163,9 @@ public class DatasetInstanceHandler extends AbstractHttpHandler {
   public void getProperties(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("name") String name) throws Exception {
-    logCallReceived(request);
     DatasetId instance = ConversionHelpers.toDatasetInstanceId(namespaceId, name);
+    impersonationEnforcer.enforceIfImpersonating(request, instance, StandardPermission.GET);
+    logCallReceived(request);
     responder.sendJson(HttpResponseStatus.OK,
         GSON.toJson(instanceService.getOriginalProperties(instance),
             new TypeToken<Map<String, String>>() {
@@ -165,8 +185,9 @@ public class DatasetInstanceHandler extends AbstractHttpHandler {
   public void update(FullHttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("name") String name) throws Exception {
-    logCallReceived(request);
     DatasetId instance = ConversionHelpers.toDatasetInstanceId(namespaceId, name);
+    impersonationEnforcer.enforceIfImpersonating(request, instance, StandardPermission.UPDATE);
+    logCallReceived(request);
     Map<String, String> properties = ConversionHelpers.getProperties(request);
     instanceService.update(instance, properties);
     responder.sendStatus(HttpResponseStatus.OK);
@@ -184,8 +205,9 @@ public class DatasetInstanceHandler extends AbstractHttpHandler {
   public void drop(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("name") String name) throws Exception {
-    logCallReceived(request);
     DatasetId instance = ConversionHelpers.toDatasetInstanceId(namespaceId, name);
+    impersonationEnforcer.enforceIfImpersonating(request, instance, StandardPermission.DELETE);
+    logCallReceived(request);
     instanceService.drop(instance);
     responder.sendStatus(HttpResponseStatus.OK);
     logCallResponded(request);
@@ -195,8 +217,11 @@ public class DatasetInstanceHandler extends AbstractHttpHandler {
   @Path("/data/datasets")
   public void dropAll(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId) throws Exception {
+    NamespaceId ns = ConversionHelpers.toNamespaceId(namespaceId);
+    impersonationEnforcer.enforceOnParentIfImpersonating(request, EntityType.DATASET, ns,
+        StandardPermission.DELETE);
     logCallReceived(request);
-    instanceService.dropAll(ConversionHelpers.toNamespaceId(namespaceId));
+    instanceService.dropAll(ns);
     responder.sendStatus(HttpResponseStatus.OK);
     logCallResponded(request);
   }
@@ -214,8 +239,17 @@ public class DatasetInstanceHandler extends AbstractHttpHandler {
       @PathParam("namespace-id") String namespaceId,
       @PathParam("name") String name,
       @PathParam("method") String method) throws Exception {
-    logCallReceived(request);
     DatasetId instance = ConversionHelpers.toDatasetInstanceId(namespaceId, name);
+    StandardPermission adminPerm;
+    if ("exists".equals(method)) {
+      adminPerm = StandardPermission.GET;
+    } else if ("truncate".equals(method)) {
+      adminPerm = StandardPermission.DELETE;
+    } else {
+      adminPerm = StandardPermission.UPDATE;
+    }
+    impersonationEnforcer.enforceIfImpersonating(request, instance, adminPerm);
+    logCallReceived(request);
     try {
       responder.sendJson(HttpResponseStatus.OK,
           GSON.toJson(instanceService.executeAdmin(instance, method)));

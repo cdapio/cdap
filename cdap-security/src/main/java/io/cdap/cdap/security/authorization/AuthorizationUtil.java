@@ -58,6 +58,7 @@ public final class AuthorizationUtil {
   private static final Logger LOG = LoggerFactory.getLogger(AuthorizationUtil.class);
   private static final DefaultInternalSystemContextRunner SYSTEM_CONTEXT_RUNNER =
       new DefaultInternalSystemContextRunner();
+  private static final ThreadLocal<String> AUTHORIZING_USER = new ThreadLocal<>();
 
   private AuthorizationUtil() {
   }
@@ -104,16 +105,39 @@ public final class AuthorizationUtil {
 
   /**
    * Helper function, to run the callable as the principal provided and reset back when the call is
-   * done.
+   * done. When the current thread already carries a verified credential for {@code userName}, runs
+   * {@code callable} directly without entering impersonation mode.
    */
   public static <T> T authorizeAs(String userName, Callable<T> callable) throws Exception {
     String oldUserName = SecurityRequestContext.getUserId();
+    if (userName != null && userName.equals(oldUserName)
+        && SecurityRequestContext.getUserCredential() != null) {
+      return callable.call();
+    }
+    String oldAuthorizingUser = AUTHORIZING_USER.get();
     SecurityRequestContext.setUserId(userName);
+    AUTHORIZING_USER.set(userName);
     try {
       return callable.call();
     } finally {
       SecurityRequestContext.setUserId(oldUserName);
+      if (oldAuthorizingUser != null) {
+        AUTHORIZING_USER.set(oldAuthorizingUser);
+      } else {
+        AUTHORIZING_USER.remove();
+      }
     }
+  }
+
+  /**
+   * Returns {@code true} if the current thread is actively executing inside
+   * {@link #authorizeAs(String, Callable)} for {@code userName}.
+   *
+   * @param userName candidate impersonated username
+   * @return {@code true} when {@code userName} matches the active {@code authorizeAs} target
+   */
+  public static boolean isAuthorizingAs(@Nullable String userName) {
+    return userName != null && userName.equals(AUTHORIZING_USER.get());
   }
 
   /**

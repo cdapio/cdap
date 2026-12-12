@@ -25,6 +25,8 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.SpillableBodyConsumer;
 import io.cdap.cdap.common.io.ByteBuffers;
 import io.cdap.cdap.common.io.Codec;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
 import io.cdap.cdap.common.utils.DirUtils;
 import io.cdap.cdap.messaging.DefaultStoreRequest;
 import io.cdap.cdap.messaging.MessagingServiceUtils;
@@ -162,6 +164,8 @@ public final class StoreHandler extends AbstractHttpHandler {
 
   @POST
   @Path("/publish")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.TASK_WORKER, CallerTrustTier.PREVIEW_RUNNER})
   public BodyConsumer publish(HttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace,
       @PathParam("topic") String topic) throws Exception {

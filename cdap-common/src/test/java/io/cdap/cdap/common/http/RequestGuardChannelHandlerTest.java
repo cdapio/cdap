@@ -372,7 +372,6 @@ public class RequestGuardChannelHandlerTest {
         cConf, "exec-pool-security-test", new NoOpMetricsCollectionService(),
         ChannelAuthenticationMode.STRICT, new ServiceEndpointAuthPolicy(),
         (request, rule) -> expectedCaller, null, null)
-        .setResolvedHandlerAuthEnabled(true)
         .setExecThreadPoolSize(4)
         .setHost("127.0.0.1")
         .setPort(0)

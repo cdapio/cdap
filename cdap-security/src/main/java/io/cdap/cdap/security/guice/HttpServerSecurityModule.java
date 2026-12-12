@@ -42,11 +42,10 @@ import io.cdap.cdap.common.security.auth.TokenClaimsCodec;
 import io.cdap.cdap.common.security.auth.UntrustedWorkerDispatchVerifier;
 import io.cdap.cdap.common.security.auth.UserProgramServiceVerifier;
 import io.cdap.cdap.security.auth.verifier.DefaultTaskDelegationTokenIssuer;
-import io.cdap.cdap.security.auth.verifier.DefaultVerifiedPrincipalResolver;
 import io.cdap.cdap.security.auth.verifier.PassthroughCredentialVerifier;
 import io.cdap.cdap.security.auth.verifier.SecurityStartupValidator;
 import io.cdap.cdap.security.auth.verifier.StrictCredentialVerifier;
-import io.cdap.cdap.security.auth.verifier.VerifiedPrincipalResolver;
+import io.cdap.cdap.security.auth.verifier.VerifiedPrincipalResolverModule;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -73,8 +72,8 @@ public final class HttpServerSecurityModule extends AbstractModule {
    */
   public enum Profile {
     /**
-     * Master control-plane services, Standalone, TestBase, SystemWorker, and ArtifactLocalizer
-     * sidecar (holds {@code TokenManager} and {@code CredentialCipherService}).
+     * Master/system services, Standalone, TestBase, SystemWorker, and ArtifactLocalizer sidecar
+     * (holds {@code TokenManager} and {@code CredentialCipherService}).
      */
     STRICT,
 
@@ -151,8 +150,7 @@ public final class HttpServerSecurityModule extends AbstractModule {
 
         bind(InternalCallAuthorizer.class)
             .to(DefaultInternalCallAuthorizer.class).in(Scopes.SINGLETON);
-        bind(VerifiedPrincipalResolver.class)
-            .to(DefaultVerifiedPrincipalResolver.class).in(Scopes.SINGLETON);
+        install(new VerifiedPrincipalResolverModule());
         bind(TaskDelegationTokenIssuer.class)
             .to(DefaultTaskDelegationTokenIssuer.class).in(Scopes.SINGLETON);
         bind(SecurityStartupValidator.class).in(Scopes.SINGLETON);

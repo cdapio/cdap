@@ -17,9 +17,12 @@
 package io.cdap.cdap.data2.datafabric.dataset.service;
 
 import com.google.gson.Gson;
-import com.google.inject.Inject;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.proto.element.EntityType;
+import io.cdap.cdap.proto.id.DatasetModuleId;
+import io.cdap.cdap.proto.id.DatasetTypeId;
 import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.proto.security.StandardPermission;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HandlerContext;
 import io.cdap.http.HttpResponder;
@@ -43,10 +46,19 @@ public class DatasetTypeHandler extends AbstractHttpHandler {
   private static final Gson GSON = new Gson();
 
   private final DatasetTypeService typeService;
+  private final DatasetImpersonationEnforcer impersonationEnforcer;
 
-  @Inject
-  DatasetTypeHandler(DatasetTypeService typeService) {
+  /**
+   * Constructs a {@link DatasetTypeHandler}.
+   *
+   * @param typeService delegate managing dataset types and modules
+   * @param impersonationEnforcer enforcer gating {@code SYSTEM}-only impersonation headers and
+   *     authorizing the impersonated user
+   */
+  DatasetTypeHandler(DatasetTypeService typeService,
+      DatasetImpersonationEnforcer impersonationEnforcer) {
     this.typeService = typeService;
+    this.impersonationEnforcer = impersonationEnforcer;
   }
 
   @Override
@@ -63,15 +75,21 @@ public class DatasetTypeHandler extends AbstractHttpHandler {
   @Path("/data/modules")
   public void listModules(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId) throws Exception {
+    NamespaceId ns = new NamespaceId(namespaceId);
+    impersonationEnforcer.enforceOnParentIfImpersonating(request, EntityType.DATASET_MODULE, ns,
+        StandardPermission.LIST);
     responder.sendJson(HttpResponseStatus.OK,
-        GSON.toJson(typeService.listModules(new NamespaceId(namespaceId))));
+        GSON.toJson(typeService.listModules(ns)));
   }
 
   @DELETE
   @Path("/data/modules")
   public void deleteModules(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId) throws Exception {
-    typeService.deleteAll(new NamespaceId(namespaceId));
+    NamespaceId ns = new NamespaceId(namespaceId);
+    impersonationEnforcer.enforceOnParentIfImpersonating(request, EntityType.DATASET_MODULE, ns,
+        StandardPermission.DELETE);
+    typeService.deleteAll(ns);
     responder.sendStatus(HttpResponseStatus.OK);
   }
 
@@ -80,7 +98,9 @@ public class DatasetTypeHandler extends AbstractHttpHandler {
   public void deleteModule(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("name") String name) throws Exception {
-    typeService.delete(new NamespaceId(namespaceId).datasetModule(name));
+    DatasetModuleId moduleId = new NamespaceId(namespaceId).datasetModule(name);
+    impersonationEnforcer.enforceIfImpersonating(request, moduleId, StandardPermission.DELETE);
+    typeService.delete(moduleId);
     responder.sendStatus(HttpResponseStatus.OK);
   }
 
@@ -89,16 +109,21 @@ public class DatasetTypeHandler extends AbstractHttpHandler {
   public void getModuleInfo(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("name") String name) throws Exception {
+    DatasetModuleId moduleId = new NamespaceId(namespaceId).datasetModule(name);
+    impersonationEnforcer.enforceIfImpersonating(request, moduleId, StandardPermission.GET);
     responder.sendJson(HttpResponseStatus.OK,
-        GSON.toJson(typeService.getModule(new NamespaceId(namespaceId).datasetModule(name))));
+        GSON.toJson(typeService.getModule(moduleId)));
   }
 
   @GET
   @Path("/data/types")
   public void listTypes(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId) throws Exception {
+    NamespaceId ns = new NamespaceId(namespaceId);
+    impersonationEnforcer.enforceOnParentIfImpersonating(request, EntityType.DATASET_TYPE, ns,
+        StandardPermission.LIST);
     responder.sendJson(HttpResponseStatus.OK,
-        GSON.toJson(typeService.listTypes(new NamespaceId(namespaceId))));
+        GSON.toJson(typeService.listTypes(ns)));
   }
 
   @GET
@@ -106,7 +131,9 @@ public class DatasetTypeHandler extends AbstractHttpHandler {
   public void getTypeInfo(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("name") String name) throws Exception {
+    DatasetTypeId typeId = new NamespaceId(namespaceId).datasetType(name);
+    impersonationEnforcer.enforceIfImpersonating(request, typeId, StandardPermission.GET);
     responder.sendJson(HttpResponseStatus.OK,
-        GSON.toJson(typeService.getType(new NamespaceId(namespaceId).datasetType(name))));
+        GSON.toJson(typeService.getType(typeId)));
   }
 }

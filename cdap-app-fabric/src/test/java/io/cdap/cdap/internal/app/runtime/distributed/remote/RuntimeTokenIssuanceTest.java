@@ -28,7 +28,6 @@ import io.cdap.cdap.app.program.Program;
 import io.cdap.cdap.app.runtime.ProgramController;
 import io.cdap.cdap.app.runtime.ProgramOptions;
 import io.cdap.cdap.app.runtime.ProgramStateWriter;
-import io.cdap.cdap.common.ServiceException;
 import io.cdap.cdap.common.app.RunIds;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
@@ -67,12 +66,14 @@ import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AccessControllerInstantiator;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
+import io.cdap.cdap.security.authorization.AuthorizationUtil;
 import io.cdap.cdap.security.authorization.RemoteAccessEnforcer;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.impersonation.DefaultImpersonator;
 import io.cdap.cdap.security.spi.authorization.AccessControllerSpi;
 import io.cdap.cdap.security.spi.authorization.NoOpAccessController;
 import io.cdap.cdap.security.spi.authorization.PermissionManager;
+import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.cdap.spi.data.transaction.TransactionRunner;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HttpResponder;
@@ -370,7 +371,19 @@ public class RuntimeTokenIssuanceTest {
               SystemArguments.PROFILE_PROVISIONER, "gcp-dataproc")),
           new BasicArguments());
 
-      // Mint both a legacy INTERNAL token (positive control) and a RUNTIME token
+      // Mint a genuine SYSTEM master INTERNAL token (positive control), a legacy "runtime"
+      // INTERNAL token (must be rejected), and a run-bound RUNTIME token.
+      String masterUser = AuthorizationUtil.getEffectiveMasterUser(cConf);
+      long now = System.currentTimeMillis();
+      AccessToken masterAccessToken = tokenManager.signIdentifier(new UserIdentity(
+          masterUser, UserIdentity.IdentifierType.INTERNAL, Collections.emptyList(),
+          now, now + TimeUnit.MINUTES.toMillis(5)));
+      String masterEncodedToken = Base64.getEncoder().encodeToString(
+          accessTokenCodec.encode(masterAccessToken));
+      Principal systemPrincipal = new Principal(
+          masterUser, Principal.PrincipalType.USER,
+          new Credential(masterEncodedToken, Credential.CredentialType.INTERNAL));
+
       Location legacyKeysDir = locationFactory.create("enforce-legacy-keys");
       legacyKeysDir.mkdirs();
       String legacyEncodedToken = readTokenString(runnerService.generateAndSaveRuntimeToken(
@@ -390,22 +403,30 @@ public class RuntimeTokenIssuanceTest {
 
       RemoteClientFactory clientFactory = new RemoteClientFactory(discoveryService, setter -> { });
 
-      // Positive control: legacy INTERNAL token succeeds against RemotePrivilegesHandler
+      // Positive control: genuine SYSTEM master INTERNAL token succeeds against RemotePrivilegesHandler
       RemoteAccessEnforcer enabledEnforcer = new RemoteAccessEnforcer(cConf, clientFactory);
-      enabledEnforcer.enforce(datasetId, legacyPrincipal, StandardPermission.GET);
+      enabledEnforcer.enforce(datasetId, systemPrincipal, StandardPermission.GET);
       Assert.assertEquals(1, enforceCalls.get());
 
+      // Legacy "runtime" INTERNAL token cannot act as SYSTEM and is rejected with 403.
+      try {
+        enabledEnforcer.enforce(datasetId, legacyPrincipal, StandardPermission.GET);
+        Assert.fail("Expected enforce with legacy 'runtime' INTERNAL token to fail");
+      } catch (UnauthorizedException expected) {
+        // expected
+      }
+      Assert.assertEquals(2, enforceCalls.get());
+
       // With authorization enabled in container config, RemoteAccessEnforcer sends the RUNTIME
-      // token inside the enforce request body and master's InternalAccessEnforcer rejects it
-      // because the token type is RUNTIME rather than INTERNAL (HTTP 500 -> ServiceException).
+      // token inside the enforce request body and master's VerifiedPrincipalResolver rejects it
+      // (HTTP 403 -> UnauthorizedException).
       try {
         enabledEnforcer.enforce(datasetId, runtimePrincipal, StandardPermission.GET);
         Assert.fail("Expected enforce with RUNTIME token credential in body to fail");
-      } catch (ServiceException expected) {
-        Assert.assertTrue(expected.getMessage().contains("Invalid internal access token type"));
-        Assert.assertTrue(expected.getMessage().contains("RUNTIME"));
+      } catch (UnauthorizedException expected) {
+        // expected
       }
-      Assert.assertEquals(2, enforceCalls.get());
+      Assert.assertEquals(3, enforceCalls.get());
 
       // With the container config shipped by DistributedProgramRunner (authorization disabled),
       // RemoteAccessEnforcer makes zero HTTP calls and succeeds for enforce, enforceOnParent,

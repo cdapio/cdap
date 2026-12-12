@@ -29,9 +29,12 @@ import com.google.inject.Inject;
 import com.google.inject.Injector;
 import com.google.inject.Key;
 import com.google.inject.Module;
+import com.google.inject.PrivateModule;
 import com.google.inject.Provider;
 import com.google.inject.Scopes;
+import com.google.inject.TypeLiteral;
 import com.google.inject.assistedinject.FactoryModuleBuilder;
+import com.google.inject.name.Named;
 import com.google.inject.name.Names;
 import com.google.inject.util.Modules;
 import io.cdap.cdap.api.Config;
@@ -39,6 +42,7 @@ import io.cdap.cdap.api.annotation.Beta;
 import io.cdap.cdap.api.app.AppStateStore;
 import io.cdap.cdap.api.app.Application;
 import io.cdap.cdap.api.artifact.ArtifactRange;
+import io.cdap.cdap.api.auditlogging.AuditLogWriter;
 import io.cdap.cdap.api.dataset.DatasetAdmin;
 import io.cdap.cdap.api.dataset.DatasetProperties;
 import io.cdap.cdap.api.dataset.module.DatasetModule;
@@ -63,6 +67,10 @@ import io.cdap.cdap.app.preview.PreviewRunnerManagerModule;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
+import io.cdap.cdap.common.encryption.AeadCipher;
+import io.cdap.cdap.common.encryption.AeadCredentialCipherService;
+import io.cdap.cdap.common.encryption.CredentialCipherService;
+import io.cdap.cdap.common.encryption.FakeAeadCipher;
 import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
@@ -70,9 +78,19 @@ import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.guice.LocalLocationModule;
 import io.cdap.cdap.common.guice.NoOpAuditLogModule;
 import io.cdap.cdap.common.guice.RemoteAuthenticatorModules;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
 import io.cdap.cdap.common.io.Closeables;
+import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.namespace.NamespaceAdmin;
+import io.cdap.cdap.common.security.auth.AuthenticationRequest;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.CredentialVerifier;
+import io.cdap.cdap.common.security.auth.EndpointAuthRule;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
+import io.cdap.cdap.common.security.auth.UserProgramServiceVerifier;
+import io.cdap.cdap.common.security.auth.VerifiedCaller;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.test.TestRunner;
 import io.cdap.cdap.common.twill.NoopTwillRunnerService;
@@ -123,6 +141,7 @@ import io.cdap.cdap.proto.id.ProfileId;
 import io.cdap.cdap.proto.id.ScheduleId;
 import io.cdap.cdap.proto.profile.Profile;
 import io.cdap.cdap.proto.security.Authorizable;
+import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.proto.security.NamespacePermission;
 import io.cdap.cdap.proto.security.Permission;
 import io.cdap.cdap.proto.security.Principal;
@@ -130,8 +149,11 @@ import io.cdap.cdap.proto.security.StandardPermission;
 import io.cdap.cdap.runtime.spi.SparkCompat;
 import io.cdap.cdap.scheduler.CoreSchedulerService;
 import io.cdap.cdap.scheduler.Scheduler;
+import io.cdap.cdap.security.auth.AccessToken;
 import io.cdap.cdap.security.auth.TokenManager;
+import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
+import io.cdap.cdap.security.auth.verifier.StrictCredentialVerifier;
 import io.cdap.cdap.security.authorization.AccessControllerInstantiator;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.authorization.RoleController;
@@ -140,8 +162,11 @@ import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.guice.SecureStoreServerModule;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
+import io.cdap.cdap.security.spi.authentication.UnauthenticatedException;
 import io.cdap.cdap.security.spi.authorization.AccessControllerSpi;
 import io.cdap.cdap.security.spi.authorization.PermissionManager;
+import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
+import io.cdap.cdap.security.spi.encryption.CipherException;
 import io.cdap.cdap.spi.data.StructuredTableAdmin;
 import io.cdap.cdap.spi.metadata.MetadataStorage;
 import io.cdap.cdap.store.StoreDefinition;
@@ -161,16 +186,19 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.jar.Manifest;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
+import javax.annotation.Nullable;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.tephra.TransactionManager;
 import org.apache.tephra.TransactionSystemClient;
@@ -297,6 +325,12 @@ public class TestBase {
       System.load(new File(tmpDir, "hadoop.dll").getAbsolutePath());
     }
 
+    // Capture PreviewConfigModule before enabling the in-memory test AEAD cipher on cConf so
+    // previewCConf does not attempt to load a non-existent cryptor extension in its own injector.
+    PreviewConfigModule previewConfigModule =
+        new PreviewConfigModule(cConf, new Configuration(), SConfiguration.create());
+    Module userCredentialEncryptionModule = createUserCredentialEncryptionModule(cConf);
+
     injector = Guice.createInjector(
         createDataFabricModule(),
         new TransactionExecutorModule(),
@@ -327,12 +361,12 @@ public class TestBase {
         new LocalLogAppenderModule(),
         new LogReaderRuntimeModules().getInMemoryModules(),
         new MessagingServerRuntimeModule().getInMemoryModules(),
-        new PreviewConfigModule(cConf, new Configuration(), SConfiguration.create()),
+        previewConfigModule,
         new PreviewManagerModule(cConf, false),
         new PreviewRunnerManagerModule().getInMemoryModules(),
         new MockProvisionerModule(),
         new NoOpAuditLogModule(),
-        new UserCredentialAeadEncryptionModule(),
+        userCredentialEncryptionModule,
         new CoreSecurityRuntimeModule().getInMemoryModules(),
         new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new AbstractModule() {
@@ -346,6 +380,8 @@ public class TestBase {
                 .build(ArtifactManagerFactory.class));
             bind(TemporaryFolder.class).toInstance(TMP_FOLDER);
             bind(AuthorizationHandler.class).in(Scopes.SINGLETON);
+            bind(CommonNettyHttpServiceFactory.class)
+                .to(InMemoryNettyHttpServiceFactory.class).in(Scopes.SINGLETON);
 
             // Needed by MonitorHandlerModuler
             bind(TwillRunner.class).to(NoopTwillRunnerService.class);
@@ -354,8 +390,7 @@ public class TestBase {
         }
     );
 
-    if (cConf.getBoolean(Constants.Security.ENABLED)
-        || SecurityUtil.isInternalAuthEnabled(cConf)) {
+    if (SecurityUtil.isInternalAuthEnabled(cConf)) {
       tokenManager = injector.getInstance(TokenManager.class);
       Services.startAndWait(tokenManager);
     } else {
@@ -404,7 +439,7 @@ public class TestBase {
     // This is needed so the logged-in user can successfully create the default namespace
     if (cConf.getBoolean(Constants.Security.Authorization.ENABLED)) {
       String user = System.getProperty("user.name");
-      SecurityRequestContext.setUserId(user);
+      actAsExternalUser(user);
       InstanceId instance = new InstanceId(cConf.get(Constants.INSTANCE_NAME));
       Principal principal = new Principal(user, Principal.PrincipalType.USER);
       permissionManager.grant(Authorizable.fromEntityId(instance), principal,
@@ -425,37 +460,56 @@ public class TestBase {
     secureStoreManager = injector.getInstance(SecureStoreManager.class);
     messagingContext = new MultiThreadMessagingContext(messagingService);
     firstInit = false;
-    previewHttpServer = injector.getInstance(PreviewHttpServer.class);
-    Services.startAndWait(previewHttpServer);
-    fieldLineageAdmin = injector.getInstance(FieldLineageAdmin.class);
-    lineageAdmin = injector.getInstance(LineageAdmin.class);
-    Services.startAndWait(metadataSubscriberService);
-    artifactLocalizerService = injector.getInstance(ArtifactLocalizerService.class);
-    Services.startAndWait(artifactLocalizerService);
-    // NOTE: As the artifact localizer client does not use service discovery for port discovery,
-    // We need to set the port after starting the localizer service.
-    cConf.setInt(Constants.ArtifactLocalizer.PORT, artifactLocalizerService.getPort());
-    // Set the artifact localizer port for the preview conf as well
-    injector.getInstance(
-            Key.get(CConfiguration.class, Names.named(PreviewConfigModule.PREVIEW_CCONF)))
-        .setInt(Constants.ArtifactLocalizer.PORT, artifactLocalizerService.getPort());
+    // Reset SecurityRequestContext around starting background services so their worker threads
+    // do not inherit the test thread's external user credential via InheritableThreadLocal.
+    String savedUserId = SecurityRequestContext.getUserId();
+    String savedUserIp = SecurityRequestContext.getUserIp();
+    Credential savedUserCredential = SecurityRequestContext.getUserCredential();
+    SecurityRequestContext.reset();
+    try {
+      previewHttpServer = injector.getInstance(PreviewHttpServer.class);
+      Services.startAndWait(previewHttpServer);
+      fieldLineageAdmin = injector.getInstance(FieldLineageAdmin.class);
+      lineageAdmin = injector.getInstance(LineageAdmin.class);
+      Services.startAndWait(metadataSubscriberService);
+      artifactLocalizerService = injector.getInstance(ArtifactLocalizerService.class);
+      Services.startAndWait(artifactLocalizerService);
+      // NOTE: As the artifact localizer client does not use service discovery for port discovery,
+      // We need to set the port after starting the localizer service.
+      cConf.setInt(Constants.ArtifactLocalizer.PORT, artifactLocalizerService.getPort());
+      // Set the artifact localizer port for the preview conf as well
+      injector.getInstance(
+              Key.get(CConfiguration.class, Names.named(PreviewConfigModule.PREVIEW_CCONF)))
+          .setInt(Constants.ArtifactLocalizer.PORT, artifactLocalizerService.getPort());
 
-    previewRunnerManager = injector.getInstance(PreviewRunnerManager.class);
-    Services.startAndWait(previewRunnerManager);
-    appFabricServer = injector.getInstance(AppFabricServer.class);
-    Services.startAndWait(appFabricServer);
-    appFabricProcessorService = injector.getInstance(AppFabricProcessorService.class);
-    Services.startAndWait(appFabricProcessorService);
-    preferencesService = injector.getInstance(PreferencesService.class);
+      previewRunnerManager = injector.getInstance(PreviewRunnerManager.class);
+      Services.startAndWait(previewRunnerManager);
+      appFabricServer = injector.getInstance(AppFabricServer.class);
+      Services.startAndWait(appFabricServer);
+      appFabricProcessorService = injector.getInstance(AppFabricProcessorService.class);
+      Services.startAndWait(appFabricProcessorService);
+      preferencesService = injector.getInstance(PreferencesService.class);
 
-    scheduler = injector.getInstance(Scheduler.class);
-    if (scheduler instanceof Service) {
-      Services.startAndWait((Service) scheduler);
+      scheduler = injector.getInstance(Scheduler.class);
+      if (scheduler instanceof Service) {
+        Services.startAndWait((Service) scheduler);
+      }
+      if (scheduler instanceof CoreSchedulerService) {
+        ((CoreSchedulerService) scheduler).waitUntilFunctional(10, TimeUnit.SECONDS);
+      }
+      appStateStoreProvider = injector.getInstance(AppStateStoreProvider.class);
+    } finally {
+      SecurityRequestContext.reset();
+      if (savedUserId != null) {
+        SecurityRequestContext.setUserId(savedUserId);
+      }
+      if (savedUserIp != null) {
+        SecurityRequestContext.setUserIp(savedUserIp);
+      }
+      if (savedUserCredential != null) {
+        SecurityRequestContext.setUserCredential(savedUserCredential);
+      }
     }
-    if (scheduler instanceof CoreSchedulerService) {
-      ((CoreSchedulerService) scheduler).waitUntilFunctional(10, TimeUnit.SECONDS);
-    }
-    appStateStoreProvider = injector.getInstance(AppStateStoreProvider.class);
   }
 
   /**
@@ -1205,5 +1259,168 @@ public class TestBase {
 
   public static AppStateStore getAppStateStore(String namespace, String application) {
     return appStateStoreProvider.getStateStore(namespace, application);
+  }
+
+  /**
+   * Populates {@link SecurityRequestContext} with {@code userId} and, when security/internal
+   * authentication is enabled, a signed {@link UserIdentity.IdentifierType#EXTERNAL} credential so
+   * unit tests authenticate as that external user rather than falling back to the master
+   * {@code SYSTEM} principal. Resets the context when {@code userId} is {@code null}.
+   *
+   * @param userId external username, or {@code null} to reset context
+   */
+  protected static void actAsExternalUser(@Nullable String userId) throws IOException {
+    if (userId == null) {
+      SecurityRequestContext.reset();
+      return;
+    }
+    SecurityRequestContext.setUserId(userId);
+    if (tokenManager != null && injector != null) {
+      SecurityRequestContext.setUserCredential(signExternalCredential(userId));
+    }
+  }
+
+  /**
+   * Executes an HTTP request against an in-memory service, attaching {@code CDAP-UserId} and, when
+   * security or internal authentication is enabled, a signed {@code CDAP-External} (or
+   * {@code CDAP-External-Encrypted} when credential encryption is active)
+   * {@code X-CDAP-Runtime-Token} header so strict-mode services authenticate the test caller.
+   *
+   * @param builder request builder without auth headers
+   * @param userId optional explicit user ID, falling back to {@link SecurityRequestContext} or the
+   *     current OS user when auth is enabled
+   * @return HTTP response
+   */
+  protected static HttpResponse executeAuthenticatedHttp(HttpRequest.Builder builder,
+      @Nullable String userId) throws IOException {
+    if (tokenManager != null && injector != null) {
+      String effectiveUser = userId;
+      if (effectiveUser == null) {
+        effectiveUser = SecurityRequestContext.getUserId();
+      }
+      if (effectiveUser == null) {
+        effectiveUser = System.getProperty("user.name");
+      }
+      Credential credential = signExternalCredential(effectiveUser);
+      builder.addHeader(Constants.Security.Headers.USER_ID, effectiveUser);
+      builder.addHeader(Constants.Security.Headers.RUNTIME_TOKEN,
+          credential.getType().getQualifiedName() + " " + credential.getValue());
+    } else if (userId != null) {
+      builder.addHeader(Constants.Security.Headers.USER_ID, userId);
+    }
+    return HttpRequests.execute(builder.build(), new DefaultHttpRequestConfig(false));
+  }
+
+  /**
+   * Mints a signed {@link UserIdentity.IdentifierType#EXTERNAL} credential for {@code userId},
+   * wrapping it in Layer-1 user-bound AEAD encryption whenever {@link CredentialCipherService} has
+   * encryption enabled.
+   */
+  private static Credential signExternalCredential(String userId) throws IOException {
+    Codec<AccessToken> codec = injector.getInstance(
+        Key.get(new TypeLiteral<Codec<AccessToken>>() { }));
+    long now = System.currentTimeMillis();
+    UserIdentity identity = new UserIdentity(userId, UserIdentity.IdentifierType.EXTERNAL,
+        Collections.emptyList(), now, now + TimeUnit.MINUTES.toMillis(5));
+    AccessToken token = tokenManager.signIdentifier(identity);
+    String encoded = Base64.getEncoder().encodeToString(codec.encode(token));
+    CredentialCipherService cipherService = injector.getInstance(CredentialCipherService.class);
+    if (cipherService.isEncryptionEnabled()) {
+      try {
+        return cipherService.wrapExternalCredential(userId, encoded);
+      } catch (CipherException e) {
+        throw new IOException("Failed to encrypt test external credential", e);
+      }
+    }
+    return new Credential(encoded, Credential.CredentialType.EXTERNAL);
+  }
+
+  /**
+   * Returns a Guice module supplying user credential AEAD encryption for {@link TestBase}. When
+   * internal authentication is enabled and the test did not configure an explicit AEAD cipher,
+   * installs an in-memory {@link FakeAeadCipher} and marks user credential encryption active on
+   * {@code cConf} (after {@link PreviewConfigModule} has copied its own {@code previewCConf}) so
+   * fail-closed worker/preview credential wrapping works end-to-end.
+   */
+  private static Module createUserCredentialEncryptionModule(CConfiguration cConf)
+      throws NoSuchAlgorithmException {
+    boolean internalAuthEnabled = SecurityUtil.isInternalAuthEnabled(cConf);
+    String cipherName = cConf.getTrimmed(
+        Constants.Security.Encryption.USER_CREDENTIAL_ENCRYPTION_CIPHER_NAME);
+    boolean cipherConfigured = cipherName != null && !cipherName.isEmpty()
+        && !"NONE".equalsIgnoreCase(cipherName);
+    if (!internalAuthEnabled || cipherConfigured) {
+      return new UserCredentialAeadEncryptionModule();
+    }
+
+    FakeAeadCipher testCipher = new FakeAeadCipher();
+    testCipher.initialize();
+    cConf.set(Constants.Security.Encryption.USER_CREDENTIAL_ENCRYPTION_CIPHER_NAME, "test-aead");
+    return new PrivateModule() {
+      @Override
+      protected void configure() {
+        bind(AeadCipher.class)
+            .annotatedWith(
+                Names.named(UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION))
+            .toInstance(testCipher);
+        bind(CredentialCipherService.class)
+            .to(AeadCredentialCipherService.class).in(Scopes.SINGLETON);
+        expose(AeadCipher.class)
+            .annotatedWith(
+                Names.named(UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION));
+        expose(CredentialCipherService.class);
+      }
+    };
+  }
+
+  /**
+   * Single-JVM {@link CommonNettyHttpServiceFactory} used exclusively by {@link TestBase}.
+   * In-memory user-namespace services share the master {@code SystemAuthenticationContext} rather
+   * than running in an isolated program container with a run-bound {@code RUNTIME} token; when a
+   * test sends a signed {@code X-CDAP-Runtime-Token} to a {@code USER_PROGRAM_SERVICE} endpoint,
+   * this factory verifies it via {@link StrictCredentialVerifier} so downstream dataset access
+   * checks evaluate the caller's verified principal while preserving {@link UserProgramServiceVerifier}
+   * fallback when no runtime token is supplied.
+   */
+  private static final class InMemoryNettyHttpServiceFactory extends CommonNettyHttpServiceFactory {
+
+    private final CredentialVerifier inMemoryUserServiceVerifier;
+
+    @Inject
+    InMemoryNettyHttpServiceFactory(
+        CConfiguration cConf,
+        MetricsCollectionService metricsCollectionService,
+        AuditLogWriter auditLogWriter,
+        @Named(UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION)
+        AeadCipher userEncryptionAeadCipher,
+        Map<ChannelAuthenticationMode, Provider<CredentialVerifier>> verifierProviders,
+        @Named(StrictCredentialVerifier.BINDING_NAME) CredentialVerifier strictVerifier,
+        UserProgramServiceVerifier userProgramServiceVerifier) {
+      super(cConf, metricsCollectionService, auditLogWriter, userEncryptionAeadCipher,
+          verifierProviders);
+      Objects.requireNonNull(strictVerifier, "strictVerifier");
+      Objects.requireNonNull(userProgramServiceVerifier, "userProgramServiceVerifier");
+      this.inMemoryUserServiceVerifier = new CredentialVerifier() {
+        @Override
+        public VerifiedCaller verify(AuthenticationRequest request, EndpointAuthRule rule)
+            throws UnauthenticatedException, UnauthorizedException {
+          String runtimeToken = request.getRuntimeTokenHeader();
+          if (runtimeToken != null && !runtimeToken.trim().isEmpty()) {
+            return strictVerifier.verify(request, rule);
+          }
+          return userProgramServiceVerifier.verify(request, rule);
+        }
+      };
+    }
+
+    @Override
+    public CommonNettyHttpServiceBuilder builder(String serviceName,
+        ChannelAuthenticationMode mode, ServiceEndpointAuthPolicy policy,
+        @Nullable CredentialVerifier verifierOverride) {
+      if (mode == ChannelAuthenticationMode.USER_PROGRAM_SERVICE && verifierOverride == null) {
+        return super.builder(serviceName, mode, policy, inMemoryUserServiceVerifier);
+      }
+      return super.builder(serviceName, mode, policy, verifierOverride);
+    }
   }
 }

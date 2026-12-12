@@ -32,7 +32,6 @@ import io.cdap.cdap.api.metadata.MetadataEntity;
 import io.cdap.cdap.api.metadata.MetadataScope;
 import io.cdap.cdap.app.preview.PreviewManager;
 import io.cdap.cdap.app.preview.PreviewStatus;
-import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
 import io.cdap.cdap.common.utils.Tasks;
 import io.cdap.cdap.etl.api.Engine;
 import io.cdap.cdap.etl.api.Transform;
@@ -85,7 +84,6 @@ import io.cdap.cdap.test.TestConfiguration;
 import io.cdap.cdap.test.WorkflowManager;
 import io.cdap.common.http.HttpMethod;
 import io.cdap.common.http.HttpRequest;
-import io.cdap.common.http.HttpRequests;
 import io.cdap.common.http.HttpResponse;
 import org.junit.Assert;
 import org.junit.Before;
@@ -876,10 +874,7 @@ public class DataPipelineConnectionTest extends HydratorTestBase {
   }
 
   private HttpResponse executeRequest(HttpRequest.Builder builder) throws IOException {
-    if (user != null) {
-      builder.addHeader(io.cdap.cdap.common.conf.Constants.Security.Headers.USER_ID, user);
-    }
-    return HttpRequests.execute(builder.build(), new DefaultHttpRequestConfig(false));
+    return executeAuthenticatedHttp(builder, user);
   }
 
   private void assertConnectionProperties(String conn, Map<String, String> expectedProperties) throws IOException {

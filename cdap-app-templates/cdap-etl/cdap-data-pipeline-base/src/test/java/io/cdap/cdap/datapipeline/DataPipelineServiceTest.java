@@ -27,7 +27,6 @@ import io.cdap.cdap.api.data.schema.Schema;
 import io.cdap.cdap.api.retry.RetryableException;
 import io.cdap.cdap.common.ApplicationNotFoundException;
 import io.cdap.cdap.common.conf.Constants;
-import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
 import io.cdap.cdap.common.service.Retries;
 import io.cdap.cdap.common.service.RetryStrategies;
 import io.cdap.cdap.etl.api.Transform;
@@ -65,7 +64,6 @@ import io.cdap.cdap.test.ServiceManager;
 import io.cdap.cdap.test.TestConfiguration;
 import io.cdap.common.http.HttpMethod;
 import io.cdap.common.http.HttpRequest;
-import io.cdap.common.http.HttpRequests;
 import io.cdap.common.http.HttpResponse;
 import java.io.IOException;
 import java.net.URI;
@@ -215,10 +213,9 @@ public class DataPipelineServiceTest extends HydratorTestBase {
     URL validatePipelineURL = serviceURI
       .resolve(String.format("v1/contexts/%s/validations/pipeline", NamespaceId.DEFAULT.getNamespace()))
       .toURL();
-    HttpRequest request = HttpRequest.builder(HttpMethod.POST, validatePipelineURL)
-      .withBody(GSON.toJson(appRequest))
-      .build();
-    HttpResponse response = HttpRequests.execute(request, new DefaultHttpRequestConfig(false));
+    HttpRequest.Builder request = HttpRequest.builder(HttpMethod.POST, validatePipelineURL)
+      .withBody(GSON.toJson(appRequest));
+    HttpResponse response = executeAuthenticatedHttp(request, null);
     Assert.assertEquals(400, response.getResponseCode());
   }
 
@@ -233,10 +230,9 @@ public class DataPipelineServiceTest extends HydratorTestBase {
     AppRequest<ETLBatchConfig> appRequest = new AppRequest<>(badArtifact, config);
 
     URL validatePipelineURL = serviceURI.resolve("v1/contexts/ghost/validations/pipeline").toURL();
-    HttpRequest request = HttpRequest.builder(HttpMethod.POST, validatePipelineURL)
-      .withBody(GSON.toJson(appRequest))
-      .build();
-    HttpResponse response = HttpRequests.execute(request, new DefaultHttpRequestConfig(false));
+    HttpRequest.Builder request = HttpRequest.builder(HttpMethod.POST, validatePipelineURL)
+      .withBody(GSON.toJson(appRequest));
+    HttpResponse response = executeAuthenticatedHttp(request, null);
     Assert.assertEquals(404, response.getResponseCode());
   }
 
@@ -466,10 +462,9 @@ public class DataPipelineServiceTest extends HydratorTestBase {
     URL validatePipelineURL =
       serviceURI.resolve(String.format("v1/contexts/%s/connections/%s", NamespaceId.DEFAULT.getNamespace(),
                                        connection)).toURL();
-    HttpRequest request = HttpRequest.builder(HttpMethod.PUT, validatePipelineURL)
-                            .withBody(GSON.toJson(creationRequest))
-                            .build();
-    HttpResponse response = HttpRequests.execute(request, new DefaultHttpRequestConfig(false));
+    HttpRequest.Builder request = HttpRequest.builder(HttpMethod.PUT, validatePipelineURL)
+        .withBody(GSON.toJson(creationRequest));
+    HttpResponse response = executeAuthenticatedHttp(request, null);
     Assert.assertEquals(200, response.getResponseCode());
   }
 
@@ -477,10 +472,9 @@ public class DataPipelineServiceTest extends HydratorTestBase {
     URL validatePipelineURL = serviceURI
       .resolve(String.format("v1/contexts/%s/validations/stage", NamespaceId.DEFAULT.getNamespace()))
       .toURL();
-    HttpRequest request = HttpRequest.builder(HttpMethod.POST, validatePipelineURL)
-      .withBody(GSON.toJson(requestBody))
-      .build();
-    HttpResponse response = HttpRequests.execute(request, new DefaultHttpRequestConfig(false));
+    HttpRequest.Builder request = HttpRequest.builder(HttpMethod.POST, validatePipelineURL)
+      .withBody(GSON.toJson(requestBody));
+    HttpResponse response = executeAuthenticatedHttp(request, null);
     Assert.assertEquals(200, response.getResponseCode());
     return GSON.fromJson(response.getResponseBodyAsString(), StageValidationResponse.class);
   }
@@ -509,9 +503,8 @@ public class DataPipelineServiceTest extends HydratorTestBase {
     URL validatePipelineURL = serviceURI
       .resolve(String.format("v1/contexts/%s/validations/stage", NamespaceId.DEFAULT.getNamespace()))
       .toURL();
-    HttpRequest request = HttpRequest.builder(HttpMethod.POST, validatePipelineURL)
-      .withBody(GSON.toJson(requestBody))
-      .build();
-    return HttpRequests.execute(request, new DefaultHttpRequestConfig(false));
+    HttpRequest.Builder request = HttpRequest.builder(HttpMethod.POST, validatePipelineURL)
+      .withBody(GSON.toJson(requestBody));
+    return executeAuthenticatedHttp(request, null);
   }
 }

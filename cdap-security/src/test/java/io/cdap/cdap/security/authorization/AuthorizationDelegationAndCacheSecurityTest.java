@@ -1,0 +1,800 @@
+/*
+ * Copyright © 2026 Cask Data, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you may not
+ * use this file except in compliance with the License. You may obtain a copy of
+ * the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ * License for the specific language governing permissions and limitations under
+ * the License.
+ */
+
+package io.cdap.cdap.security.authorization;
+
+import static org.mockito.Matchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+import com.google.inject.AbstractModule;
+import com.google.inject.Guice;
+import com.google.inject.Injector;
+import com.google.inject.Key;
+import com.google.inject.TypeLiteral;
+import com.google.inject.name.Names;
+import io.cdap.cdap.api.metrics.MetricsCollectionService;
+import io.cdap.cdap.api.metrics.MetricsContext;
+import io.cdap.cdap.api.security.AccessException;
+import io.cdap.cdap.common.app.RunIds;
+import io.cdap.cdap.common.conf.CConfiguration;
+import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.conf.SConfiguration;
+import io.cdap.cdap.common.discovery.URIScheme;
+import io.cdap.cdap.common.encryption.AeadCipher;
+import io.cdap.cdap.common.encryption.AeadCredentialCipherService;
+import io.cdap.cdap.common.encryption.CredentialCipherService;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
+import io.cdap.cdap.common.guice.IOModule;
+import io.cdap.cdap.common.internal.remote.NoOpInternalAuthenticator;
+import io.cdap.cdap.common.internal.remote.NoOpRemoteAuthenticator;
+import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
+import io.cdap.cdap.common.io.Codec;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.TokenClaimsCodec;
+import io.cdap.cdap.common.security.auth.VerifiedCaller;
+import io.cdap.cdap.common.security.auth.WorkerScope;
+import io.cdap.cdap.proto.ProgramType;
+import io.cdap.cdap.proto.element.EntityType;
+import io.cdap.cdap.proto.id.ApplicationId;
+import io.cdap.cdap.proto.id.ConnectionEntityId;
+import io.cdap.cdap.proto.id.EntityId;
+import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.proto.id.ProgramRunId;
+import io.cdap.cdap.proto.security.Authorizable;
+import io.cdap.cdap.proto.security.Credential;
+import io.cdap.cdap.proto.security.GrantedPermission;
+import io.cdap.cdap.proto.security.NamespacePermission;
+import io.cdap.cdap.proto.security.Permission;
+import io.cdap.cdap.proto.security.Principal;
+import io.cdap.cdap.proto.security.Role;
+import io.cdap.cdap.proto.security.StandardPermission;
+import io.cdap.cdap.security.auth.AccessToken;
+import io.cdap.cdap.security.auth.TokenManager;
+import io.cdap.cdap.security.auth.UserIdentity;
+import io.cdap.cdap.security.auth.UserIdentity.IdentifierType;
+import io.cdap.cdap.security.auth.verifier.VerifiedPrincipalResolver;
+import io.cdap.cdap.security.auth.verifier.VerifiedPrincipalResolverModule;
+import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
+import io.cdap.cdap.security.spi.authorization.AccessControllerSpi;
+import io.cdap.cdap.security.spi.authorization.AuditLogContext;
+import io.cdap.cdap.security.spi.authorization.AuthorizationResponse;
+import io.cdap.cdap.security.spi.authorization.AuthorizedResult;
+import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
+import io.cdap.cdap.security.spi.encryption.CipherOperationException;
+import io.cdap.http.AbstractHttpHandler;
+import io.cdap.http.HttpResponder;
+import io.cdap.http.NettyHttpService;
+import io.netty.handler.codec.http.FullHttpRequest;
+import io.netty.handler.codec.http.HttpResponseStatus;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.ws.rs.POST;
+import javax.ws.rs.Path;
+import org.apache.twill.common.Cancellable;
+import org.apache.twill.discovery.InMemoryDiscoveryService;
+import org.junit.AfterClass;
+import org.junit.Assert;
+import org.junit.BeforeClass;
+import org.junit.Test;
+
+/**
+ * Security tests for {@link DelegatingRoleController}, {@link DelegatingPermissionManager}
+ * (caller-only cryptographic verification and {@code listGrants} enforcement),
+ * {@link DefaultAccessEnforcer} (tier enforcement even when external authorization is disabled),
+ * and {@link RemoteAccessEnforcer} (tier- and credential-fingerprint-scoped cache isolation and
+ * null-safe visibility handling).
+ */
+public class AuthorizationDelegationAndCacheSecurityTest {
+
+  private static TokenManager tokenManager;
+  private static Codec<AccessToken> accessTokenCodec;
+  private static AeadCipher aesGcmCipher;
+  private static CredentialCipherService cipherService;
+  private static VerifiedPrincipalResolver resolver;
+  private static TokenClaimsCodec claimsCodec;
+  private static SecurityMetricsService metricsService;
+
+  @BeforeClass
+  public static void setupClass() throws Exception {
+    CConfiguration cConf = CConfiguration.create();
+    cConf.setBoolean(Constants.Security.ENABLED, true);
+    cConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
+    SConfiguration sConf = SConfiguration.create();
+    sConf.set(Constants.Security.Authentication.USER_CREDENTIAL_ENCRYPTION_ENABLED, "true");
+
+    aesGcmCipher = new AesGcmTestCipher();
+    claimsCodec = new TokenClaimsCodec();
+
+    Injector injector = Guice.createInjector(
+        new AbstractModule() {
+          @Override
+          protected void configure() {
+            bind(CConfiguration.class).toInstance(cConf);
+            bind(SConfiguration.class).toInstance(sConf);
+            bind(AeadCipher.class)
+                .annotatedWith(Names.named(
+                    UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION))
+                .toInstance(aesGcmCipher);
+            bind(CredentialCipherService.class).to(AeadCredentialCipherService.class);
+            bind(TokenClaimsCodec.class).toInstance(claimsCodec);
+          }
+        },
+        new IOModule(),
+        new CoreSecurityRuntimeModule().getInMemoryModules(),
+        new VerifiedPrincipalResolverModule()
+    );
+    tokenManager = injector.getInstance(TokenManager.class);
+    tokenManager.startAsync().awaitRunning();
+    accessTokenCodec = injector.getInstance(Key.get(new TypeLiteral<Codec<AccessToken>>() {
+    }));
+    cipherService = injector.getInstance(CredentialCipherService.class);
+    resolver = injector.getInstance(VerifiedPrincipalResolver.class);
+
+    MetricsCollectionService mockMetrics = mock(MetricsCollectionService.class);
+    when(mockMetrics.getContext(any(Map.class))).thenReturn(mock(MetricsContext.class));
+    metricsService = new SecurityMetricsService(cConf, mockMetrics);
+  }
+
+  @AfterClass
+  public static void tearDownClass() {
+    if (tokenManager != null) {
+      tokenManager.stopAsync().awaitTerminated();
+    }
+  }
+
+  private static String signToken(String username, IdentifierType type) throws IOException {
+    long now = System.currentTimeMillis();
+    UserIdentity identity = new UserIdentity(username, type, Collections.emptyList(), now,
+        now + 60_000L);
+    AccessToken token = tokenManager.signIdentifier(identity);
+    return Base64.getEncoder().encodeToString(accessTokenCodec.encode(token));
+  }
+
+  @Test
+  public void testDelegatingPermissionManagerResolvesCallerOnlyAndEnforcesListGrants()
+      throws Exception {
+    AtomicReference<Principal> seenCaller = new AtomicReference<>();
+    AtomicReference<Principal> seenTarget = new AtomicReference<>();
+    AccessControllerSpi spi = mock(AccessControllerSpi.class);
+    when(spi.grant(any(), any(), any(), any())).thenAnswer(inv -> {
+      seenCaller.set((Principal) inv.getArguments()[0]);
+      seenTarget.set((Principal) inv.getArguments()[2]);
+      return new AuthorizationResponse.Builder()
+          .setAuthorized(AuthorizationResponse.AuthorizationStatus.AUTHORIZED)
+          .setAuditLogContext(
+              AuditLogContext.Builder.defaultNotRequired())
+          .build();
+    });
+    when(spi.listGrants(any(), any())).thenReturn(
+        new AuthorizedResult<>(Collections.emptySet(),
+            new AuthorizationResponse.Builder()
+                .setAuthorized(AuthorizationResponse.AuthorizationStatus.UNAUTHORIZED)
+                .setPrincipal("admin")
+                .setEntity("namespace:ns1")
+                .setMissingPermissions(Collections.singleton("GET"))
+                .setAuditLogContext(
+                    AuditLogContext.Builder
+                        .defaultNotRequired())
+                .build()));
+
+    AccessControllerInstantiator instantiator = mock(AccessControllerInstantiator.class);
+    when(instantiator.get()).thenReturn(spi);
+
+    AtomicReference<Principal> activeCaller = new AtomicReference<>();
+    AuthenticationContext authCtx = activeCaller::get;
+    DelegatingPermissionManager manager = new DelegatingPermissionManager(
+        instantiator, authCtx, resolver, metricsService);
+
+    // Caller has encrypted external credential; target principal has NO credential at all.
+    Credential encryptedCred = cipherService.wrapExternalCredential("admin", "admin-bearer");
+    activeCaller.set(new Principal("admin", Principal.PrincipalType.USER, null, encryptedCred));
+    Principal unverifiedTarget = new Principal("bob", Principal.PrincipalType.USER);
+
+    manager.grant(Authorizable.fromEntityId(new NamespaceId("ns1")), unverifiedTarget,
+        Collections.singleton(StandardPermission.GET));
+    Assert.assertEquals("admin", seenCaller.get().getName());
+    Assert.assertEquals("admin-bearer", seenCaller.get().getFullCredential().getValue());
+    Assert.assertEquals(unverifiedTarget, seenTarget.get());
+
+    // Unauthorized listGrants MUST throw UnauthorizedException
+    try {
+      manager.listGrants(unverifiedTarget);
+      Assert.fail("Expected UnauthorizedException from listGrants");
+    } catch (UnauthorizedException expected) {
+      // expected
+    }
+
+    // Worker caller MUST be rejected before touching SPI
+    String workerTok = signToken("task-worker", IdentifierType.TASK_WORKER);
+    activeCaller.set(new Principal("task-worker", Principal.PrincipalType.USER, null,
+        new Credential(workerTok, Credential.CredentialType.INTERNAL)));
+    try {
+      manager.grant(Authorizable.fromEntityId(new NamespaceId("ns1")), unverifiedTarget,
+          Collections.singleton(StandardPermission.GET));
+      Assert.fail("Expected UnauthorizedException for TASK_WORKER caller");
+    } catch (UnauthorizedException expected) {
+      // expected
+    }
+  }
+
+  @Test
+  public void testDelegatingRoleControllerRejectsNonSystemNonExternalCallers() throws Exception {
+    AccessControllerSpi spi = mock(AccessControllerSpi.class);
+    when(spi.createRole(any(), any())).thenReturn(
+        new AuthorizationResponse.Builder()
+            .setAuthorized(AuthorizationResponse.AuthorizationStatus.AUTHORIZED)
+            .setAuditLogContext(
+                AuditLogContext.Builder
+                    .defaultNotRequired())
+            .build());
+    AccessControllerInstantiator instantiator = mock(AccessControllerInstantiator.class);
+    when(instantiator.get()).thenReturn(spi);
+
+    AtomicReference<Principal> activeCaller = new AtomicReference<>();
+    DelegatingRoleController roleController = new DelegatingRoleController(
+        instantiator, activeCaller::get, resolver, metricsService);
+
+    // Valid SYSTEM caller succeeds
+    String sysTok = signToken("cdap", IdentifierType.INTERNAL);
+    activeCaller.set(new Principal("cdap", Principal.PrincipalType.USER, null,
+        new Credential(sysTok, Credential.CredentialType.INTERNAL)));
+    roleController.createRole(new Role("admins"));
+
+    // PREVIEW_RUNNER caller rejected
+    String previewTok = signToken("preview", IdentifierType.PREVIEW_RUNNER);
+    activeCaller.set(new Principal("preview", Principal.PrincipalType.USER, null,
+        new Credential(previewTok, Credential.CredentialType.INTERNAL)));
+    try {
+      roleController.createRole(new Role("admins"));
+      Assert.fail("Expected UnauthorizedException for PREVIEW_RUNNER");
+    } catch (UnauthorizedException expected) {
+      // expected
+    }
+  }
+
+  @Test
+  public void testRemoteAccessEnforcerCacheIsolatesByCredentialTypeAndFingerprint()
+      throws Exception {
+    AtomicInteger enforceCalls = new AtomicInteger();
+    MockPrivilegesHandler mockHandler = new MockPrivilegesHandler(enforceCalls);
+    NettyHttpService server = NettyHttpService.builder("mock-appfabric")
+        .setHost(InetAddress.getLoopbackAddress().getHostAddress())
+        .setHttpHandlers(mockHandler)
+        .build();
+    server.start();
+    InMemoryDiscoveryService discovery = new InMemoryDiscoveryService();
+    Cancellable registration = discovery.register(
+        URIScheme.createDiscoverable(Constants.Service.APP_FABRIC_HTTP, server));
+    try {
+      CConfiguration cConf = CConfiguration.create();
+      cConf.setBoolean(Constants.Security.ENABLED, true);
+      cConf.setBoolean(Constants.Security.Authorization.ENABLED, true);
+      cConf.setInt(Constants.Security.Authorization.CACHE_MAX_ENTRIES, 100);
+      cConf.setInt(Constants.Security.Authorization.CACHE_TTL_SECS, 300);
+
+      RemoteClientFactory factory = new RemoteClientFactory(
+          discovery, new NoOpInternalAuthenticator(), new NoOpRemoteAuthenticator());
+      RemoteAccessEnforcer enforcer = new RemoteAccessEnforcer(cConf, factory);
+
+      NamespaceId ns = new NamespaceId("ns1");
+      Principal systemAlice = new Principal("alice", Principal.PrincipalType.USER, null,
+          new Credential("signed-system-token-1", Credential.CredentialType.INTERNAL));
+      Principal externalAlice = new Principal("alice", Principal.PrincipalType.USER, null,
+          new Credential("external-bearer-token-1", Credential.CredentialType.EXTERNAL));
+      Principal externalAlice2 = new Principal("alice", Principal.PrincipalType.USER, null,
+          new Credential("external-bearer-token-2", Credential.CredentialType.EXTERNAL));
+
+      // 1. SYSTEM "alice" -> allowed & cached
+      enforcer.enforce(ns, systemAlice, StandardPermission.GET);
+      Assert.assertEquals(1, enforceCalls.get());
+
+      // Repeat SYSTEM "alice" with identical credential -> cache hit
+      enforcer.enforce(ns, systemAlice, StandardPermission.GET);
+      Assert.assertEquals(1, enforceCalls.get());
+
+      // 2. EXTERNAL "alice" with same username MUST NOT hit SYSTEM cache entry (must call server & deny!)
+      try {
+        enforcer.enforce(ns, externalAlice, StandardPermission.GET);
+        Assert.fail("Expected UnauthorizedException for EXTERNAL alice; must not reuse SYSTEM cache");
+      } catch (UnauthorizedException expected) {
+        // expected
+      }
+      Assert.assertEquals(2, enforceCalls.get());
+
+      // 3. Different EXTERNAL credential value for "alice" must also be a distinct cache key
+      try {
+        enforcer.enforce(ns, externalAlice2, StandardPermission.GET);
+        Assert.fail("Expected UnauthorizedException for second EXTERNAL credential");
+      } catch (UnauthorizedException expected) {
+        // expected
+      }
+      Assert.assertEquals(3, enforceCalls.get());
+
+      // 4. RemoteAccessEnforcer.isVisible handles UNAUTHORIZED and missing entries safely (no NPE)
+      Set<? extends EntityId> visible = enforcer.isVisible(
+          Collections.singleton(new NamespaceId("hiddenNs")), externalAlice);
+      Assert.assertTrue("Hidden/missing entity must not be visible and must not NPE",
+          visible.isEmpty());
+    } finally {
+      registration.cancel();
+      server.stop();
+    }
+  }
+
+  /**
+   * Verifies {@link RemoteAccessEnforcer} achieves cache hits across randomized per-request AEAD
+   * ciphertexts of the same bearer token (both via {@link VerifiedCaller#getCredentialDigest()}
+   * and via {@link CredentialCipherService} fallback), while strictly isolating different bearer
+   * tokens, direct vs. worker-delegated scopes, distinct {@code RUNTIME} runs, and bypassing cache
+   * on unverifiable/forged ciphertexts.
+   */
+  @Test
+  public void testRemoteAccessEnforcerCacheHitsAcrossRandomizedAeadAndIsolatesTokensAndScopes()
+      throws Exception {
+    AtomicInteger enforceCalls = new AtomicInteger();
+    AtomicInteger visibleCalls = new AtomicInteger();
+    NettyHttpService server = NettyHttpService.builder("mock-appfabric-aead-cache")
+        .setHost(InetAddress.getLoopbackAddress().getHostAddress())
+        .setHttpHandlers(new AllowAllCountingPrivilegesHandler(enforceCalls, visibleCalls))
+        .build();
+    server.start();
+    InMemoryDiscoveryService discovery = new InMemoryDiscoveryService();
+    Cancellable registration = discovery.register(
+        URIScheme.createDiscoverable(Constants.Service.APP_FABRIC_HTTP, server));
+    try {
+      CConfiguration cConf = CConfiguration.create();
+      cConf.setBoolean(Constants.Security.ENABLED, true);
+      cConf.setBoolean(Constants.Security.Authorization.ENABLED, true);
+      cConf.setInt(Constants.Security.Authorization.CACHE_MAX_ENTRIES, 100);
+      cConf.setInt(Constants.Security.Authorization.CACHE_TTL_SECS, 300);
+
+      RemoteClientFactory factory = new RemoteClientFactory(
+          discovery, new NoOpInternalAuthenticator(), new NoOpRemoteAuthenticator());
+      RemoteAccessEnforcer enforcer = new RemoteAccessEnforcer(cConf, factory);
+      AtomicReference<VerifiedCaller> activeCaller = new AtomicReference<>();
+      enforcer.setCallerIdentityAccessor(() -> Optional.ofNullable(activeCaller.get()));
+      enforcer.setCredentialCipherService(cipherService);
+
+      NamespaceId ns = new NamespaceId("ns1");
+      // Two distinct AES-GCM ciphertexts of the SAME bearer token for "alice".
+      Credential enc1 = cipherService.wrapExternalCredential("alice", "oauth-token-A");
+      Credential enc2 = cipherService.wrapExternalCredential("alice", "oauth-token-A");
+      Assert.assertNotEquals("AES-GCM must produce distinct ciphertexts per request",
+          enc1.getValue(), enc2.getValue());
+      // Ciphertext of a DIFFERENT bearer token for "alice".
+      Credential encOtherToken = cipherService.wrapExternalCredential("alice", "oauth-token-B");
+      // Corrupted/forged ciphertext that fails AEAD verification.
+      Credential forgedEnc = new Credential("forged-ciphertext",
+          Credential.CredentialType.EXTERNAL_ENCRYPTED);
+
+      Principal alice1 = new Principal("alice", Principal.PrincipalType.USER, null, enc1);
+      Principal alice2 = new Principal("alice", Principal.PrincipalType.USER, null, enc2);
+      Principal aliceOther = new Principal("alice", Principal.PrincipalType.USER, null,
+          encOtherToken);
+      Principal aliceForged = new Principal("alice", Principal.PrincipalType.USER, null, forgedEnc);
+
+      // 1. CipherService fallback (no active VerifiedCaller): same bearer token hits cache across
+      //    distinct AEAD ciphertexts; different bearer token misses; forged ciphertext bypasses.
+      enforcer.enforce(ns, alice1, StandardPermission.GET);
+      Assert.assertEquals(1, enforceCalls.get());
+      enforcer.enforce(ns, alice2, StandardPermission.GET);
+      Assert.assertEquals("Same bearer token with new random IV must hit cache",
+          1, enforceCalls.get());
+
+      enforcer.enforce(ns, aliceOther, StandardPermission.GET);
+      Assert.assertEquals("Different bearer token for same user must miss cache",
+          2, enforceCalls.get());
+
+      enforcer.enforce(ns, aliceForged, StandardPermission.GET);
+      enforcer.enforce(ns, aliceForged, StandardPermission.GET);
+      Assert.assertEquals("Undecryptable EXTERNAL_ENCRYPTED must bypass cache every time",
+          4, enforceCalls.get());
+
+      // 2. isVisible also hits cache across randomized ciphertexts of same bearer token and misses
+      //    for a different bearer token.
+      enforcer.isVisible(Collections.singleton(ns), alice1);
+      enforcer.isVisible(Collections.singleton(ns), alice2);
+      Assert.assertEquals("isVisible must hit cache across randomized ciphertexts",
+          1, visibleCalls.get());
+      enforcer.isVisible(Collections.singleton(ns), aliceOther);
+      Assert.assertEquals("isVisible must miss cache for different bearer token",
+          2, visibleCalls.get());
+
+      // 3. VerifiedCaller path: worker-delegated EXTERNAL_USER in ns1 must NOT share cache with
+      //    direct EXTERNAL_USER or worker-delegated in ns2, yet hits within same worker scope.
+      String digestA = "digest-A";
+      activeCaller.set(new VerifiedCaller.Builder(CallerTrustTier.EXTERNAL_USER, "alice")
+          .setCredential(enc1)
+          .setCredentialDigest(digestA)
+          .setDelegatedViaWorker(WorkerScope.TASK_WORKER)
+          .setBoundNamespace("ns1")
+          .build());
+      enforcer.enforce(ns, alice1, StandardPermission.GET);
+      Assert.assertEquals("Worker-delegated call must not share direct user cache entry",
+          5, enforceCalls.get());
+
+      activeCaller.set(new VerifiedCaller.Builder(CallerTrustTier.EXTERNAL_USER, "alice")
+          .setCredential(enc2)
+          .setCredentialDigest(digestA)
+          .setDelegatedViaWorker(WorkerScope.TASK_WORKER)
+          .setBoundNamespace("ns1")
+          .build());
+      enforcer.enforce(ns, alice2, StandardPermission.GET);
+      Assert.assertEquals("Same worker scope and bearer digest must hit cache",
+          5, enforceCalls.get());
+
+      activeCaller.set(new VerifiedCaller.Builder(CallerTrustTier.EXTERNAL_USER, "alice")
+          .setCredential(enc2)
+          .setCredentialDigest(digestA)
+          .setDelegatedViaWorker(WorkerScope.TASK_WORKER)
+          .setBoundNamespace("ns2")
+          .build());
+      enforcer.enforce(ns, alice2, StandardPermission.GET);
+      Assert.assertEquals("Different boundNamespace must miss cache",
+          6, enforceCalls.get());
+
+      // 4. Two RUNTIME callers sharing username "runtime" with distinct run IDs must never share.
+      ProgramRunId run1 = new ProgramRunId(
+          new ApplicationId("ns1", "app1", "1.0"), ProgramType.SPARK, "spark1",
+          RunIds.generate().getId());
+      ProgramRunId run2 = new ProgramRunId(
+          new ApplicationId("ns2", "app2", "1.0"), ProgramType.SPARK, "spark2",
+          RunIds.generate().getId());
+      Credential rtCred1 = new Credential("rt-token-1", Credential.CredentialType.INTERNAL);
+      Credential rtCred2 = new Credential("rt-token-2", Credential.CredentialType.INTERNAL);
+      Principal rtPrincipal1 = new Principal("runtime", Principal.PrincipalType.USER, null,
+          rtCred1);
+      Principal rtPrincipal2 = new Principal("runtime", Principal.PrincipalType.USER, null,
+          rtCred2);
+      activeCaller.set(new VerifiedCaller.Builder(CallerTrustTier.RUNTIME, "runtime")
+          .setCredential(rtCred1)
+          .setBoundRunId(run1)
+          .build());
+      enforcer.enforce(ns, rtPrincipal1, StandardPermission.GET);
+      Assert.assertEquals(7, enforceCalls.get());
+
+      activeCaller.set(new VerifiedCaller.Builder(CallerTrustTier.RUNTIME, "runtime")
+          .setCredential(rtCred2)
+          .setBoundRunId(run2)
+          .build());
+      enforcer.enforce(ns, rtPrincipal2, StandardPermission.GET);
+      Assert.assertEquals("Distinct RUNTIME runs must not share cache entries",
+          8, enforceCalls.get());
+    } finally {
+      registration.cancel();
+      server.stop();
+    }
+  }
+
+  /**
+   * Verifies {@link DefaultAccessEnforcer} enforces non-{@code SYSTEM} internal token tiers
+   * ({@code RUNTIME}, {@code TASK_DELEGATION}, {@code TASK_WORKER}, {@code PREVIEW_RUNNER}) AND
+   * {@code SYSTEM} via {@link InternalAccessEnforcer} when authorization is enabled, and verifies
+   * {@code TASK_DELEGATION} permits {@link NamespacePermission#PROVISION_CREDENTIAL} strictly on
+   * its bound namespace.
+   */
+  @Test
+  public void testDefaultAccessEnforcerEnforcesInternalTiers()
+      throws Exception {
+    CConfiguration cConf = CConfiguration.create();
+    cConf.setBoolean(Constants.Security.ENABLED, true);
+    cConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
+    cConf.setBoolean(Constants.Security.Authorization.ENABLED, true);
+
+    AccessControllerInstantiator instantiator = mock(AccessControllerInstantiator.class);
+    when(instantiator.get()).thenReturn(mock(AccessControllerSpi.class));
+    InternalAccessEnforcer internalEnforcer = new InternalAccessEnforcer(
+        cConf, tokenManager, accessTokenCodec);
+    DefaultAccessEnforcer enforcer = new DefaultAccessEnforcer(
+        cConf, instantiator, internalEnforcer, resolver, metricsService);
+
+    // 1. RUNTIME bound to ns1/app1: allowed on ns1, denied on ns2
+    ProgramRunId boundRun = new ProgramRunId(
+        new ApplicationId("ns1", "app1", "1.0"), ProgramType.SPARK, "spark1",
+        RunIds.generate().getId());
+    String rtToken = signTokenWithGroups(claimsCodec.encodeRuntimeUsername(boundRun),
+        IdentifierType.RUNTIME, Collections.emptyList());
+    Principal rtPrincipal = new Principal("runtime", Principal.PrincipalType.USER,
+        new Credential(rtToken, Credential.CredentialType.INTERNAL));
+    enforcer.enforce(new NamespaceId("ns1").app("app1"), rtPrincipal, StandardPermission.GET);
+    assertUnauthorized(() -> enforcer.enforce(
+        new NamespaceId("ns2").app("victim"), rtPrincipal, StandardPermission.GET));
+
+    // 2. TASK_DELEGATION bound to ns1: allows GET and PROVISION_CREDENTIAL on ns1, denies DELETE
+    //    and denies ns2 or system
+    String tdToken = signTokenWithGroups("task-delegation", IdentifierType.TASK_DELEGATION,
+        claimsCodec.encodeTaskDelegationClaims("task-1", "ns1", "alice", null));
+    Principal tdPrincipal = new Principal("task-delegation", Principal.PrincipalType.USER,
+        new Credential(tdToken, Credential.CredentialType.INTERNAL));
+    enforcer.enforce(new NamespaceId("ns1"), tdPrincipal, StandardPermission.GET);
+    enforcer.enforce(new NamespaceId("ns1"), tdPrincipal, NamespacePermission.PROVISION_CREDENTIAL);
+    assertUnauthorized(() -> enforcer.enforce(
+        new NamespaceId("ns1"), tdPrincipal, StandardPermission.DELETE));
+    assertUnauthorized(() -> enforcer.enforce(
+        new NamespaceId("ns2"), tdPrincipal, NamespacePermission.PROVISION_CREDENTIAL));
+    assertUnauthorized(() -> enforcer.enforce(
+        NamespaceId.SYSTEM, tdPrincipal, NamespacePermission.PROVISION_CREDENTIAL));
+
+    // 3. TASK_WORKER & PREVIEW_RUNNER rejected on entity RBAC
+    String twToken = signTokenWithGroups("task-worker", IdentifierType.TASK_WORKER,
+        claimsCodec.encodeWorkerRoleClaims("pod-1", "ns1"));
+    Principal twPrincipal = new Principal("task-worker", Principal.PrincipalType.USER,
+        new Credential(twToken, Credential.CredentialType.INTERNAL));
+    assertUnauthorized(() -> enforcer.enforce(
+        new NamespaceId("ns1"), twPrincipal, StandardPermission.GET));
+
+    String prToken = signTokenWithGroups("preview-runner", IdentifierType.PREVIEW_RUNNER,
+        claimsCodec.encodeWorkerRoleClaims("pod-2", "ns1"));
+    Principal prPrincipal = new Principal("preview-runner", Principal.PrincipalType.USER,
+        new Credential(prToken, Credential.CredentialType.INTERNAL));
+    assertUnauthorized(() -> enforcer.enforce(
+        new NamespaceId("ns1"), prPrincipal, StandardPermission.GET));
+
+    // 4. SYSTEM caller still runs through InternalAccessEnforcer (allowed on system entities)
+    String sysToken = signToken("cdap", IdentifierType.INTERNAL);
+    Principal sysPrincipal = new Principal("cdap", Principal.PrincipalType.USER,
+        new Credential(sysToken, Credential.CredentialType.INTERNAL));
+    enforcer.enforce(NamespaceId.SYSTEM, sysPrincipal, StandardPermission.GET);
+  }
+
+  /**
+   * Verifies {@link DefaultAccessEnforcer} enforces least-privilege {@code RUNTIME} rules for
+   * {@link EntityType#SYSTEM_APP_ENTITY} connections (same-namespace {@code GET} only) and
+   * {@code NamespaceId.SYSTEM} OAuth refresh-token secure keys (exact {@code GET} matching the
+   * exchanged token's {@code oauth:<provider>/<credential>} claim only).
+   */
+  @Test
+  public void testDefaultAccessEnforcerRuntimeConnectionsAndScopedOAuthRefreshKey()
+      throws Exception {
+    CConfiguration cConf = CConfiguration.create();
+    cConf.setBoolean(Constants.Security.ENABLED, true);
+    cConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
+    cConf.setBoolean(Constants.Security.Authorization.ENABLED, true);
+
+    AccessControllerInstantiator instantiator = mock(AccessControllerInstantiator.class);
+    when(instantiator.get()).thenReturn(mock(AccessControllerSpi.class));
+    InternalAccessEnforcer internalEnforcer = new InternalAccessEnforcer(
+        cConf, tokenManager, accessTokenCodec);
+    DefaultAccessEnforcer enforcer = new DefaultAccessEnforcer(
+        cConf, instantiator, internalEnforcer, resolver, metricsService);
+
+    ProgramRunId boundRun = new ProgramRunId(
+        new ApplicationId("ns1", "app1", "1.0"), ProgramType.SPARK, "spark1",
+        RunIds.generate().getId());
+
+    // Plain RUNTIME token without oauth: claim
+    String plainRtToken = signTokenWithGroups(claimsCodec.encodeRuntimeUsername(boundRun),
+        IdentifierType.RUNTIME, Collections.emptyList());
+    Principal plainRt = new Principal("runtime", Principal.PrincipalType.USER,
+        new Credential(plainRtToken, Credential.CredentialType.INTERNAL));
+
+    // Connections (SYSTEM_APP_ENTITY): GET allowed in bound namespace; LIST, mutations, and
+    // cross-namespace/system GET denied.
+    ConnectionEntityId ns1Conn = new ConnectionEntityId("ns1", "conn-1");
+    enforcer.enforce(ns1Conn, plainRt, StandardPermission.GET);
+    assertUnauthorized(() -> enforcer.enforce(ns1Conn, plainRt, StandardPermission.LIST));
+    assertUnauthorized(() -> enforcer.enforce(ns1Conn, plainRt, StandardPermission.CREATE));
+    assertUnauthorized(() -> enforcer.enforce(ns1Conn, plainRt, StandardPermission.UPDATE));
+    assertUnauthorized(() -> enforcer.enforce(ns1Conn, plainRt, StandardPermission.DELETE));
+    assertUnauthorized(() -> enforcer.enforce(ns1Conn, plainRt, StandardPermission.USE));
+    assertUnauthorized(() -> enforcer.enforceOnParent(
+        EntityType.SYSTEM_APP_ENTITY, new NamespaceId("ns1"), plainRt, StandardPermission.LIST));
+    assertUnauthorized(() -> enforcer.enforce(
+        new ConnectionEntityId("ns2", "conn-1"), plainRt, StandardPermission.GET));
+    assertUnauthorized(() -> enforcer.enforce(
+        new ConnectionEntityId(NamespaceId.SYSTEM.getNamespace(), "conn-1"),
+        plainRt, StandardPermission.GET));
+
+    // Plain RUNTIME token cannot read ANY system-namespace secure key (including OAuth keys)
+    assertUnauthorized(() -> enforcer.enforce(
+        NamespaceId.SYSTEM.secureKey("oauthrefreshtoken-github-cred-1"),
+        plainRt, StandardPermission.GET));
+    assertUnauthorized(() -> enforcer.enforce(
+        NamespaceId.SYSTEM.secureKey("oauthclientcreds-github"),
+        plainRt, StandardPermission.GET));
+
+    // Exchanged RUNTIME token carrying oauth:GitHub/Cred-1 allows GET ONLY on the exact lowercased
+    // refresh-token key; denies other credentials, client creds, access tokens, writes, and LIST.
+    String oauthRtToken = signTokenWithGroups(claimsCodec.encodeRuntimeUsername(boundRun),
+        IdentifierType.RUNTIME, claimsCodec.encodeRuntimeOAuthClaims("GitHub", "Cred-1"));
+    Principal oauthRt = new Principal("runtime", Principal.PrincipalType.USER,
+        new Credential(oauthRtToken, Credential.CredentialType.INTERNAL));
+
+    enforcer.enforce(NamespaceId.SYSTEM.secureKey("oauthrefreshtoken-github-cred-1"),
+        oauthRt, StandardPermission.GET);
+    assertUnauthorized(() -> enforcer.enforce(
+        NamespaceId.SYSTEM.secureKey("oauthrefreshtoken-github-cred-1"),
+        oauthRt, StandardPermission.UPDATE));
+    assertUnauthorized(() -> enforcer.enforce(
+        NamespaceId.SYSTEM.secureKey("oauthrefreshtoken-github-cred-1"),
+        oauthRt, StandardPermission.DELETE));
+    assertUnauthorized(() -> enforcer.enforce(
+        NamespaceId.SYSTEM.secureKey("oauthrefreshtoken-github-cred-1"),
+        oauthRt, StandardPermission.LIST));
+    assertUnauthorized(() -> enforcer.enforce(
+        NamespaceId.SYSTEM.secureKey("oauthrefreshtoken-github-other"),
+        oauthRt, StandardPermission.GET));
+    assertUnauthorized(() -> enforcer.enforce(
+        NamespaceId.SYSTEM.secureKey("oauthrefreshtoken-other-cred-1"),
+        oauthRt, StandardPermission.GET));
+    assertUnauthorized(() -> enforcer.enforce(
+        NamespaceId.SYSTEM.secureKey("oauthclientcreds-github"),
+        oauthRt, StandardPermission.GET));
+    assertUnauthorized(() -> enforcer.enforce(
+        NamespaceId.SYSTEM.secureKey("oauthaccesstoken-github-cred-1"),
+        oauthRt, StandardPermission.GET));
+    assertUnauthorized(() -> enforcer.enforceOnParent(
+        EntityType.SECUREKEY, NamespaceId.SYSTEM, oauthRt, StandardPermission.LIST));
+  }
+
+  private static String signTokenWithGroups(String username, IdentifierType type,
+      List<String> groups) throws IOException {
+    long now = System.currentTimeMillis();
+    UserIdentity identity = new UserIdentity(username, type, groups, now, now + 60_000L);
+    AccessToken token = tokenManager.signIdentifier(identity);
+    return Base64.getEncoder().encodeToString(accessTokenCodec.encode(token));
+  }
+
+  private static void assertUnauthorized(ThrowingRunnable action) throws Exception {
+    try {
+      action.run();
+      Assert.fail("Expected UnauthorizedException");
+    } catch (UnauthorizedException expected) {
+      // expected
+    }
+  }
+
+  private interface ThrowingRunnable {
+    void run() throws Exception;
+  }
+
+  /**
+   * Minimal HTTP handler emulating {@code /v1/execute/enforce} and {@code /v1/execute/isVisible}:
+   * allows {@code INTERNAL} credentials and rejects {@code EXTERNAL} credentials with 403.
+   */
+  @Path("/v1/execute")
+  public static final class MockPrivilegesHandler extends AbstractHttpHandler {
+
+    private final AtomicInteger calls;
+
+    MockPrivilegesHandler(AtomicInteger calls) {
+      this.calls = calls;
+    }
+
+    @POST
+    @Path("/enforce")
+    public void enforce(FullHttpRequest request, HttpResponder responder) {
+      calls.incrementAndGet();
+      String body = request.content().toString(StandardCharsets.UTF_8);
+      if (body.contains("\"INTERNAL\"")) {
+        responder.sendString(HttpResponseStatus.OK, "[]");
+      } else {
+        responder.sendString(HttpResponseStatus.FORBIDDEN, "Forbidden");
+      }
+    }
+
+    @POST
+    @Path("/isVisible")
+    public void isVisible(FullHttpRequest request, HttpResponder responder) {
+      // Return empty map (missing entity) to verify RemoteAccessEnforcer.loadVisibility null safety
+      responder.sendString(HttpResponseStatus.OK, "{}");
+    }
+  }
+
+  /**
+   * Counting handler that authorizes all {@code /v1/execute/enforce} and
+   * {@code /v1/execute/isVisible} calls so tests can observe exact cache hits and misses.
+   */
+  @Path("/v1/execute")
+  public static final class AllowAllCountingPrivilegesHandler extends AbstractHttpHandler {
+
+    private final AtomicInteger enforceCalls;
+    private final AtomicInteger visibleCalls;
+
+    AllowAllCountingPrivilegesHandler(AtomicInteger enforceCalls, AtomicInteger visibleCalls) {
+      this.enforceCalls = enforceCalls;
+      this.visibleCalls = visibleCalls;
+    }
+
+    @POST
+    @Path("/enforce")
+    public void enforce(FullHttpRequest request, HttpResponder responder) {
+      enforceCalls.incrementAndGet();
+      responder.sendString(HttpResponseStatus.OK, "[]");
+    }
+
+    @POST
+    @Path("/isVisible")
+    public void isVisible(FullHttpRequest request, HttpResponder responder) {
+      visibleCalls.incrementAndGet();
+      responder.sendString(HttpResponseStatus.OK, "{}");
+    }
+  }
+
+  /**
+   * Compact real AES-256-GCM {@link AeadCipher} enforcing cryptographic AAD binding.
+   */
+  private static final class AesGcmTestCipher implements AeadCipher {
+
+    private final SecretKey key;
+    private final SecureRandom random = new SecureRandom();
+
+    AesGcmTestCipher() throws Exception {
+      KeyGenerator generator = KeyGenerator.getInstance("AES");
+      generator.init(256);
+      this.key = generator.generateKey();
+    }
+
+    @Override
+    public byte[] encrypt(byte[] plainData, byte[] associatedData) throws CipherOperationException {
+      try {
+        byte[] iv = new byte[12];
+        random.nextBytes(iv);
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, key, new GCMParameterSpec(128, iv));
+        if (associatedData != null) {
+          cipher.updateAAD(associatedData);
+        }
+        byte[] ct = cipher.doFinal(plainData);
+        byte[] out = new byte[iv.length + ct.length];
+        System.arraycopy(iv, 0, out, 0, iv.length);
+        System.arraycopy(ct, 0, out, iv.length, ct.length);
+        return out;
+      } catch (Exception e) {
+        throw new CipherOperationException("AES-GCM encrypt failed", e);
+      }
+    }
+
+    @Override
+    public byte[] decrypt(byte[] cipherData, byte[] associatedData)
+        throws CipherOperationException {
+      try {
+        if (cipherData == null || cipherData.length <= 12) {
+          throw new CipherOperationException("Ciphertext too short");
+        }
+        byte[] iv = Arrays.copyOfRange(cipherData, 0, 12);
+        byte[] ct = Arrays.copyOfRange(cipherData, 12, cipherData.length);
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, iv));
+        if (associatedData != null) {
+          cipher.updateAAD(associatedData);
+        }
+        return cipher.doFinal(ct);
+      } catch (CipherOperationException e) {
+        throw e;
+      } catch (Exception e) {
+        throw new CipherOperationException("AES-GCM decrypt failed", e);
+      }
+    }
+  }
+}

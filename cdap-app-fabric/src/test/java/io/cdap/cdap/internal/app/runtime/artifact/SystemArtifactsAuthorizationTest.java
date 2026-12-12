@@ -75,6 +75,7 @@ public class SystemArtifactsAuthorizationTest {
   private static final String OLD_USER_ID = SecurityRequestContext.getUserId();
   private static final ArtifactId SYSTEM_ARTIFACT = NamespaceId.SYSTEM.artifact("system-artifact", "1.0.0");
 
+  private static Injector injector;
   private static ArtifactRepository artifactRepository;
   private static AccessControllerSpi accessControllerSpi;
   private static PermissionManager permissionManager;
@@ -85,6 +86,7 @@ public class SystemArtifactsAuthorizationTest {
     CConfiguration cConf = CConfiguration.create();
     cConf.set(Constants.CFG_LOCAL_DATA_DIR, TMP_FOLDER.newFolder().getAbsolutePath());
     cConf.setBoolean(Constants.Security.ENABLED, true);
+    cConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
     cConf.setBoolean(Constants.Security.KERBEROS_ENABLED, false);
     cConf.setBoolean(Constants.Security.Authorization.ENABLED, true);
     cConf.setInt(Constants.Security.Authorization.CACHE_MAX_ENTRIES, 0);
@@ -96,7 +98,7 @@ public class SystemArtifactsAuthorizationTest {
     File systemArtifactsDir = TMP_FOLDER.newFolder();
     cConf.set(Constants.AppFabric.SYSTEM_ARTIFACTS_DIR, systemArtifactsDir.getAbsolutePath());
     createSystemArtifact(systemArtifactsDir);
-    Injector injector = AppFabricTestHelper.getInjector(cConf);
+    injector = AppFabricTestHelper.getInjector(cConf);
     artifactRepository = injector.getInstance(ArtifactRepository.class);
     AccessControllerInstantiator instantiatorService = injector.getInstance(AccessControllerInstantiator.class);
     accessControllerSpi = instantiatorService.get();
@@ -109,7 +111,7 @@ public class SystemArtifactsAuthorizationTest {
     artifactRepository.addSystemArtifacts();
     // alice should not be able to refresh system artifacts because she does not have admin privileges on namespace
     // system
-    SecurityRequestContext.setUserId(ALICE.getName());
+    AppFabricTestHelper.actAsExternalUser(injector, ALICE.getName());
     try {
       artifactRepository.addSystemArtifacts();
       Assert.fail(
@@ -127,7 +129,7 @@ public class SystemArtifactsAuthorizationTest {
       permissionManager.listGrants(ALICE));
     // refreshing system artifacts should succeed now
     artifactRepository.addSystemArtifacts();
-    SecurityRequestContext.setUserId("bob");
+    AppFabricTestHelper.actAsExternalUser(injector, "bob");
     // deleting a system artifact should fail because bob does not have admin privileges on the artifact
     try {
       artifactRepository.deleteArtifact(Id.Artifact.fromEntityId(SYSTEM_ARTIFACT));
@@ -139,7 +141,7 @@ public class SystemArtifactsAuthorizationTest {
     }
 
     // grant alice admin privileges on test namespace
-    SecurityRequestContext.setUserId(ALICE.getName());
+    AppFabricTestHelper.actAsExternalUser(injector, ALICE.getName());
     NamespaceId namespaceId = new NamespaceId("test");
     Set<Permission> namespaceAdminPermissions = new HashSet<>();
     namespaceAdminPermissions.addAll(EnumSet.allOf(StandardPermission.class));
@@ -193,6 +195,7 @@ public class SystemArtifactsAuthorizationTest {
 
   @AfterClass
   public static void cleanup() throws Exception {
+    SecurityRequestContext.reset();
     permissionManager.revoke(Authorizable.fromEntityId(NamespaceId.SYSTEM));
     Assert.assertEquals(Collections.emptySet(), permissionManager.listGrants(ALICE));
     SecurityRequestContext.setUserId(OLD_USER_ID);

@@ -23,6 +23,7 @@ import com.google.inject.Key;
 import com.google.inject.TypeLiteral;
 import com.google.inject.name.Names;
 import com.google.inject.util.Modules;
+import io.cdap.cdap.common.app.RunIds;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
@@ -77,7 +78,8 @@ public class CredentialVerifiersAndStartupValidatorTest {
 
   private static final long TTL_MS = TimeUnit.MINUTES.toMillis(5);
   private static final ProgramRunId SAMPLE_RUN = new ProgramRunId(
-      new ApplicationId("ns1", "app1", "1.0"), ProgramType.WORKFLOW, "wf1", "run-1");
+      new ApplicationId("ns1", "app1", "1.0"), ProgramType.WORKFLOW, "wf1",
+      RunIds.generate().getId());
 
   private CConfiguration cConf;
   private TokenManager tokenManager;
@@ -177,17 +179,19 @@ public class CredentialVerifiersAndStartupValidatorTest {
     Assert.assertEquals(CallerTrustTier.RUNTIME, legacyCaller.getTrustTier());
     Assert.assertTrue(legacyCaller.isLegacyRuntimeToken());
 
-    // RUNTIME token with run claim
-    String runtimeTok = sign(Constants.Security.Authentication.RUNTIME_IDENTITY,
-        UserIdentity.IdentifierType.RUNTIME, claimsCodec.encodeRuntimeClaims(SAMPLE_RUN), TTL_MS);
+    // RUNTIME token with canonical JSON ProgramRunId username and OAuth claim
+    String runtimeTok = sign(claimsCodec.encodeRuntimeUsername(SAMPLE_RUN),
+        UserIdentity.IdentifierType.RUNTIME,
+        claimsCodec.encodeRuntimeOAuthClaims("github", "cred1"), TTL_MS);
     VerifiedCaller rtCaller = verifier.verify(
         req("/v3/namespaces/ns1/apps", Constants.Security.Authentication.RUNTIME_IDENTITY,
             "CDAP-Internal " + runtimeTok), allDirectRule);
     Assert.assertEquals(CallerTrustTier.RUNTIME, rtCaller.getTrustTier());
     Assert.assertEquals(SAMPLE_RUN, rtCaller.getBoundRunId().orElse(null));
+    Assert.assertEquals("github/cred1", rtCaller.getAllowedOAuthCredential().orElse(null));
 
-    // RUNTIME token missing run claim rejected
-    String badRtTok = sign(Constants.Security.Authentication.RUNTIME_IDENTITY,
+    // RUNTIME token with malformed username rejected
+    String badRtTok = sign("not-a-run-id",
         UserIdentity.IdentifierType.RUNTIME, Collections.emptyList(), TTL_MS);
     assertUnauthenticated(() -> verifier.verify(
         req("/v3/namespaces/ns1/apps", Constants.Security.Authentication.RUNTIME_IDENTITY,
@@ -345,12 +349,15 @@ public class CredentialVerifiersAndStartupValidatorTest {
         new Credential(sysTok, Credential.CredentialType.INTERNAL))));
 
     // Resolves RUNTIME, TASK_DELEGATION, TASK_WORKER, PREVIEW_RUNNER
-    String rtTok = sign(Constants.Security.Authentication.RUNTIME_IDENTITY,
-        UserIdentity.IdentifierType.RUNTIME, claimsCodec.encodeRuntimeClaims(SAMPLE_RUN), TTL_MS);
+    String rtTok = sign(claimsCodec.encodeRuntimeUsername(SAMPLE_RUN),
+        UserIdentity.IdentifierType.RUNTIME,
+        claimsCodec.encodeRuntimeOAuthClaims("github", "cred1"), TTL_MS);
     ResolvedPrincipal rtRes = resolver.resolve(new Principal(
         Constants.Security.Authentication.RUNTIME_IDENTITY, Principal.PrincipalType.USER,
         new Credential(rtTok, Credential.CredentialType.INTERNAL)));
     Assert.assertEquals(CallerTrustTier.RUNTIME, rtRes.getVerifiedCaller().getTrustTier());
+    Assert.assertEquals("github/cred1",
+        rtRes.getVerifiedCaller().getAllowedOAuthCredential().orElse(null));
 
     String tdTok = sign(Constants.Security.Authentication.TASK_DELEGATION_IDENTITY,
         UserIdentity.IdentifierType.TASK_DELEGATION,

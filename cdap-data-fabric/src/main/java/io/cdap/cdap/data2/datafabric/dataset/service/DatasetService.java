@@ -28,12 +28,18 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.discovery.ResolvingDiscoverable;
 import io.cdap.cdap.common.discovery.URIScheme;
+import io.cdap.cdap.common.encryption.CredentialCipherService;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
+import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.security.HttpsEnabler;
 import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.data2.metrics.DatasetMetricsReporter;
+import io.cdap.cdap.security.auth.AccessToken;
+import io.cdap.cdap.security.auth.TokenManager;
+import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 import io.cdap.http.ChannelPipelineModifier;
 import io.cdap.http.NettyHttpService;
 import io.netty.channel.ChannelHandlerContext;
@@ -65,6 +71,7 @@ public class DatasetService extends AbstractService {
   private final Set<DatasetMetricsReporter> metricReporters;
   private final DatasetTypeService typeService;
   private final CConfiguration cConf;
+  private final DatasetImpersonationEnforcer impersonationEnforcer;
 
   private Cancellable cancelDiscovery;
   private Cancellable opExecutorServiceWatch;
@@ -79,12 +86,17 @@ public class DatasetService extends AbstractService {
       @Named(Constants.Service.DATASET_MANAGER) ChannelAuthenticationMode authenticationMode,
       Set<DatasetMetricsReporter> metricReporters,
       DatasetTypeService datasetTypeService,
-      DatasetInstanceService datasetInstanceService) {
+      DatasetInstanceService datasetInstanceService,
+      InternalCallAuthorizer internalCallAuthorizer,
+      AccessEnforcer accessEnforcer) {
     this.cConf = cConf;
     this.typeService = datasetTypeService;
-    DatasetTypeHandler datasetTypeHandler = new DatasetTypeHandler(datasetTypeService);
+    this.impersonationEnforcer = new DatasetImpersonationEnforcer(
+        internalCallAuthorizer, accessEnforcer);
+    DatasetTypeHandler datasetTypeHandler = new DatasetTypeHandler(
+        datasetTypeService, impersonationEnforcer);
     DatasetInstanceHandler datasetInstanceHandler = new DatasetInstanceHandler(
-        datasetInstanceService);
+        datasetInstanceService, impersonationEnforcer);
     CommonNettyHttpServiceBuilder builder = commonNettyHttpServiceFactory.builder(
         Constants.Service.DATASET_MANAGER, authenticationMode);
     if (LOG.isTraceEnabled()) {
@@ -122,6 +134,34 @@ public class DatasetService extends AbstractService {
     this.discoveryService = discoveryService;
     this.discoveryServiceClient = discoveryServiceClient;
     this.metricReporters = metricReporters;
+  }
+
+  /**
+   * Optionally injects {@link TokenManager} and exposed {@link Codec} so {@code SYSTEM}-impersonated
+   * dataset requests enforce RBAC using a signed short-lived {@code EXTERNAL} token rather than
+   * bypassing authorization.
+   *
+   * @param tokenManager optional token manager (present in master-service strict injectors)
+   * @param accessTokenCodec optional exposed access token codec
+   */
+  @Inject(optional = true)
+  void setImpersonationTokenSigner(
+      TokenManager tokenManager,
+      Codec<AccessToken> accessTokenCodec) {
+    this.impersonationEnforcer.setTokenSigner(tokenManager, accessTokenCodec);
+  }
+
+  /**
+   * Optionally injects {@link CredentialCipherService} so {@code SYSTEM}-impersonated dataset
+   * requests wrap short-lived {@code EXTERNAL} credentials in Layer-1 user-bound AEAD encryption
+   * when credential encryption is enabled.
+   *
+   * @param cipherService optional credential cipher service
+   */
+  @Inject(optional = true)
+  void setImpersonationCipherService(
+      CredentialCipherService cipherService) {
+    this.impersonationEnforcer.setCipherService(cipherService);
   }
 
   @Override

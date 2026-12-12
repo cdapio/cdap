@@ -175,9 +175,15 @@ public class DatasetAdminOpHTTPHandler extends AbstractHttpHandler {
 
   /**
    * Propagates the impersonated user ID from {@code X-CDAP-Impersonation-User} (or legacy
-   * {@code CDAP-UserId} during Phase 2 transition) into {@link SecurityRequestContext}.
+   * {@code CDAP-UserId} during Phase 2 transition) into {@link SecurityRequestContext} only when
+   * no verified credential is already bound on the request thread. Overwriting {@code userId}
+   * while a verified {@code SYSTEM} credential is bound would leave {@link SecurityRequestContext}
+   * with a mismatched principal/token pair and fail downstream internal calls.
    */
   private void propagateUserId(HttpRequest request) {
+    if (SecurityRequestContext.getUserCredential() != null) {
+      return;
+    }
     String userId = request.headers().get(Constants.Security.Headers.IMPERSONATION_USER);
     if (userId == null || userId.isEmpty()) {
       userId = request.headers().get(Constants.Security.Headers.USER_ID);
