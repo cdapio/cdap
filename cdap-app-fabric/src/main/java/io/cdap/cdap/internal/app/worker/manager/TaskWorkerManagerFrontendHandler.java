@@ -17,6 +17,7 @@
 package io.cdap.cdap.internal.app.worker.manager;
 
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.internal.remote.ClientValidator;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -50,6 +51,7 @@ import io.netty.handler.ssl.util.InsecureTrustManagerFactory;
 import io.netty.util.ReferenceCountUtil;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedList;
+import java.util.Objects;
 import java.util.Queue;
 import javax.net.ssl.SSLException;
 import org.apache.twill.discovery.Discoverable;
@@ -85,6 +87,7 @@ public class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapt
   private final TaskWorkerLeaseManager leaseManager;
   private final DiscoveryServiceClient discoveryServiceClient;
   private final boolean internalSslEnabled;
+  private final ClientValidator clientValidator;
   /** The connection to the task worker; this handler sits on the client pipeline. */
   private Channel workerChannel;
   private boolean connecting;
@@ -93,7 +96,7 @@ public class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapt
   private final Queue<Object> pendingMessages = new LinkedList<>();
 
   /**
-   * Creates the handler for one caller connection.
+   * Creates the handler for one caller connection without client token validation.
    *
    * @param leaseManager the lease table to pick a worker from
    * @param discoveryServiceClient resolves each task worker's own address
@@ -101,9 +104,27 @@ public class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapt
    */
   public TaskWorkerManagerFrontendHandler(TaskWorkerLeaseManager leaseManager,
       DiscoveryServiceClient discoveryServiceClient, boolean internalSslEnabled) {
-    this.leaseManager = leaseManager;
-    this.discoveryServiceClient = discoveryServiceClient;
+    this(leaseManager, discoveryServiceClient, internalSslEnabled,
+        request -> HttpResponseStatus.OK);
+  }
+
+  /**
+   * Creates the handler for one caller connection.
+   *
+   * @param leaseManager the lease table to pick a worker from
+   * @param discoveryServiceClient resolves each task worker's own address
+   * @param internalSslEnabled whether to connect to workers over TLS
+   * @param clientValidator validates inbound caller tokens before lease admission
+   */
+  public TaskWorkerManagerFrontendHandler(TaskWorkerLeaseManager leaseManager,
+      DiscoveryServiceClient discoveryServiceClient, boolean internalSslEnabled,
+      ClientValidator clientValidator) {
+    this.leaseManager = Objects.requireNonNull(leaseManager, "leaseManager cannot be null");
+    this.discoveryServiceClient = Objects.requireNonNull(discoveryServiceClient,
+        "discoveryServiceClient cannot be null");
     this.internalSslEnabled = internalSslEnabled;
+    this.clientValidator = Objects.requireNonNull(clientValidator,
+        "clientValidator cannot be null");
   }
 
   @Override
@@ -139,7 +160,8 @@ public class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapt
         return;
       }
 
-      // STEP 0: Readiness probe. Checked before the namespace, since the probe sends none.
+      // STEP 0: Readiness probe. Checked before authentication and namespace, since the probe
+      // sends neither.
       if (HttpMethod.GET.equals(req.method())
           && PING_PATH.equals(
               new QueryStringDecoder(req.uri()).path())) {
@@ -147,7 +169,19 @@ public class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapt
         return;
       }
 
-      // STEP 1: Resolve the Target Namespace
+      // STEP 1: Authenticate Caller
+      // Reject unauthenticated callers before reading namespaces, touching leases, or opening
+      // outbound worker connections.
+      HttpResponseStatus authStatus = clientValidator.checkClient(req);
+      if (!HttpResponseStatus.OK.equals(authStatus)) {
+        HttpResponseStatus responseStatus =
+            HttpResponseStatus.SERVICE_UNAVAILABLE.equals(authStatus)
+                ? HttpResponseStatus.SERVICE_UNAVAILABLE : HttpResponseStatus.FORBIDDEN;
+        respondAndClose(ctx, msg, responseStatus);
+        return;
+      }
+
+      // STEP 2: Resolve the Target Namespace
       // The namespace is the lease key, so reject requests without one before leasing.
       String targetNamespace = req.headers().get(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE);
       if (targetNamespace == null || targetNamespace.trim().isEmpty()) {

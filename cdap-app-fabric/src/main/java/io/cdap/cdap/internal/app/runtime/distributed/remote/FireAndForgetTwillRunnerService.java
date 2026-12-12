@@ -19,9 +19,10 @@ package io.cdap.cdap.internal.app.runtime.distributed.remote;
 import com.google.inject.Inject;
 import io.cdap.cdap.app.runtime.ProgramStateWriter;
 import io.cdap.cdap.common.conf.CConfiguration;
+import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.internal.provision.ProvisioningService;
 import io.cdap.cdap.proto.id.ProgramRunId;
-import io.cdap.cdap.security.auth.AccessTokenCodec;
+import io.cdap.cdap.security.auth.AccessToken;
 import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.spi.data.transaction.TransactionRunner;
 import java.util.concurrent.CompletableFuture;
@@ -43,7 +44,7 @@ public class FireAndForgetTwillRunnerService extends RemoteExecutionTwillRunnerS
   FireAndForgetTwillRunnerService(CConfiguration cConf, Configuration hConf,
       LocationFactory locationFactory,
       ProvisioningService provisioningService, ProgramStateWriter programStateWriter,
-      TransactionRunner transactionRunner, AccessTokenCodec accessTokenCodec,
+      TransactionRunner transactionRunner, Codec<AccessToken> accessTokenCodec,
       TokenManager tokenManager) {
     super(cConf, hConf, locationFactory, provisioningService,
         programStateWriter,

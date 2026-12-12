@@ -25,6 +25,7 @@ import io.cdap.cdap.app.runtime.ProgramOptions;
 import io.cdap.cdap.app.runtime.ProgramStateWriter;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.io.Locations;
 import io.cdap.cdap.common.lang.ClassLoaders;
 import io.cdap.cdap.common.logging.LoggingContext;
@@ -54,7 +55,6 @@ import io.cdap.cdap.proto.id.ProgramRunId;
 import io.cdap.cdap.runtime.spi.runtimejob.RuntimeJobManager;
 import io.cdap.cdap.runtime.spi.runtimejob.RuntimeJobStatus;
 import io.cdap.cdap.security.auth.AccessToken;
-import io.cdap.cdap.security.auth.AccessTokenCodec;
 import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
@@ -130,20 +130,24 @@ public class RemoteExecutionTwillRunnerService implements TwillRunnerService,
   private final TransactionRunner txRunner;
   private final Map<ProgramRunId, RemoteExecutionTwillController> controllers;
   private final Lock controllersLock;
-  private final AccessTokenCodec accessTokenCodec;
+  private final Codec<AccessToken> accessTokenCodec;
   private final TokenManager tokenManager;
 
   private LocationCache locationCache;
   private Path cachePath;
   private ScheduledExecutorService scheduler;
 
+  /**
+   * Creates a {@link RemoteExecutionTwillRunnerService} using the exposed {@link Codec} for
+   * signing runtime tokens.
+   */
   @Inject
   RemoteExecutionTwillRunnerService(CConfiguration cConf, Configuration hConf,
       LocationFactory locationFactory,
       ProvisioningService provisioningService,
       ProgramStateWriter programStateWriter,
       TransactionRunner transactionRunner,
-      AccessTokenCodec accessTokenCodec,
+      Codec<AccessToken> accessTokenCodec,
       TokenManager tokenManager) {
     this.cConf = cConf;
     this.hConf = hConf;

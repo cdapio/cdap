@@ -310,6 +310,41 @@ public class MessagingHandlersInternalAuthTest {
   }
 
   @Test
+  public void testSignedWorkerRoleTokensEnforceSplitTopicsAndExcludeAudit() throws Exception {
+    long now = System.currentTimeMillis();
+
+    // Signed TASK_WORKER role token: allowed on metrics topics ONLY; rejected on preview and audit.
+    CALLER.set(signedPrincipal(Constants.Security.Authentication.TASK_WORKER_IDENTITY,
+        UserIdentity.IdentifierType.TASK_WORKER, now, now + TOKEN_TTL_MILLIS));
+    client.publish(StoreRequestBuilder.of(SYSTEM_METRICS_TOPIC).addPayload("tw-m0").build());
+    client.publish(StoreRequestBuilder.of(SYSTEM_METRICS_LAST_TOPIC).addPayload("tw-m9").build());
+    assertThrowsUnauthorized(() ->
+        client.publish(StoreRequestBuilder.of(SYSTEM_PREVIEW_TOPIC).addPayload("tw-prev").build()));
+    assertThrowsUnauthorized(() ->
+        client.publish(
+            StoreRequestBuilder.of(SYSTEM_PREVIEW_LOG_TOPIC).addPayload("tw-plog").build()));
+    assertThrowsUnauthorized(() ->
+        client.publish(StoreRequestBuilder.of(SYSTEM_AUDIT_TOPIC).addPayload("tw-audit").build()));
+    assertThrowsUnauthorized(() ->
+        client.publish(StoreRequestBuilder.of(SYSTEM_STATUS_TOPIC).addPayload("tw-stat").build()));
+    assertThrowsUnauthorized(() ->
+        client.publish(StoreRequestBuilder.of(USER_TOPIC).addPayload("tw-user").build()));
+
+    // Signed PREVIEW_RUNNER role token: allowed on preview + metrics; rejected on audit and status.
+    CALLER.set(signedPrincipal(Constants.Security.Authentication.PREVIEW_RUNNER_IDENTITY,
+        UserIdentity.IdentifierType.PREVIEW_RUNNER, now, now + TOKEN_TTL_MILLIS));
+    client.publish(StoreRequestBuilder.of(SYSTEM_PREVIEW_TOPIC).addPayload("pr-prev").build());
+    client.publish(StoreRequestBuilder.of(SYSTEM_PREVIEW_LOG_TOPIC).addPayload("pr-plog").build());
+    client.publish(StoreRequestBuilder.of(SYSTEM_METRICS_TOPIC).addPayload("pr-m0").build());
+    assertThrowsUnauthorized(() ->
+        client.publish(StoreRequestBuilder.of(SYSTEM_AUDIT_TOPIC).addPayload("pr-audit").build()));
+    assertThrowsUnauthorized(() ->
+        client.publish(StoreRequestBuilder.of(SYSTEM_STATUS_TOPIC).addPayload("pr-stat").build()));
+    assertThrowsUnauthorized(() ->
+        client.publish(StoreRequestBuilder.of(USER_TOPIC).addPayload("pr-user").build()));
+  }
+
+  @Test
   public void testWorkerPlaceholderOnlyAllowedOnConfiguredSystemPublishTopics() throws Exception {
     // EXTERNAL credential carrying the worker placeholder string must still be rejected.
     CALLER.set(new Principal("alice", Principal.PrincipalType.USER,

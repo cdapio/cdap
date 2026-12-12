@@ -22,24 +22,38 @@ import com.google.common.util.concurrent.Service;
 import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.inject.AbstractModule;
 import com.google.inject.Guice;
+import com.google.inject.Inject;
 import com.google.inject.Injector;
 import com.google.inject.Module;
+import com.google.inject.Provider;
+import com.google.inject.Scopes;
 import com.google.inject.name.Names;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.guice.ConfigModule;
+import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.RemoteAuthenticatorModules;
 import io.cdap.cdap.common.guice.SupplierProviderBridge;
+import io.cdap.cdap.common.guice.ZkClientModule;
+import io.cdap.cdap.common.internal.remote.ClientValidator;
+import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.logging.LoggingContext;
 import io.cdap.cdap.common.logging.LoggingContextAccessor;
 import io.cdap.cdap.common.logging.ServiceLoggingContext;
 import io.cdap.cdap.common.service.Services;
+import io.cdap.cdap.internal.app.worker.sidecar.TaskDispatchClientValidator;
 import io.cdap.cdap.logging.appender.LogAppenderInitializer;
 import io.cdap.cdap.logging.guice.RemoteLogAppenderModule;
 import io.cdap.cdap.master.environment.MasterEnvironments;
 import io.cdap.cdap.master.spi.environment.MasterEnvironment;
 import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.security.auth.AccessToken;
+import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
+import io.cdap.cdap.security.guice.CoreSecurityModule;
+import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.impersonation.SecurityUtil;
+import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
@@ -67,14 +81,16 @@ public class TaskWorkerManagerTwillRunnable extends AbstractTwillRunnable {
   private volatile boolean stopped;
   private CompletableFuture<Service.State> completionFuture;
   private LogAppenderInitializer logAppenderInitializer;
+  private TokenManager tokenManager;
 
   public TaskWorkerManagerTwillRunnable(String cConfFileName, String hConfFileName) {
     super(ImmutableMap.of("cConf", cConfFileName, "hConf", hConfFileName));
   }
 
   /**
-   * Builds the injector for the manager. The authentication modules are only there because
-   * {@link RemoteLogAppenderModule} needs them to build its {@code RemoteClient}.
+   * Builds the injector for the manager. Installs master security and token bindings so remote log
+   * shipping authenticates as a trusted system component and inbound requests are validated against
+   * {@code TASK_DISPATCH} tokens before lease admission.
    */
   public static Injector createInjector(CConfiguration cConf, Configuration hConf) {
     MasterEnvironment masterEnv = MasterEnvironments.getMasterEnvironment();
@@ -83,8 +99,15 @@ public class TaskWorkerManagerTwillRunnable extends AbstractTwillRunnable {
           "No MasterEnvironment available. The task worker manager requires a MasterEnvironment.");
     }
 
+    CoreSecurityModule coreSecurityModule = CoreSecurityRuntimeModule.getDistributedModule(cConf);
+
     List<Module> modules = new ArrayList<>();
     modules.add(new ConfigModule(cConf, hConf));
+    modules.add(new IOModule());
+    modules.add(coreSecurityModule);
+    if (coreSecurityModule.requiresZKClient()) {
+      modules.add(new ZkClientModule());
+    }
     modules.add(new AbstractModule() {
       @Override
       protected void configure() {
@@ -99,10 +122,11 @@ public class TaskWorkerManagerTwillRunnable extends AbstractTwillRunnable {
         bind(DiscoveryServiceClient.class)
             .toProvider(
                 new SupplierProviderBridge<>(masterEnv.getDiscoveryServiceClientSupplier()));
+        bind(ClientValidator.class).toProvider(ClientValidatorProvider.class).in(Scopes.SINGLETON);
       }
     });
     modules.add(RemoteAuthenticatorModules.getDefaultModule());
-    modules.add(new AuthenticationContextModules().getMasterWorkerModule());
+    modules.add(new AuthenticationContextModules().getMasterModule());
     modules.add(new RemoteLogAppenderModule());
 
     return Guice.createInjector(modules);
@@ -151,8 +175,14 @@ public class TaskWorkerManagerTwillRunnable extends AbstractTwillRunnable {
 
   @Override
   public void destroy() {
-    if (logAppenderInitializer != null) {
-      logAppenderInitializer.close();
+    try {
+      if (logAppenderInitializer != null) {
+        logAppenderInitializer.close();
+      }
+    } finally {
+      if (tokenManager != null) {
+        Services.stopAndWait(tokenManager);
+      }
     }
   }
 
@@ -164,6 +194,9 @@ public class TaskWorkerManagerTwillRunnable extends AbstractTwillRunnable {
     hConf.addResource(new File(getArgument("hConf")).toURI().toURL());
 
     Injector injector = createInjector(cConf, hConf);
+
+    tokenManager = injector.getInstance(TokenManager.class);
+    Services.startAndWait(tokenManager);
 
     logAppenderInitializer = injector.getInstance(LogAppenderInitializer.class);
     logAppenderInitializer.initialize();
@@ -192,6 +225,32 @@ public class TaskWorkerManagerTwillRunnable extends AbstractTwillRunnable {
     taskManagerService = service;
     if (stopped) {
       service.stopAsync();
+    }
+  }
+
+  /**
+   * Provides {@link TaskDispatchClientValidator} when internal authentication is enabled, or an
+   * allow-all validator when disabled.
+   */
+  private static final class ClientValidatorProvider implements Provider<ClientValidator> {
+    private final CConfiguration cConf;
+    private final TokenManager tokenManager;
+    private final Codec<AccessToken> accessTokenCodec;
+
+    @Inject
+    ClientValidatorProvider(CConfiguration cConf, TokenManager tokenManager,
+        Codec<AccessToken> accessTokenCodec) {
+      this.cConf = cConf;
+      this.tokenManager = tokenManager;
+      this.accessTokenCodec = accessTokenCodec;
+    }
+
+    @Override
+    public ClientValidator get() {
+      if (!SecurityUtil.isInternalAuthEnabled(cConf)) {
+        return request -> HttpResponseStatus.OK;
+      }
+      return new TaskDispatchClientValidator(cConf, tokenManager, accessTokenCodec);
     }
   }
 }

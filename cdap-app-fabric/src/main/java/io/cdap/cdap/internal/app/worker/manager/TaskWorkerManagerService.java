@@ -26,7 +26,9 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.discovery.ResolvingDiscoverable;
 import io.cdap.cdap.common.discovery.URIScheme;
+import io.cdap.cdap.common.internal.remote.ClientValidator;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.http.SSLHandlerFactory;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
@@ -37,11 +39,13 @@ import io.netty.channel.EventLoopGroup;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
+import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpServerCodec;
 import io.netty.util.concurrent.Future;
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import org.apache.twill.common.Cancellable;
 import org.apache.twill.discovery.DiscoveryService;
@@ -75,6 +79,7 @@ public class TaskWorkerManagerService extends AbstractIdleService {
   private EventLoopGroup bossGroup;
   private EventLoopGroup workerGroup;
   private Cancellable cancelDiscovery;
+  private volatile ClientValidator clientValidator;
 
   /**
    * Creates the service.
@@ -100,10 +105,33 @@ public class TaskWorkerManagerService extends AbstractIdleService {
     this.discoveryServiceClient = discoveryServiceClient;
   }
 
+  /**
+   * Optionally injects the {@link ClientValidator} used to authenticate incoming task requests
+   * before namespace extraction and lease admission. Required when internal authentication is
+   * enabled.
+   *
+   * @param clientValidator the client validator
+   */
+  @Inject(optional = true)
+  public void setClientValidator(ClientValidator clientValidator) {
+    this.clientValidator = Objects.requireNonNull(clientValidator,
+        "clientValidator cannot be null");
+  }
+
   @Override
   protected void startUp() throws Exception {
     LOG.debug("Starting TaskWorkerManagerService on {}:{} (internalSslEnabled={})",
         bindAddress, bindPort, internalSslEnabled);
+
+    ClientValidator effectiveValidator = this.clientValidator;
+    if (effectiveValidator == null) {
+      if (SecurityUtil.isInternalAuthEnabled(cConf)) {
+        throw new IllegalStateException(
+            "ClientValidator is required when internal authentication is enabled");
+      }
+      effectiveValidator = request -> HttpResponseStatus.OK;
+    }
+    final ClientValidator requestClientValidator = effectiveValidator;
 
     // Warm the discovery cache so the first request doesn't see an empty worker list.
     discoveryServiceClient.discover(Constants.Service.TASK_WORKER);
@@ -136,7 +164,8 @@ public class TaskWorkerManagerService extends AbstractIdleService {
               pipeline.addLast(new HttpServerCodec());
               // No HttpObjectAggregator: stream task bodies chunk-by-chunk instead of buffering.
               pipeline.addLast(new TaskWorkerManagerFrontendHandler(
-                  leaseManager, discoveryServiceClient, internalSslEnabled));
+                  leaseManager, discoveryServiceClient, internalSslEnabled,
+                  requestClientValidator));
             }
           });
 

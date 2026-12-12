@@ -64,6 +64,7 @@ import io.cdap.cdap.logging.context.LoggingContextHelper;
 import io.cdap.cdap.master.spi.twill.SecretDisk;
 import io.cdap.cdap.master.spi.twill.SecureTwillPreparer;
 import io.cdap.cdap.master.spi.twill.SecurityContext;
+import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.ProgramRunId;
 import io.cdap.cdap.security.impersonation.Impersonator;
 import io.cdap.cdap.security.store.SecureStoreUtils;
@@ -452,8 +453,10 @@ public abstract class DistributedProgramRunner implements ProgramRunner, Program
           transformLogLevels(runnableDefinition.getLogLevels()));
       twillPreparer.withConfiguration(runnable, runnableDefinition.getTwillRunnableConfigs());
 
-      // Add cdap-security.xml if using secrets, and set the runnable identity.
-      if (twillPreparer instanceof SecureTwillPreparer) {
+      // Mount master secret disk and system security identity strictly for NamespaceId.SYSTEM
+      // programs; user-namespace ON_PREMISE program pods must never receive master signing keys.
+      if (twillPreparer instanceof SecureTwillPreparer
+          && NamespaceId.SYSTEM.equals(program.getId().getNamespaceId())) {
         String twillSystemIdentity = cConf.get(Constants.Twill.Security.IDENTITY_SYSTEM);
         if (twillSystemIdentity != null) {
           SecurityContext securityContext = new SecurityContext.Builder()
