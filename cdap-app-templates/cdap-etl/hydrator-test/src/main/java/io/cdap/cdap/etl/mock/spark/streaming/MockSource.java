@@ -62,6 +62,10 @@ public class MockSource extends StreamingSource<StructuredRecord> {
   private static final Type STRING_LIST_TYPE = new TypeToken<List<String>>() {
   }.getType();
 
+  // Emit time shared by the sources that are aligned to a batch interval. Guarded by MockSource.class.
+  private static long alignedBatchMillis;
+  private static long alignedEmitTimeMillis;
+
   private final Conf conf;
 
   public MockSource(Conf conf) {
@@ -115,6 +119,14 @@ public class MockSource extends StreamingSource<StructuredRecord> {
 
           @Override
           public void run() {
+            if (conf.alignToBatchMillis != null && conf.alignToBatchMillis > 0) {
+              try {
+                long emitTimeMillis = getAlignedEmitTimeMillis(conf.alignToBatchMillis);
+                TimeUnit.MILLISECONDS.sleep(Math.max(0L, emitTimeMillis - System.currentTimeMillis()));
+              } catch (InterruptedException e) {
+                throw new RuntimeException(e);
+              }
+            }
             for (StructuredRecord record : inputRecords) {
               if (isStarted()) {
                 store(record);
@@ -142,6 +154,21 @@ public class MockSource extends StreamingSource<StructuredRecord> {
   }
 
   /**
+   * Returns the time at which sources aligned to the given batch interval should emit their records, which is one
+   * fifth into the next batch interval. Spark generates batches at multiples of the batch interval, so this is
+   * away from both batch boundaries. Every aligned source that starts before that time gets the same answer, so
+   * that records of different sources land in the same micro-batch instead of racing a batch boundary.
+   */
+  private static synchronized long getAlignedEmitTimeMillis(long batchMillis) {
+    long now = System.currentTimeMillis();
+    if (alignedBatchMillis != batchMillis || alignedEmitTimeMillis <= now) {
+      alignedBatchMillis = batchMillis;
+      alignedEmitTimeMillis = (now / batchMillis + 1) * batchMillis + batchMillis / 5;
+    }
+    return alignedEmitTimeMillis;
+  }
+
+  /**
    * Config for mock source.
    */
   public static class Conf extends PluginConfig {
@@ -150,6 +177,8 @@ public class MockSource extends StreamingSource<StructuredRecord> {
     private String records;
     @Nullable
     private Long intervalMillis;
+    @Nullable
+    private Long alignToBatchMillis;
     @Macro
     @Nullable
     private String referenceName;
@@ -171,6 +200,19 @@ public class MockSource extends StreamingSource<StructuredRecord> {
 
   public static ETLPlugin getPlugin(Schema schema, List<StructuredRecord> records,
       Long intervalMillis, @Nullable String referenceName) throws IOException {
+    return getPlugin(schema, records, intervalMillis, referenceName, null);
+  }
+
+  /**
+   * Creates the plugin with records that are emitted at a point safely inside a micro-batch.
+   *
+   * @param alignToBatchMillis the batch interval of the pipeline. If not null, the source waits until one fifth
+   *     into the next batch interval before emitting, and all sources created with the same value emit at the same
+   *     time. Use it when a test needs the records of several sources to be processed in the same micro-batch.
+   */
+  public static ETLPlugin getPlugin(Schema schema, List<StructuredRecord> records,
+      Long intervalMillis, @Nullable String referenceName, @Nullable Long alignToBatchMillis)
+      throws IOException {
     List<String> recordsStrs = new ArrayList<>(records.size());
     for (StructuredRecord record : records) {
       recordsStrs.add(StructuredRecordStringConverter.toJsonString(record));
@@ -185,6 +227,9 @@ public class MockSource extends StreamingSource<StructuredRecord> {
     if (referenceName != null) {
       builder.put("referenceName", referenceName);
     }
+    if (alignToBatchMillis != null) {
+      builder.put("alignToBatchMillis", alignToBatchMillis.toString());
+    }
     return new ETLPlugin("Mock", StreamingSource.PLUGIN_TYPE,
         builder.build(), null);
   }
@@ -195,6 +240,8 @@ public class MockSource extends StreamingSource<StructuredRecord> {
     properties.put("records", new PluginPropertyField("records", "", "string", true, false));
     properties.put("intervalMillis",
         new PluginPropertyField("intervalMillis", "", "long", false, false));
+    properties.put("alignToBatchMillis",
+        new PluginPropertyField("alignToBatchMillis", "", "long", false, false));
     properties.put("referenceName",
         new PluginPropertyField("referenceName", "", "string", false, true));
     return PluginClass.builder().setName("Mock").setType(StreamingSource.PLUGIN_TYPE)
