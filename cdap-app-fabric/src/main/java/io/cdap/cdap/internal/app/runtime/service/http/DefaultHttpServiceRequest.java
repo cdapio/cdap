@@ -18,10 +18,12 @@ package io.cdap.cdap.internal.app.runtime.service.http;
 
 import com.google.common.collect.ImmutableList;
 import io.cdap.cdap.api.service.http.HttpServiceRequest;
+import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.handler.codec.http.FullHttpRequest;
+import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpRequest;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -53,6 +55,11 @@ final class DefaultHttpServiceRequest implements HttpServiceRequest {
 
     Map<String, List<String>> headers = new HashMap<>();
     for (String name : request.headers().names()) {
+      if (Constants.Security.Headers.RUNTIME_TOKEN.equalsIgnoreCase(name)
+          || HttpHeaderNames.AUTHORIZATION.contentEqualsIgnoreCase(
+              name)) {
+        continue;
+      }
       headers.put(name,
           Collections.unmodifiableList(new ArrayList<>(request.headers().getAll(name))));
     }

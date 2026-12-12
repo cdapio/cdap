@@ -18,6 +18,9 @@ package io.cdap.cdap.data2.datafabric.dataset.service;
 
 import com.google.gson.Gson;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
+import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.proto.element.EntityType;
 import io.cdap.cdap.proto.id.DatasetModuleId;
 import io.cdap.cdap.proto.id.DatasetTypeId;
@@ -106,6 +109,10 @@ public class DatasetTypeHandler extends AbstractHttpHandler {
 
   @GET
   @Path("/data/modules/{name}")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME},
+      workerExternal = {WorkerScope.PREVIEW_RUNNER},
+      workerDelegation = {WorkerScope.PREVIEW_RUNNER})
   public void getModuleInfo(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("name") String name) throws Exception {
@@ -128,6 +135,10 @@ public class DatasetTypeHandler extends AbstractHttpHandler {
 
   @GET
   @Path("/data/types/{name}")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME},
+      workerExternal = {WorkerScope.PREVIEW_RUNNER},
+      workerDelegation = {WorkerScope.PREVIEW_RUNNER})
   public void getTypeInfo(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("name") String name) throws Exception {

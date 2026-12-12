@@ -26,6 +26,8 @@ import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.io.Locations;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.VerifiedCaller;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.test.AppJarHelper;
 import io.cdap.cdap.internal.app.runtime.artifact.ArtifactDetail;
@@ -82,7 +84,9 @@ public class ArtifactCacheServiceTest extends AppFabricTestBase {
     artifactCacheService = new ArtifactCacheService(
       cConf, artifactCache, tetheringStore, null, discoveryService,
       new CommonNettyHttpServiceFactory(cConf, new NoOpMetricsCollectionService(), auditLogContexts -> {},
-      new NoOpAeadCipher(), Collections.emptyMap()));
+      new NoOpAeadCipher(), Collections.emptyMap()),
+      allowedTiers -> new VerifiedCaller.Builder(
+          CallerTrustTier.SYSTEM, "system").build());
     Services.startAndWait(artifactCacheService);
     getInjector().getInstance(ArtifactRepository.class).clear(NamespaceId.DEFAULT);
     LocationFactory locationFactory = getInjector().getInstance(LocationFactory.class);

@@ -109,6 +109,7 @@ public class TetheringServerHandler extends AbstractHttpHandler {
       @PathParam("peer") String peer)
       throws IOException, NotImplementedException, PeerNotFoundException, ForbiddenException, BadRequestException {
     checkTetheringServerEnabled();
+    contextAccessEnforcer.enforce(InstanceId.SELF, InstancePermission.TETHER);
     store.updatePeerTimestamp(peer);
     TetheringStatus tetheringStatus = store.getPeer(peer).getTetheringStatus();
     String messageId = processRequestContent(request, peer);
@@ -158,6 +159,7 @@ public class TetheringServerHandler extends AbstractHttpHandler {
       @PathParam("peer") String peer)
       throws IOException, NotImplementedException, BadRequestException, TopicNotFoundException {
     checkTetheringServerEnabled();
+    contextAccessEnforcer.enforce(InstanceId.SELF, InstancePermission.TETHER);
     PeerInfo peerInfo;
     try {
       peerInfo = store.getPeer(peer);
@@ -241,6 +243,7 @@ public class TetheringServerHandler extends AbstractHttpHandler {
       @PathParam("peer") String peer)
       throws NotImplementedException, BadRequestException, IOException {
     checkTetheringServerEnabled();
+    contextAccessEnforcer.enforce(InstanceId.SELF, InstancePermission.TETHER);
 
     String content = request.content().toString(StandardCharsets.UTF_8);
     TetheringActionRequest tetheringActionRequest = GSON.fromJson(content,
