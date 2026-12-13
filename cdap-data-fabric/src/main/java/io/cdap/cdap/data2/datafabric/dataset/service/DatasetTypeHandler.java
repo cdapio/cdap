@@ -17,8 +17,12 @@
 package io.cdap.cdap.data2.datafabric.dataset.service;
 
 import com.google.gson.Gson;
-import com.google.inject.Inject;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
+import io.cdap.cdap.common.security.auth.WorkerScope;
+import io.cdap.cdap.proto.id.DatasetModuleId;
+import io.cdap.cdap.proto.id.DatasetTypeId;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HandlerContext;
@@ -35,7 +39,6 @@ import org.slf4j.LoggerFactory;
 /**
  * Handles dataset type management calls.
  */
-// todo: do we want to make it authenticated? or do we treat it always as "internal" piece?
 @Path(Constants.Gateway.API_VERSION_3 + "/namespaces/{namespace-id}")
 public class DatasetTypeHandler extends AbstractHttpHandler {
 
@@ -43,10 +46,19 @@ public class DatasetTypeHandler extends AbstractHttpHandler {
   private static final Gson GSON = new Gson();
 
   private final DatasetTypeService typeService;
+  private final DatasetImpersonationEnforcer impersonationEnforcer;
 
-  @Inject
-  DatasetTypeHandler(DatasetTypeService typeService) {
+  /**
+   * Constructs a {@link DatasetTypeHandler}.
+   *
+   * @param typeService delegate managing dataset types and modules
+   * @param impersonationEnforcer enforcer gating {@code SYSTEM}-only impersonation headers and
+   *     binding the impersonated user context
+   */
+  DatasetTypeHandler(DatasetTypeService typeService,
+      DatasetImpersonationEnforcer impersonationEnforcer) {
     this.typeService = typeService;
+    this.impersonationEnforcer = impersonationEnforcer;
   }
 
   @Override
@@ -63,15 +75,19 @@ public class DatasetTypeHandler extends AbstractHttpHandler {
   @Path("/data/modules")
   public void listModules(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId) throws Exception {
+    impersonationEnforcer.rejectImpersonation(request);
+    NamespaceId ns = new NamespaceId(namespaceId);
     responder.sendJson(HttpResponseStatus.OK,
-        GSON.toJson(typeService.listModules(new NamespaceId(namespaceId))));
+        GSON.toJson(typeService.listModules(ns)));
   }
 
   @DELETE
   @Path("/data/modules")
   public void deleteModules(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId) throws Exception {
-    typeService.deleteAll(new NamespaceId(namespaceId));
+    impersonationEnforcer.rejectImpersonation(request);
+    NamespaceId ns = new NamespaceId(namespaceId);
+    typeService.deleteAll(ns);
     responder.sendStatus(HttpResponseStatus.OK);
   }
 
@@ -80,33 +96,50 @@ public class DatasetTypeHandler extends AbstractHttpHandler {
   public void deleteModule(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("name") String name) throws Exception {
-    typeService.delete(new NamespaceId(namespaceId).datasetModule(name));
+    DatasetModuleId moduleId = new NamespaceId(namespaceId).datasetModule(name);
+    impersonationEnforcer.runWithImpersonation(request, () -> typeService.delete(moduleId));
     responder.sendStatus(HttpResponseStatus.OK);
   }
 
   @GET
   @Path("/data/modules/{name}")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME},
+      workerExternal = {WorkerScope.PREVIEW_RUNNER},
+      workerDelegation = {WorkerScope.PREVIEW_RUNNER},
+      allowSystemNamespace = true)
   public void getModuleInfo(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("name") String name) throws Exception {
+    DatasetModuleId moduleId = new NamespaceId(namespaceId).datasetModule(name);
     responder.sendJson(HttpResponseStatus.OK,
-        GSON.toJson(typeService.getModule(new NamespaceId(namespaceId).datasetModule(name))));
+        GSON.toJson(impersonationEnforcer.executeWithImpersonation(request,
+            () -> typeService.getModule(moduleId))));
   }
 
   @GET
   @Path("/data/types")
   public void listTypes(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId) throws Exception {
+    impersonationEnforcer.rejectImpersonation(request);
+    NamespaceId ns = new NamespaceId(namespaceId);
     responder.sendJson(HttpResponseStatus.OK,
-        GSON.toJson(typeService.listTypes(new NamespaceId(namespaceId))));
+        GSON.toJson(typeService.listTypes(ns)));
   }
 
   @GET
   @Path("/data/types/{name}")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME},
+      workerExternal = {WorkerScope.PREVIEW_RUNNER},
+      workerDelegation = {WorkerScope.PREVIEW_RUNNER},
+      allowSystemNamespace = true)
   public void getTypeInfo(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("name") String name) throws Exception {
+    DatasetTypeId typeId = new NamespaceId(namespaceId).datasetType(name);
     responder.sendJson(HttpResponseStatus.OK,
-        GSON.toJson(typeService.getType(new NamespaceId(namespaceId).datasetType(name))));
+        GSON.toJson(impersonationEnforcer.executeWithImpersonation(request,
+            () -> typeService.getType(typeId))));
   }
 }

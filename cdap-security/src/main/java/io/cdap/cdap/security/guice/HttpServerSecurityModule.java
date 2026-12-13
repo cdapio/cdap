@@ -32,6 +32,7 @@ import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.security.auth.CredentialVerifier;
 import io.cdap.cdap.common.security.auth.DefaultInternalCallAuthorizer;
 import io.cdap.cdap.common.security.auth.DispatchSignatureVerifier;
+import io.cdap.cdap.common.security.auth.ImpersonationCredentialIssuer;
 import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
 import io.cdap.cdap.common.security.auth.InternalSystemContextRunner;
 import io.cdap.cdap.common.security.auth.LoopbackLocalVerifier;
@@ -41,10 +42,14 @@ import io.cdap.cdap.common.security.auth.TaskDelegationTokenIssuer;
 import io.cdap.cdap.common.security.auth.TokenClaimsCodec;
 import io.cdap.cdap.common.security.auth.UntrustedWorkerDispatchVerifier;
 import io.cdap.cdap.common.security.auth.UserProgramServiceVerifier;
+import io.cdap.cdap.proto.security.Credential;
+import io.cdap.cdap.security.auth.verifier.DefaultImpersonationCredentialIssuer;
 import io.cdap.cdap.security.auth.verifier.DefaultTaskDelegationTokenIssuer;
 import io.cdap.cdap.security.auth.verifier.PassthroughCredentialVerifier;
 import io.cdap.cdap.security.auth.verifier.SecurityStartupValidator;
 import io.cdap.cdap.security.auth.verifier.StrictCredentialVerifier;
+import io.cdap.cdap.security.impersonation.SecurityUtil;
+import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -60,8 +65,7 @@ import javax.annotation.Nullable;
  *
  * <p>Installed explicitly only by injectors that construct HTTP servers (kept out of
  * {@code AuthenticationContextModules.getMasterModule()} so non-server injectors such as
- * {@code MasterEnvironmentMain}, {@code StorageMain}, and {@code JobQueueDebugger} remain free of
- * HTTP/AEAD dependencies).
+ * {@code MasterEnvironmentMain} and {@code StorageMain} remain free of HTTP/AEAD dependencies).
  */
 public final class HttpServerSecurityModule extends AbstractModule {
 
@@ -151,6 +155,8 @@ public final class HttpServerSecurityModule extends AbstractModule {
             .to(DefaultInternalCallAuthorizer.class).in(Scopes.SINGLETON);
         bind(TaskDelegationTokenIssuer.class)
             .to(DefaultTaskDelegationTokenIssuer.class).in(Scopes.SINGLETON);
+        bind(ImpersonationCredentialIssuer.class)
+            .to(DefaultImpersonationCredentialIssuer.class).in(Scopes.SINGLETON);
         bind(SecurityStartupValidator.class).in(Scopes.SINGLETON);
         break;
 
@@ -161,6 +167,8 @@ public final class HttpServerSecurityModule extends AbstractModule {
             .toProvider(PerRunTokenVerifierProvider.class);
         bind(InternalCallAuthorizer.class)
             .to(AllowAllInternalCallAuthorizer.class).in(Scopes.SINGLETON);
+        bind(ImpersonationCredentialIssuer.class)
+            .to(UnsupportedImpersonationCredentialIssuer.class).in(Scopes.SINGLETON);
         break;
 
       case PREVIEW_RUNNER:
@@ -177,6 +185,8 @@ public final class HttpServerSecurityModule extends AbstractModule {
             .toInstance(ChannelAuthenticationMode.LOOPBACK_LOCAL);
         bind(InternalCallAuthorizer.class)
             .to(AllowAllInternalCallAuthorizer.class).in(Scopes.SINGLETON);
+        bind(ImpersonationCredentialIssuer.class)
+            .to(UnsupportedImpersonationCredentialIssuer.class).in(Scopes.SINGLETON);
         break;
 
       case ISOLATED_RUNTIME:
@@ -193,6 +203,8 @@ public final class HttpServerSecurityModule extends AbstractModule {
             .toInstance(ChannelAuthenticationMode.PER_RUN_TOKEN);
         bind(InternalCallAuthorizer.class)
             .to(AllowAllInternalCallAuthorizer.class).in(Scopes.SINGLETON);
+        bind(ImpersonationCredentialIssuer.class)
+            .to(UnsupportedImpersonationCredentialIssuer.class).in(Scopes.SINGLETON);
         break;
 
       default:
@@ -247,6 +259,34 @@ public final class HttpServerSecurityModule extends AbstractModule {
         }
       }
       return cConf.getTrimmed(Constants.Security.Authentication.RUNTIME_TOKEN);
+    }
+  }
+
+  /**
+   * {@link ImpersonationCredentialIssuer} for non-master profiles ({@link Profile#WORKER},
+   * {@link Profile#PREVIEW_RUNNER}, {@link Profile#ISOLATED_RUNTIME}) that hold no master signing
+   * keys: fails closed with {@link UnauthorizedException} when internal auth is enabled, and
+   * returns {@code null} when internal auth is disabled.
+   */
+  private static final class UnsupportedImpersonationCredentialIssuer
+      implements ImpersonationCredentialIssuer {
+
+    private final boolean internalAuthEnabled;
+
+    @Inject
+    UnsupportedImpersonationCredentialIssuer(CConfiguration cConf) {
+      this.internalAuthEnabled = SecurityUtil.isInternalAuthEnabled(cConf);
+    }
+
+    @Override
+    @Nullable
+    public Credential issueImpersonationCredential(
+        String impersonatedUser) throws UnauthorizedException {
+      if (internalAuthEnabled) {
+        throw new UnauthorizedException(
+            "Cross-user impersonation is not supported in this runtime profile");
+      }
+      return null;
     }
   }
 }

@@ -16,6 +16,9 @@
 
 package io.cdap.cdap.common.security.auth;
 
+import io.cdap.cdap.proto.security.Credential;
+import javax.annotation.Nullable;
+
 /**
  * Executes a tightly scoped internal control-plane operation with request-thread caller contexts
  * cleared so internal clients authenticate as the process system identity (after outer caller RBAC
@@ -54,4 +57,25 @@ public interface InternalSystemContextRunner {
    * @throws E if {@code action} throws
    */
   <T, E extends Throwable> T runAsSystem(ScopedAction<T, E> action) throws E;
+
+  /**
+   * Executes {@code action} with {@code VerifiedCallerContext} bound to a
+   * {@link CallerTrustTier#EXTERNAL_USER} caller and {@code SecurityRequestContext} updated to
+   * {@code (userId, credential)}, unconditionally restoring both prior contexts in {@code finally}.
+   *
+   * <p>This operation strictly scopes down to {@link CallerTrustTier#EXTERNAL_USER} and must only
+   * be invoked after verifying the inbound hop is authorized to impersonate {@code userId}.
+   *
+   * @param userId non-blank impersonated username
+   * @param credential optional short-lived user credential
+   * @param action scoped operation to run as the external user
+   * @param <T> return type
+   * @param <E> checked exception type
+   * @return result of {@code action}
+   * @throws E if {@code action} throws
+   */
+  default <T, E extends Throwable> T runAsExternalUser(String userId,
+      @Nullable Credential credential, ScopedAction<T, E> action) throws E {
+    throw new UnsupportedOperationException("runAsExternalUser is not implemented");
+  }
 }
