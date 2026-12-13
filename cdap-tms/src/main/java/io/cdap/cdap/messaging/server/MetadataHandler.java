@@ -21,19 +21,14 @@ import com.google.common.collect.Lists;
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
 import com.google.inject.Inject;
-import com.google.inject.name.Named;
 import io.cdap.cdap.common.BadRequestException;
-import io.cdap.cdap.common.conf.CConfiguration;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
 import io.cdap.cdap.messaging.DefaultTopicMetadata;
-import io.cdap.cdap.messaging.MessagingServiceUtils;
 import io.cdap.cdap.messaging.spi.MessagingService;
 import io.cdap.cdap.messaging.spi.TopicMetadata;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.TopicId;
-import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
-import io.cdap.cdap.security.impersonation.SecurityUtil;
-import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
-import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HttpResponder;
 import io.netty.buffer.ByteBuf;
@@ -47,6 +42,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import javax.ws.rs.DELETE;
 import javax.ws.rs.GET;
 import javax.ws.rs.PUT;
@@ -72,56 +68,59 @@ public final class MetadataHandler extends AbstractHttpHandler {
   };
 
   private final MessagingService messagingService;
-  private final boolean internalAuthEnabled;
-  private final AuthenticationContext authenticationContext;
-  private final AccessEnforcer internalAccessEnforcer;
+  private final InternalCallAuthorizer internalCallAuthorizer;
 
   /**
-   * Creates a {@link MetadataHandler} for TMS topic metadata endpoints.
+   * Creates a {@link MetadataHandler} for TMS topic metadata endpoints restricted to
+   * {@link CallerTrustTier#SYSTEM}.
    */
   @Inject
-  public MetadataHandler(CConfiguration cConf, MessagingService messagingService,
-      AuthenticationContext authenticationContext,
-      @Named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER) AccessEnforcer internalAccessEnforcer) {
+  public MetadataHandler(MessagingService messagingService,
+      InternalCallAuthorizer internalCallAuthorizer) {
     this.messagingService = messagingService;
-    this.internalAuthEnabled = SecurityUtil.isInternalAuthEnabled(cConf);
-    this.authenticationContext = authenticationContext;
-    this.internalAccessEnforcer = internalAccessEnforcer;
+    this.internalCallAuthorizer = Objects.requireNonNull(internalCallAuthorizer,
+        "internalCallAuthorizer");
   }
 
+  /**
+   * Creates a topic; restricted strictly to {@link CallerTrustTier#SYSTEM}.
+   */
   @PUT
   @Path("/topics/{topic}")
   public void createTopic(FullHttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace,
       @PathParam("topic") String topic) throws Exception {
-    MessagingServiceUtils.enforceInternalAuth(
-        internalAuthEnabled, internalAccessEnforcer, authenticationContext);
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     TopicId topicId = new NamespaceId(namespace).topic(topic);
     messagingService.createTopic(
         new DefaultTopicMetadata(topicId, decodeTopicProperties(request.content())));
     responder.sendStatus(HttpResponseStatus.OK);
   }
 
+  /**
+   * Updates topic properties; restricted strictly to {@link CallerTrustTier#SYSTEM}.
+   */
   @PUT
   @Path("/topics/{topic}/properties")
   public void updateTopic(FullHttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace,
       @PathParam("topic") String topic) throws Exception {
-    MessagingServiceUtils.enforceInternalAuth(
-        internalAuthEnabled, internalAccessEnforcer, authenticationContext);
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     TopicId topicId = new NamespaceId(namespace).topic(topic);
     messagingService.updateTopic(
         new DefaultTopicMetadata(topicId, decodeTopicProperties(request.content())));
     responder.sendStatus(HttpResponseStatus.OK);
   }
 
+  /**
+   * Returns topic metadata; restricted strictly to {@link CallerTrustTier#SYSTEM}.
+   */
   @GET
   @Path("/topics/{topic}")
   public void getTopic(HttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace,
       @PathParam("topic") String topic) throws Exception {
-    MessagingServiceUtils.enforceInternalAuth(
-        internalAuthEnabled, internalAccessEnforcer, authenticationContext);
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     TopicId topicId = new NamespaceId(namespace).topic(topic);
     TopicMetadata metadata =
         new DefaultTopicMetadata(topicId, messagingService.getTopicMetadataProperties(topicId));
@@ -129,25 +128,29 @@ public final class MetadataHandler extends AbstractHttpHandler {
         GSON.toJson(metadata.getProperties(), TOPIC_PROPERTY_TYPE));
   }
 
+  /**
+   * Lists topics in a namespace; restricted strictly to {@link CallerTrustTier#SYSTEM}.
+   */
   @GET
   @Path("/topics")
   public void listTopics(HttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace) throws Exception {
-    MessagingServiceUtils.enforceInternalAuth(
-        internalAuthEnabled, internalAccessEnforcer, authenticationContext);
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     responder.sendJson(HttpResponseStatus.OK,
         GSON.toJson(
             Lists.transform(messagingService.listTopics(new NamespaceId(namespace)), TOPIC_TO_NAME),
             TOPIC_LIST_TYPE));
   }
 
+  /**
+   * Deletes a topic; restricted strictly to {@link CallerTrustTier#SYSTEM}.
+   */
   @DELETE
   @Path("/topics/{topic}")
   public void deleteTopic(HttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace,
       @PathParam("topic") String topic) throws Exception {
-    MessagingServiceUtils.enforceInternalAuth(
-        internalAuthEnabled, internalAccessEnforcer, authenticationContext);
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     TopicId topicId = new NamespaceId(namespace).topic(topic);
     messagingService.deleteTopic(topicId);
     responder.sendStatus(HttpResponseStatus.OK);

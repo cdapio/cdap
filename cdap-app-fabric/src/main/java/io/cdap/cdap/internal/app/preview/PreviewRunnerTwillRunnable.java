@@ -81,9 +81,14 @@ import io.cdap.cdap.spi.data.StorageProvider;
 import java.io.File;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import javax.annotation.Nullable;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.tephra.TransactionSystemClient;
 import org.apache.twill.api.AbstractTwillRunnable;
@@ -102,6 +107,9 @@ import org.slf4j.LoggerFactory;
 public class PreviewRunnerTwillRunnable extends AbstractTwillRunnable {
 
   private static final Logger LOG = LoggerFactory.getLogger(PreviewRunnerTwillRunnable.class);
+  private static final Set<String> ALLOWED_REMOTE_LOG_SERVICES = Collections.unmodifiableSet(
+      new HashSet<>(Arrays.asList(
+          PreviewRunnerTwillApplication.NAME, Constants.Service.PREVIEW_HTTP)));
 
   private PreviewRunnerManager previewRunnerManager;
   private LogAppenderInitializer logAppenderInitializer;
@@ -238,7 +246,8 @@ public class PreviewRunnerTwillRunnable extends AbstractTwillRunnable {
                   new SupplierProviderBridge<>(masterEnv.getDiscoveryServiceClientSupplier()));
         }
       });
-      modules.add(new RemoteLogAppenderModule());
+      modules.add(new RemoteLogAppenderModule(
+          PreviewRunnerTwillRunnable::isAllowedServiceLoggingContext));
     }
 
     modules.add(new PreviewRunnerManagerModule().getDistributedModules());
@@ -280,6 +289,26 @@ public class PreviewRunnerTwillRunnable extends AbstractTwillRunnable {
     });
 
     return Guice.createInjector(modules);
+  }
+
+  /**
+   * Returns {@code true} only for {@link ServiceLoggingContext} events emitted by the preview
+   * runner host service itself so in-process preview program logs stay on
+   * {@code PreviewTMSLogAppender} and are never forwarded to the log saver under the pod's
+   * {@code PREVIEW_RUNNER} token.
+   */
+  private static boolean isAllowedServiceLoggingContext(@Nullable LoggingContext context) {
+    if (!(context instanceof ServiceLoggingContext)) {
+      return false;
+    }
+    LoggingContext.SystemTag systemTag =
+        context.getSystemTagsMap().get(ServiceLoggingContext.TAG_SYSTEM_ID);
+    LoggingContext.SystemTag serviceTag =
+        context.getSystemTagsMap().get(ServiceLoggingContext.TAG_SERVICE_ID);
+    return systemTag != null
+        && NamespaceId.SYSTEM.getNamespace().equals(systemTag.getValue())
+        && serviceTag != null
+        && ALLOWED_REMOTE_LOG_SERVICES.contains(serviceTag.getValue());
   }
 
   /**

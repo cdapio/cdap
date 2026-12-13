@@ -46,6 +46,7 @@ import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.TopicId;
 import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
+import io.cdap.cdap.security.spi.authentication.UnauthenticatedException;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.common.http.HttpMethod;
 import io.cdap.common.http.HttpRequest;
@@ -322,6 +323,12 @@ public abstract class AbstractClientMessagingService implements MessagingService
     switch (responseCode) {
       case HttpURLConnection.HTTP_OK:
         return;
+      case HttpURLConnection.HTTP_UNAUTHORIZED:
+        throw new UnauthenticatedException(
+            errorPrefix + ". Reason: " + responseBodySupplier.get());
+      case HttpURLConnection.HTTP_FORBIDDEN:
+        throw new UnauthorizedException(
+            errorPrefix + ". Reason: " + responseBodySupplier.get());
       case HttpURLConnection.HTTP_BAD_REQUEST:
         throw new IllegalArgumentException(errorPrefix + ". Reason: " + responseBodySupplier.get());
       case HttpURLConnection.HTTP_UNAVAILABLE:

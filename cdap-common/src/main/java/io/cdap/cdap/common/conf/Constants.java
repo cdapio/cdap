@@ -467,6 +467,8 @@ public final class Constants {
     public static final String WAITING_QUEUE_CAPACITY = "preview.waiting.queue.capacity";
     public static final String WAITING_QUEUE_TIMEOUT_SECONDS = "preview.waiting.queue.timeout.seconds";
     public static final String MESSAGING_TOPIC = "preview.messaging.topic";
+    public static final String LOG_TOPIC_PREFIX = "previewlog";
+    public static final String LOG_TOPIC = LOG_TOPIC_PREFIX + "0";
     public static final String DATA_CLEANUP_INTERVAL_SECONDS = "preview.data.cleanup.interval.seconds";
     public static final String DATA_TTL_SECONDS = "preview.data.ttl.seconds";
 
@@ -483,6 +485,10 @@ public final class Constants {
     public static final String GCE_METADATA_HOST_ENV_VAR = "GCE_METADATA_HOST";
     public static final String INTERNAL_ROUTER_ENABLED = "preview.runner.internal.router.enabled";
     public static final String HTTP_COMPRESS_PAYLOAD = "preview.http.compress.payload";
+    public static final String MAX_ACTIVE_PREVIEWS_PER_POD =
+        "preview.runner.max.active.previews.per.pod";
+    public static final String RUNNER_LEASE_TIMEOUT_SECONDS =
+        "preview.runner.lease.timeout.seconds";
   }
 
   /**
