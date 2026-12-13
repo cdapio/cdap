@@ -38,6 +38,8 @@ import io.cdap.cdap.proto.id.OperationRunId;
 import io.cdap.cdap.proto.operation.OperationRun;
 import io.cdap.cdap.proto.operation.OperationRunStatus;
 import io.cdap.cdap.proto.operation.OperationType;
+import io.cdap.cdap.proto.security.StandardPermission;
+import io.cdap.cdap.security.spi.authorization.ContextAccessEnforcer;
 import io.cdap.http.HttpHandler;
 import io.cdap.http.HttpResponder;
 import io.netty.handler.codec.http.FullHttpRequest;
@@ -45,6 +47,7 @@ import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.IOException;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -61,6 +64,7 @@ import javax.ws.rs.QueryParam;
 public class OperationHttpHandler extends AbstractAppFabricHttpHandler {
 
   private final OperationLifecycleManager operationLifecycleManager;
+  private final ContextAccessEnforcer contextAccessEnforcer;
   private final int batchSize;
   private static final Pattern KEY_VALUE_PATTERN = Pattern.compile("(\"?)(\\w+)=(\\w+)(\"?)");
   private static final String FILTER_SPLITTER = "AND";
@@ -68,15 +72,23 @@ public class OperationHttpHandler extends AbstractAppFabricHttpHandler {
   private static final Gson GSON = new Gson();
   public static final String OPERATIONS_LIST_PAGINATED_KEY = "operations";
 
+  /**
+   * Constructs an {@link OperationHttpHandler}.
+   *
+   * @param cConf cluster configuration
+   * @param operationLifecycleManager lifecycle manager for operation runs
+   * @param statePublisher operation state publisher
+   * @param contextAccessEnforcer RBAC enforcer authorizing operation queries and stop requests
+   */
   @Inject
   OperationHttpHandler(CConfiguration cConf, OperationLifecycleManager operationLifecycleManager,
-      OperationStatePublisher statePublisher) {
+      OperationStatePublisher statePublisher, ContextAccessEnforcer contextAccessEnforcer) {
     this.batchSize = cConf.getInt(AppFabric.STREAMING_BATCH_SIZE);
     this.operationLifecycleManager = operationLifecycleManager;
+    this.contextAccessEnforcer = Objects.requireNonNull(contextAccessEnforcer,
+        "contextAccessEnforcer");
     this.featureFlagsProvider = new DefaultFeatureFlagsProvider(cConf);
   }
-
-  // TODO(CDAP-20881) :  Add RBAC check
 
   /**
    * API to fetch all running operations in a namespace.
@@ -98,8 +110,9 @@ public class OperationHttpHandler extends AbstractAppFabricHttpHandler {
       @QueryParam("pageSize") Integer pageSize,
       @QueryParam("filter") String filter)
       throws BadRequestException, IOException, ForbiddenException {
-    checkSourceControlMultiAppFeatureFlag();
     NamespaceId namespace = validateNamespaceId(namespaceId);
+    contextAccessEnforcer.enforce(namespace, StandardPermission.GET);
+    checkSourceControlMultiAppFeatureFlag();
     JsonPaginatedListResponder.respond(
         GSON,
         responder,
@@ -143,17 +156,16 @@ public class OperationHttpHandler extends AbstractAppFabricHttpHandler {
       @PathParam("namespace-id") String namespaceId,
       @PathParam("id") String runId)
       throws BadRequestException, OperationRunNotFoundException, IOException, ForbiddenException {
-    checkSourceControlMultiAppFeatureFlag();
-    validateNamespaceId(namespaceId);
+    NamespaceId namespace = validateNamespaceId(namespaceId);
     if (runId == null || runId.isEmpty()) {
       throw new BadRequestException("runId cannot be empty");
     }
+    contextAccessEnforcer.enforce(namespace, StandardPermission.GET);
+    checkSourceControlMultiAppFeatureFlag();
+    OperationRunId operationRunId = new OperationRunId(namespace.getNamespace(), runId);
     responder.sendJson(
         HttpResponseStatus.OK,
-        GSON.toJson(
-            operationLifecycleManager
-                .getOperationRun(new OperationRunId(namespaceId, runId))
-                .getRun()));
+        GSON.toJson(operationLifecycleManager.getOperationRun(operationRunId).getRun()));
   }
 
   /**
@@ -168,12 +180,15 @@ public class OperationHttpHandler extends AbstractAppFabricHttpHandler {
       @PathParam("namespace-id") String namespaceId,
       @PathParam("id") String runId)
       throws OperationRunNotFoundException, IOException, BadRequestException, ForbiddenException {
-    checkSourceControlMultiAppFeatureFlag();
-    validateNamespaceId(namespaceId);
+    NamespaceId namespace = validateNamespaceId(namespaceId);
     if (runId == null || runId.isEmpty()) {
       throw new BadRequestException("runId cannot be empty");
     }
-    operationLifecycleManager.sendStopNotification(new OperationRunId(namespaceId, runId));
+    contextAccessEnforcer.enforce(namespace, StandardPermission.UPDATE);
+    checkSourceControlMultiAppFeatureFlag();
+    OperationRunId operationRunId = new OperationRunId(namespace.getNamespace(), runId);
+    operationLifecycleManager.sendStopNotification(operationRunId);
+    responder.sendStatus(HttpResponseStatus.OK);
   }
 
   private ScanOperationRunsRequest getScanRequest(

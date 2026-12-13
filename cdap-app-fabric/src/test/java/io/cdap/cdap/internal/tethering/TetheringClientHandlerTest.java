@@ -253,7 +253,8 @@ public class TetheringClientHandlerTest {
         new ServiceEndpointAuthPolicy(), null, auditLogContexts -> {})
       .setHttpHandlers(new TetheringClientHandler(cConf, tetheringStore, contextAccessEnforcer, namespaceAdmin,
                                                   injector.getInstance(RemoteAuthenticator.class), messagingService),
-                       new TetheringHandler(cConf, tetheringStore, messagingService, profileService))
+                       new TetheringHandler(cConf, tetheringStore, messagingService, profileService,
+                                            contextAccessEnforcer))
       .build();
     clientService.start();
     clientConfig = ClientConfig.builder()
