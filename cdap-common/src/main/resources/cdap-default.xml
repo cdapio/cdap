@@ -3439,10 +3439,11 @@
 
   <property>
     <name>app.program.runtime.token.validation.enabled</name>
-    <value>false</value>
+    <value>${security.internal.auth.enabled}</value>
     <description>
       Enables enforcement of run-scoped runtime token validation in the Runtime Service.
-      When false, validation checks run in report-only mode.
+      Defaults to track security.internal.auth.enabled so validation is enforced whenever
+      internal authentication is enabled.
     </description>
   </property>
 

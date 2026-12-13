@@ -280,6 +280,56 @@ final class RuntimeCallbackAllowlist {
   }
 
   /**
+   * Outcome of checking whether a target service is admitted by the bundled or dynamic extra
+   * callback allowlist.
+   */
+  enum ServiceStatus {
+    ALLOWED,
+    DENIED,
+    UNAVAILABLE
+  }
+
+  /**
+   * Returns {@code true} if {@code service} is in the immutable forbidden-service floor that
+   * extra allowlist rules may never open.
+   */
+  static boolean isForbiddenService(@Nullable String service) {
+    return service != null
+        && FORBIDDEN_EXTRA_RULE_SERVICES.contains(service.trim().toLowerCase(Locale.ROOT));
+  }
+
+  /**
+   * Returns {@code true} if at least one bundled allowlist rule targets {@code service}.
+   */
+  boolean hasBundledService(@Nullable String service) {
+    return service != null && BundledRulesHolder.BY_SERVICE.containsKey(service);
+  }
+
+  /**
+   * Checks whether at least one bundled or dynamically loaded extra allowlist rule targets
+   * {@code service}, returning {@link ServiceStatus#UNAVAILABLE} when {@code service} is neither
+   * bundled nor forbidden and extra rules have not yet been loaded.
+   */
+  ServiceStatus checkService(@Nullable String service) {
+    if (service == null) {
+      return ServiceStatus.DENIED;
+    }
+    if (BundledRulesHolder.BY_SERVICE.containsKey(service)) {
+      triggerBackgroundRefreshIfStale();
+      return ServiceStatus.ALLOWED;
+    }
+    if (isForbiddenService(service)) {
+      return ServiceStatus.DENIED;
+    }
+    RulesSnapshot snapshot = getRulesSnapshot();
+    if (!snapshot.extraRulesLoaded) {
+      return ServiceStatus.UNAVAILABLE;
+    }
+    return snapshot.rulesByService.containsKey(service)
+        ? ServiceStatus.ALLOWED : ServiceStatus.DENIED;
+  }
+
+  /**
    * Validates a JSON array of extra allowlist rules using the same parser used for the bundled
    * rules and re-serializes the validated array as compact JSON, preserving member order and
    * values. Enforces the write-path limit of at most {@value #MAX_EXTRA_RULES} rules and the
@@ -499,7 +549,8 @@ final class RuntimeCallbackAllowlist {
           RuntimeValidationFailure.API_NOT_ALLOWED, extractLogPath(servicePath));
     }
     String normalizedService = service.trim().toLowerCase(Locale.ROOT);
-    if (FORBIDDEN_EXTRA_RULE_SERVICES.contains(normalizedService)
+    boolean forbiddenExtraRuleService = FORBIDDEN_EXTRA_RULE_SERVICES.contains(normalizedService);
+    if ((forbiddenExtraRuleService && !BundledRulesHolder.BY_SERVICE.containsKey(service))
         || (APP_FABRIC_ALIAS_SERVICES.contains(normalizedService)
             && isForbiddenAppFabricRequest(decodedSegments))) {
       return MatchResult.denied(
@@ -517,6 +568,11 @@ final class RuntimeCallbackAllowlist {
         triggerBackgroundRefreshIfStale();
         return bundledMatch;
       }
+    }
+
+    if (forbiddenExtraRuleService) {
+      return MatchResult.denied(
+          RuntimeValidationFailure.API_NOT_ALLOWED, extractLogPath(servicePath));
     }
 
     RulesSnapshot snapshot = getRulesSnapshot();
@@ -560,17 +616,27 @@ final class RuntimeCallbackAllowlist {
       }
 
       RuntimeScopeAdmission admission = null;
-      if (rule.scopeKind != ScopeKind.NONE && runtimeScopes != null) {
-        RuntimeScopes.ScopeMatch scopeMatch = checkScope(rule.scopeKind, captures, runtimeScopes);
-        if (scopeMatch == RuntimeScopes.ScopeMatch.DENIED) {
-          if (scopeFailure == null) {
-            scopeFailure = rule.scopeKind.failure;
-            scopeFailureTemplate = rule.pathTemplate;
+      if (rule.scopeKind != ScopeKind.NONE) {
+        if (runtimeScopes == null) {
+          if (rule.scopeKind == ScopeKind.OAUTH) {
+            if (scopeFailure == null) {
+              scopeFailure = rule.scopeKind.failure;
+              scopeFailureTemplate = rule.pathTemplate;
+            }
+            continue;
           }
-          continue;
-        }
-        if (scopeMatch == RuntimeScopes.ScopeMatch.ALLOWED_BY_WILDCARD) {
-          admission = rule.scopeKind.admission;
+        } else {
+          RuntimeScopes.ScopeMatch scopeMatch = checkScope(rule.scopeKind, captures, runtimeScopes);
+          if (scopeMatch == RuntimeScopes.ScopeMatch.DENIED) {
+            if (scopeFailure == null) {
+              scopeFailure = rule.scopeKind.failure;
+              scopeFailureTemplate = rule.pathTemplate;
+            }
+            continue;
+          }
+          if (scopeMatch == RuntimeScopes.ScopeMatch.ALLOWED_BY_WILDCARD) {
+            admission = rule.scopeKind.admission;
+          }
         }
       }
 
@@ -579,11 +645,11 @@ final class RuntimeCallbackAllowlist {
         // admission.
         if (fallbackCandidate == null) {
           fallbackCandidate = MatchResult.allowed(
-              rule.pathTemplate, rule.bodyRule, captures, admission);
+              rule.pathTemplate, rule.bodyRule, rule.scopeKind, captures, admission);
         }
         continue;
       }
-      return MatchResult.allowed(rule.pathTemplate, rule.bodyRule, captures, null);
+      return MatchResult.allowed(rule.pathTemplate, rule.bodyRule, rule.scopeKind, captures, null);
     }
     if (fallbackCandidate != null) {
       return fallbackCandidate;
@@ -1387,32 +1453,35 @@ final class RuntimeCallbackAllowlist {
     private final RuntimeScopeAdmission admission;
     private final String logPath;
     private final BodyRule bodyRule;
+    private final ScopeKind scopeKind;
     private final Map<String, String> captures;
 
     private MatchResult(@Nullable RuntimeValidationFailure failure, boolean allowlistUnavailable,
         @Nullable RuntimeScopeAdmission admission, String logPath, BodyRule bodyRule,
-        Map<String, String> captures) {
+        ScopeKind scopeKind, Map<String, String> captures) {
       this.failure = failure;
       this.allowlistUnavailable = allowlistUnavailable;
       this.admission = admission;
       this.logPath = logPath;
       this.bodyRule = bodyRule;
+      this.scopeKind = scopeKind;
       this.captures = captures;
     }
 
-    static MatchResult allowed(String pathTemplate, BodyRule bodyRule,
+    static MatchResult allowed(String pathTemplate, BodyRule bodyRule, ScopeKind scopeKind,
         Map<String, String> captures, @Nullable RuntimeScopeAdmission admission) {
-      return new MatchResult(null, false, admission, pathTemplate, bodyRule,
+      return new MatchResult(null, false, admission, pathTemplate, bodyRule, scopeKind,
           Collections.unmodifiableMap(captures));
     }
 
     static MatchResult denied(RuntimeValidationFailure failure, String logPath) {
       return new MatchResult(Objects.requireNonNull(failure, "failure"), false, null,
-          logPath, BodyRule.NONE, Collections.emptyMap());
+          logPath, BodyRule.NONE, ScopeKind.NONE, Collections.emptyMap());
     }
 
     static MatchResult allowlistUnavailable(String logPath) {
-      return new MatchResult(null, true, null, logPath, BodyRule.NONE, Collections.emptyMap());
+      return new MatchResult(null, true, null, logPath, BodyRule.NONE, ScopeKind.NONE,
+          Collections.emptyMap());
     }
 
     boolean isAllowed() {
@@ -1435,6 +1504,30 @@ final class RuntimeCallbackAllowlist {
 
     boolean requiresBodyCheck() {
       return isAllowed() && bodyRule == BodyRule.DATASET_PUT;
+    }
+
+    /**
+     * Returns {@code true} strictly when the request is both allowed and matched an
+     * {@link ScopeKind#OAUTH} allowlist rule. Denied results never qualify for OAuth claim minting.
+     */
+    boolean isOAuthRule() {
+      return isAllowed() && scopeKind == ScopeKind.OAUTH;
+    }
+
+    /**
+     * Returns the captured OAuth provider when {@link #isOAuthRule()} is {@code true}.
+     */
+    @Nullable
+    String getOAuthProvider() {
+      return isOAuthRule() ? captures.get("provider") : null;
+    }
+
+    /**
+     * Returns the captured OAuth credential ID when {@link #isOAuthRule()} is {@code true}.
+     */
+    @Nullable
+    String getOAuthCredential() {
+      return isOAuthRule() ? captures.get("credential") : null;
     }
 
     String getLogPath() {

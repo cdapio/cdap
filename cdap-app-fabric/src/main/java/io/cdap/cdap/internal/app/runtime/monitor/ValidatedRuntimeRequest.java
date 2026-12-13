@@ -34,9 +34,10 @@ public final class ValidatedRuntimeRequest {
   private final RuntimeScopes runtimeScopes;
 
   /**
-   * Creates a validation result for a legacy (non-{@code RUNTIME}) request.
+   * Creates a validation result for a verified {@code SYSTEM} caller or unauthenticated
+   * ({@code security.internal.auth.enabled=false}) request.
    */
-  public static ValidatedRuntimeRequest legacy(ProgramRunInfo programRunInfo) {
+  public static ValidatedRuntimeRequest system(ProgramRunInfo programRunInfo) {
     return new ValidatedRuntimeRequest(programRunInfo, null, null);
   }
 
