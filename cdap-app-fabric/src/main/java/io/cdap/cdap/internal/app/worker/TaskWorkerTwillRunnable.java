@@ -51,8 +51,6 @@ import io.cdap.cdap.messaging.guice.client.TaskWorkerMessagingClientModule;
 import io.cdap.cdap.metrics.guice.MetricsClientRuntimeModule;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
-import io.cdap.cdap.security.guice.CoreSecurityModule;
-import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import java.io.File;
 import java.util.ArrayList;
@@ -91,14 +89,11 @@ public class TaskWorkerTwillRunnable extends AbstractTwillRunnable {
   static Injector createInjector(CConfiguration cConf, Configuration hConf) {
     List<Module> modules = new ArrayList<>();
 
-    CoreSecurityModule coreSecurityModule = CoreSecurityRuntimeModule.getDistributedModule(cConf);
-
     modules.add(new ConfigModule(cConf, hConf));
     modules.add(RemoteAuthenticatorModules.getDefaultModule());
     modules.add(new LocalLocationModule());
     modules.add(new IOModule());
     modules.add(new AuthenticationContextModules().getMasterWorkerModule());
-    modules.add(coreSecurityModule);
     modules.add(new TaskWorkerMessagingClientModule(cConf));
     modules.add(new SystemAppModule());
     modules.add(new MetricsClientRuntimeModule().getDistributedModules());
@@ -127,10 +122,6 @@ public class TaskWorkerTwillRunnable extends AbstractTwillRunnable {
       });
       modules.add(new RemoteLogAppenderModule(
           TaskWorkerTwillRunnable::isAllowedServiceLoggingContext));
-
-      if (coreSecurityModule.requiresZKClient()) {
-        modules.add(new ZkClientModule());
-      }
     }
 
     return Guice.createInjector(modules);

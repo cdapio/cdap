@@ -29,8 +29,8 @@ import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.encryption.AeadCipher;
 import io.cdap.cdap.common.encryption.AeadCredentialCipherService;
+import io.cdap.cdap.common.encryption.AesGcmTestAeadCipher;
 import io.cdap.cdap.common.encryption.CredentialCipherService;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.encryption.UnwrappedWorkerCredential;
 import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
@@ -45,7 +45,9 @@ import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.security.auth.AuthenticationRequest;
 import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.security.auth.EndpointAuthRule;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
 import io.cdap.cdap.common.security.auth.TokenClaimsCodec;
 import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.common.service.Services;
@@ -57,22 +59,16 @@ import io.cdap.cdap.security.auth.context.SystemInternalTokenIssuer;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authentication.UnauthenticatedException;
-import io.cdap.cdap.security.spi.encryption.CipherException;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HttpResponder;
 import io.cdap.http.NettyHttpService;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.nio.charset.StandardCharsets;
-import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
-import javax.crypto.Cipher;
-import javax.crypto.KeyGenerator;
-import javax.crypto.SecretKey;
-import javax.crypto.spec.GCMParameterSpec;
 import javax.ws.rs.POST;
 import javax.ws.rs.Path;
 import org.apache.hadoop.conf.Configuration;
@@ -121,14 +117,10 @@ public class RemoteTaskExecutorSecurityTest {
         new AbstractModule() {
           @Override
           protected void configure() {
-            try {
-              bind(AeadCipher.class)
-                  .annotatedWith(Names.named(
-                      UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION))
-                  .toInstance(new AesGcmTestCipher());
-            } catch (Exception e) {
-              throw new RuntimeException(e);
-            }
+            bind(AeadCipher.class)
+                .annotatedWith(Names.named(
+                    UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION))
+                .toInstance(new AesGcmTestAeadCipher());
             bind(CredentialCipherService.class).to(AeadCredentialCipherService.class);
           }
         });
@@ -145,8 +137,9 @@ public class RemoteTaskExecutorSecurityTest {
         cConf, tokenManager, accessTokenCodec, cipherService, new TokenClaimsCodec());
 
     workerServer = new CommonNettyHttpServiceBuilder(
-        cConf, "task-worker-security-test", new NoOpMetricsCollectionService(), false,
-        auditLogContexts -> { }, new NoOpAeadCipher())
+        CConfiguration.create(), "task-worker-security-test", new NoOpMetricsCollectionService(),
+        ChannelAuthenticationMode.LOOPBACK_LOCAL, new ServiceEndpointAuthPolicy(),
+        null, auditLogContexts -> { })
         .setHttpHandlers(new CapturingTaskWorkerHandler())
         .build();
     workerServer.start();
@@ -382,50 +375,6 @@ public class RemoteTaskExecutorSecurityTest {
       CAPTURED_CLIENT_TOKEN.set(
           request.headers().get(Constants.Security.Headers.WORKER_CLIENT_TOKEN));
       responder.sendString(HttpResponseStatus.OK, "ok");
-    }
-  }
-
-  private static final class AesGcmTestCipher implements AeadCipher {
-    private final SecretKey key;
-
-    private AesGcmTestCipher() throws Exception {
-      KeyGenerator kg = KeyGenerator.getInstance("AES");
-      kg.init(128);
-      this.key = kg.generateKey();
-    }
-
-    @Override
-    public byte[] encrypt(byte[] plainData, byte[] associatedData) throws CipherException {
-      try {
-        byte[] iv = new byte[12];
-        new SecureRandom().nextBytes(iv);
-        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(Cipher.ENCRYPT_MODE, key, new GCMParameterSpec(128, iv));
-        if (associatedData != null) {
-          cipher.updateAAD(associatedData);
-        }
-        byte[] ct = cipher.doFinal(plainData);
-        byte[] out = new byte[iv.length + ct.length];
-        System.arraycopy(iv, 0, out, 0, iv.length);
-        System.arraycopy(ct, 0, out, iv.length, ct.length);
-        return out;
-      } catch (Exception e) {
-        throw new CipherException("Encrypt failed", e);
-      }
-    }
-
-    @Override
-    public byte[] decrypt(byte[] cipherData, byte[] associatedData) throws CipherException {
-      try {
-        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, cipherData, 0, 12));
-        if (associatedData != null) {
-          cipher.updateAAD(associatedData);
-        }
-        return cipher.doFinal(cipherData, 12, cipherData.length - 12);
-      } catch (Exception e) {
-        throw new CipherException("Decrypt failed", e);
-      }
     }
   }
 }

@@ -18,6 +18,11 @@ package io.cdap.cdap.gateway.handlers;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
+import com.google.inject.Guice;
+import com.google.inject.Injector;
+import com.google.inject.Key;
+import com.google.inject.Provider;
+import com.google.inject.TypeLiteral;
 import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.client.AuthorizationClient;
 import io.cdap.cdap.client.config.ClientConfig;
@@ -25,25 +30,38 @@ import io.cdap.cdap.client.config.ConnectionConfig;
 import io.cdap.cdap.common.FeatureDisabledException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
+import io.cdap.cdap.common.guice.ConfigModule;
+import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
+import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.CredentialVerifier;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
+import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.proto.element.EntityType;
 import io.cdap.cdap.proto.id.DatasetId;
 import io.cdap.cdap.proto.id.EntityId;
 import io.cdap.cdap.proto.id.Ids;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.security.Authorizable;
+import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.proto.security.GrantedPermission;
 import io.cdap.cdap.proto.security.Permission;
 import io.cdap.cdap.proto.security.Principal;
 import io.cdap.cdap.proto.security.Role;
 import io.cdap.cdap.proto.security.StandardPermission;
+import io.cdap.cdap.security.auth.AccessToken;
+import io.cdap.cdap.security.auth.TokenManager;
+import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.auth.context.MasterAuthenticationContext;
 import io.cdap.cdap.security.authorization.AuthorizationContextFactory;
 import io.cdap.cdap.security.authorization.InMemoryPermissionManager;
 import io.cdap.cdap.security.authorization.InMemoryRoleController;
 import io.cdap.cdap.security.authorization.NoOpAuthorizationContextFactory;
+import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.spi.authorization.AlreadyExistsException;
 import io.cdap.http.ChannelPipelineModifier;
 import io.cdap.http.NettyHttpService;
@@ -51,10 +69,14 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelPipeline;
 import io.netty.handler.codec.http.HttpRequest;
+import java.util.Base64;
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -74,6 +96,9 @@ public class AuthorizationHandlerTest {
   private final EntityId ns2 = new NamespaceId("ns2");
 
   private NettyHttpService service;
+  private TokenManager tokenManager;
+  private Codec<AccessToken> accessTokenCodec;
+  private CredentialVerifier strictVerifier;
   private AuthorizationClient client;
 
   @Before
@@ -81,37 +106,61 @@ public class AuthorizationHandlerTest {
     CConfiguration conf = CConfiguration.create();
     conf.setBoolean(Constants.Security.Authorization.ENABLED, true);
     conf.setBoolean(Constants.Security.ENABLED, true);
+    Injector securityInjector = Guice.createInjector(
+        new ConfigModule(conf),
+        new IOModule(),
+        new UserCredentialAeadEncryptionModule(),
+        new CoreSecurityRuntimeModule().getInMemoryModules(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT));
+    tokenManager = securityInjector.getInstance(TokenManager.class);
+    Services.startAndWait(tokenManager);
+    accessTokenCodec = securityInjector.getInstance(
+        Key.get(new TypeLiteral<Codec<AccessToken>>() { }));
+    Map<ChannelAuthenticationMode, Provider<CredentialVerifier>> verifiers =
+        securityInjector.getInstance(
+            Key.get(new TypeLiteral<Map<ChannelAuthenticationMode, Provider<CredentialVerifier>>>() { }));
+    strictVerifier = verifiers.get(ChannelAuthenticationMode.STRICT).get();
+
     properties.setProperty("superusers", admin.getName());
     final InMemoryPermissionManager auth = new InMemoryPermissionManager();
     final InMemoryRoleController inMemoryRoleController = new InMemoryRoleController();
-    //    auth.initialize(FACTORY.create(properties)); //Will be used on migration to SPI implementation
-    service = new CommonNettyHttpServiceBuilder(conf, getClass().getSimpleName(), new NoOpMetricsCollectionService(),
-                        true, auditLogContexts -> {}, new NoOpAeadCipher())
-      .setHttpHandlers(new AuthorizationHandler(auth, conf, new MasterAuthenticationContext(), inMemoryRoleController))
-      .setChannelPipelineModifier(new ChannelPipelineModifier() {
-        @Override
-        public void modify(ChannelPipeline pipeline) {
-          pipeline.addBefore("dispatcher", "usernamesetter", new TestUserNameSetter());
-        }
-      })
-      .build();
+    service = new CommonNettyHttpServiceBuilder(conf, getClass().getSimpleName(),
+        new NoOpMetricsCollectionService(), ChannelAuthenticationMode.STRICT,
+        new ServiceEndpointAuthPolicy(), strictVerifier, auditLogContexts -> {})
+        .setHttpHandlers(
+            new AuthorizationHandler(auth, conf, new MasterAuthenticationContext(),
+                inMemoryRoleController))
+        .setChannelPipelineModifier(new ChannelPipelineModifier() {
+          @Override
+          public void modify(ChannelPipeline pipeline) {
+            pipeline.addBefore("router", "usernamesetter",
+                new TestUserNameSetter(tokenManager, accessTokenCodec));
+          }
+        })
+        .build();
     service.start();
 
     client = new AuthorizationClient(
-      ClientConfig.builder()
-        .setConnectionConfig(
-          ConnectionConfig.builder()
-            .setHostname(service.getBindAddress().getHostName())
-            .setPort(service.getBindAddress().getPort())
-            .setSSLEnabled(false)
-            .build())
-        .build());
+        ClientConfig.builder()
+            .setConnectionConfig(
+                ConnectionConfig.builder()
+                    .setHostname(service.getBindAddress().getHostName())
+                    .setPort(service.getBindAddress().getPort())
+                    .setSSLEnabled(false)
+                    .build())
+            .build());
     System.setProperty(USERNAME_PROPERTY, admin.getName());
   }
 
   @After
   public void tearDown() throws Exception {
-    service.stop();
+    try {
+      service.stop();
+    } finally {
+      if (tokenManager != null) {
+        Services.stopAndWait(tokenManager);
+      }
+    }
   }
 
   @Test
@@ -134,14 +183,24 @@ public class AuthorizationHandlerTest {
                             String configSetting) throws Exception {
     final InMemoryPermissionManager accessController = new InMemoryPermissionManager();
     final InMemoryRoleController inMemoryRoleController = new InMemoryRoleController();
-    NettyHttpService service = new CommonNettyHttpServiceBuilder(cConf, getClass().getSimpleName(),
-                                                                 new NoOpMetricsCollectionService(),
-                                                                 true,
-                                                                 auditLogContexts -> {},
-                                                                  new NoOpAeadCipher())
-      .setHttpHandlers(new AuthorizationHandler(
-        accessController, cConf, new MasterAuthenticationContext(), inMemoryRoleController))
-      .build();
+    CommonNettyHttpServiceBuilder builder = new CommonNettyHttpServiceBuilder(
+        cConf, getClass().getSimpleName(), new NoOpMetricsCollectionService(),
+        ChannelAuthenticationMode.STRICT, new ServiceEndpointAuthPolicy(),
+        cConf.getBoolean(Constants.Security.ENABLED) ? strictVerifier : null,
+        auditLogContexts -> {});
+    if (cConf.getBoolean(Constants.Security.ENABLED)) {
+      builder.setChannelPipelineModifier(new ChannelPipelineModifier() {
+        @Override
+        public void modify(ChannelPipeline pipeline) {
+          pipeline.addBefore("router", "usernamesetter",
+              new TestUserNameSetter(tokenManager, accessTokenCodec));
+        }
+      });
+    }
+    NettyHttpService service = builder
+        .setHttpHandlers(new AuthorizationHandler(
+            accessController, cConf, new MasterAuthenticationContext(), inMemoryRoleController))
+        .build();
     service.start();
     try {
       final AuthorizationClient client = new AuthorizationClient(
@@ -470,17 +529,33 @@ public class AuthorizationHandlerTest {
   }
 
   /**
-   * Test {@link ChannelInboundHandlerAdapter} to set the username as an HTTP Header
-   * {@link io.cdap.cdap.common.conf.Constants.Security.Headers#USER_ID}. In production, this is done in the router by
-   * SecurityAuthenticationHandler
+   * Test {@link ChannelInboundHandlerAdapter} that simulates the Router attaching
+   * {@link Constants.Security.Headers#USER_ID} and a signed {@link Credential.CredentialType#EXTERNAL}
+   * token in {@link Constants.Security.Headers#RUNTIME_TOKEN} for the active test user.
    */
   private static final class TestUserNameSetter extends ChannelInboundHandlerAdapter {
+
+    private final TokenManager tokenManager;
+    private final Codec<AccessToken> accessTokenCodec;
+
+    TestUserNameSetter(TokenManager tokenManager, Codec<AccessToken> accessTokenCodec) {
+      this.tokenManager = tokenManager;
+      this.accessTokenCodec = accessTokenCodec;
+    }
 
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
       if (msg instanceof HttpRequest) {
         HttpRequest request = (HttpRequest) msg;
-        request.headers().set(Constants.Security.Headers.USER_ID, System.getProperty(USERNAME_PROPERTY));
+        String user = System.getProperty(USERNAME_PROPERTY, "admin");
+        long now = System.currentTimeMillis();
+        UserIdentity identity = new UserIdentity(user, UserIdentity.IdentifierType.EXTERNAL,
+            Collections.emptyList(), now, now + TimeUnit.MINUTES.toMillis(5));
+        AccessToken token = tokenManager.signIdentifier(identity);
+        String encoded = Base64.getEncoder().encodeToString(accessTokenCodec.encode(token));
+        request.headers().set(Constants.Security.Headers.USER_ID, user);
+        request.headers().set(Constants.Security.Headers.RUNTIME_TOKEN,
+            Credential.CredentialType.EXTERNAL.getQualifiedName() + " " + encoded);
       }
 
       ctx.fireChannelRead(msg);

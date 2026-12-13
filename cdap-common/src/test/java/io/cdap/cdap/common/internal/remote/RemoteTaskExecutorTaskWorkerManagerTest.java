@@ -41,6 +41,8 @@ import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
 import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.features.Feature;
 import io.cdap.cdap.proto.id.NamespaceId;
@@ -115,8 +117,8 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
         .getInstance(CredentialCipherService.class);
     workerHandler = new StubWorkerHandler();
     httpService = new CommonNettyHttpServiceBuilder(CConfiguration.create(), "test",
-        new NoOpMetricsCollectionService(), false, auditLogContexts -> {
-    }, mockAeadCipher)
+        new NoOpMetricsCollectionService(), ChannelAuthenticationMode.LOOPBACK_LOCAL,
+        new ServiceEndpointAuthPolicy(), null, auditLogContexts -> { })
         .setHttpHandlers(workerHandler)
         .build();
     httpService.start();

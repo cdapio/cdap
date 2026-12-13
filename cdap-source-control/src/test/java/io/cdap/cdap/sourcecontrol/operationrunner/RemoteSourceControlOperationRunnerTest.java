@@ -26,9 +26,7 @@ import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.discovery.URIScheme;
-import io.cdap.cdap.common.encryption.AeadCipher;
 import io.cdap.cdap.common.encryption.CredentialCipherService;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
@@ -40,6 +38,8 @@ import io.cdap.cdap.common.internal.remote.RemoteTaskExecutorFactory;
 import io.cdap.cdap.common.internal.remote.TaskWorkerHttpHandlerInternal;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.namespace.InMemoryNamespaceAdmin;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
 import io.cdap.cdap.proto.ApplicationDetail;
 import io.cdap.cdap.proto.NamespaceMeta;
 import io.cdap.cdap.proto.id.ApplicationReference;
@@ -152,8 +152,9 @@ public class RemoteSourceControlOperationRunnerTest extends SourceControlTestBas
                                                                                FileSecureStoreService.CURRENT_CODEC
                                                                                  .newInstance());
 
-    httpService = new CommonNettyHttpServiceBuilder(cConf, "test", new NoOpMetricsCollectionService(), true,
-                                                    auditLogContexts -> {}, new NoOpAeadCipher())
+    httpService = new CommonNettyHttpServiceBuilder(cConf, "test",
+        new NoOpMetricsCollectionService(), ChannelAuthenticationMode.STRICT,
+        new ServiceEndpointAuthPolicy(), null, auditLogContexts -> {})
       .setHttpHandlers(
         new TaskWorkerHttpHandlerInternal(cConf, discoveryService, discoveryService, className -> {
         }, new NoOpMetricsCollectionService(), request -> HttpResponseStatus.OK),

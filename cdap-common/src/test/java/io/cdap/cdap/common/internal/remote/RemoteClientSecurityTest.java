@@ -19,10 +19,11 @@ package io.cdap.cdap.common.internal.remote;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.discovery.URIScheme;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
 import io.cdap.cdap.common.service.ServiceDiscoverable;
 import io.cdap.cdap.proto.ProgramType;
 import io.cdap.cdap.security.spi.authentication.UnauthenticatedException;
@@ -62,8 +63,9 @@ public class RemoteClientSecurityTest {
   public static void setUpClass() throws Exception {
     CConfiguration cConf = CConfiguration.create();
     httpService = new CommonNettyHttpServiceBuilder(
-        cConf, "remote-client-security-test", new NoOpMetricsCollectionService(), false,
-        auditLogContexts -> { }, new NoOpAeadCipher())
+        cConf, "remote-client-security-test", new NoOpMetricsCollectionService(),
+        ChannelAuthenticationMode.LOOPBACK_LOCAL, new ServiceEndpointAuthPolicy(),
+        null, auditLogContexts -> { })
         .setHttpHandlers(new InspectingHandler())
         .build();
     httpService.start();

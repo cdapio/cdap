@@ -1287,8 +1287,8 @@ public class TestBase {
    * {@code X-CDAP-Runtime-Token} header so strict-mode services authenticate the test caller.
    *
    * @param builder request builder without auth headers
-   * @param userId optional explicit user ID, falling back to {@link SecurityRequestContext} or the
-   *     current OS user when auth is enabled
+   * @param userId optional explicit user ID, falling back to {@link SecurityRequestContext} or a
+   *     deterministic default test user when auth is enabled
    * @return HTTP response
    */
   protected static HttpResponse executeAuthenticatedHttp(HttpRequest.Builder builder,
@@ -1299,7 +1299,7 @@ public class TestBase {
         effectiveUser = SecurityRequestContext.getUserId();
       }
       if (effectiveUser == null) {
-        effectiveUser = System.getProperty("user.name");
+        effectiveUser = "test-user";
       }
       Credential credential = signExternalCredential(effectiveUser);
       builder.addHeader(Constants.Security.Headers.USER_ID, effectiveUser);
@@ -1392,13 +1392,10 @@ public class TestBase {
         CConfiguration cConf,
         MetricsCollectionService metricsCollectionService,
         AuditLogWriter auditLogWriter,
-        @Named(UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION)
-        AeadCipher userEncryptionAeadCipher,
         Map<ChannelAuthenticationMode, Provider<CredentialVerifier>> verifierProviders,
         @Named(StrictCredentialVerifier.BINDING_NAME) CredentialVerifier strictVerifier,
         UserProgramServiceVerifier userProgramServiceVerifier) {
-      super(cConf, metricsCollectionService, auditLogWriter, userEncryptionAeadCipher,
-          verifierProviders);
+      super(cConf, metricsCollectionService, auditLogWriter, verifierProviders);
       Objects.requireNonNull(strictVerifier, "strictVerifier");
       Objects.requireNonNull(userProgramServiceVerifier, "userProgramServiceVerifier");
       this.inMemoryUserServiceVerifier = new CredentialVerifier() {

@@ -97,6 +97,7 @@ import io.cdap.cdap.operations.OperationalStatsService;
 import io.cdap.cdap.operations.guice.OperationalStatsModule;
 import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
+import io.cdap.cdap.security.auth.verifier.SecurityStartupValidator;
 import io.cdap.cdap.security.authorization.AccessControllerInstantiator;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
@@ -258,6 +259,8 @@ public class StandaloneMain {
     URLConnections.setDefaultUseCaches(false);
 
     ConfigurationLogger.logImportantConfig(cConf);
+
+    injector.getInstance(SecurityStartupValidator.class).validateRouterStartup();
 
     if (tokenManager != null) {
       Services.startAndWait(tokenManager);

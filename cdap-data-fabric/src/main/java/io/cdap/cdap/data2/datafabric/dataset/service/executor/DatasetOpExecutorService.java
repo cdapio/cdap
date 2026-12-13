@@ -64,7 +64,6 @@ public class DatasetOpExecutorService extends AbstractIdleService {
 
     NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(
             Constants.Service.DATASET_EXECUTOR, authenticationMode)
-        .setResolvedHandlerAuthEnabled(cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED))
         .setHttpHandlers(handlers)
         .setHost(cConf.get(Constants.Dataset.Executor.ADDRESS))
         .setPort(cConf.getInt(Constants.Dataset.Executor.PORT))

@@ -57,7 +57,6 @@ public class InternalRouterService extends AbstractIdleService {
       CommonNettyHttpServiceFactory commonNettyHttpServiceFactory) {
     NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(
             Service.INTERNAL_ROUTER, ChannelAuthenticationMode.PROXY_PASSTHROUGH)
-        .setResolvedHandlerAuthEnabled(cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED))
         .setHttpHandlers(Collections.singleton(handler))
         .setChannelPipelineModifier(new ChannelPipelineModifier() {
           @Override

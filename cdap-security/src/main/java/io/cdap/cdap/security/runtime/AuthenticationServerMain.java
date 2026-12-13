@@ -23,12 +23,14 @@ import com.google.inject.Injector;
 import io.cdap.cdap.common.ServiceBindException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.RemoteAuthenticatorModules;
 import io.cdap.cdap.common.guice.ZkClientModule;
 import io.cdap.cdap.common.guice.ZkDiscoveryModule;
 import io.cdap.cdap.common.runtime.DaemonMain;
+import io.cdap.cdap.security.auth.verifier.SecurityStartupValidator;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.guice.ExternalAuthenticationModule;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
@@ -60,7 +62,10 @@ public class AuthenticationServerMain extends DaemonMain {
         new ZkClientModule(),
         new ZkDiscoveryModule(),
         new CoreSecurityRuntimeModule().getDistributedModules(),
+        new UserCredentialAeadEncryptionModule(),
         new ExternalAuthenticationModule());
+    injector.getInstance(SecurityStartupValidator.class)
+        .validateMasterServiceStartup(true, false);
     configuration = injector.getInstance(CConfiguration.class);
 
     if (SecurityUtil.isManagedSecurity(configuration)) {

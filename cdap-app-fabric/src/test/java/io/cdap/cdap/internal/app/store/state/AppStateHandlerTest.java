@@ -24,13 +24,14 @@ import io.cdap.cdap.client.config.ClientConfig;
 import io.cdap.cdap.client.config.ConnectionConfig;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
 import io.cdap.cdap.common.http.DefaultCallerIdentityAccessor;
 import io.cdap.cdap.common.id.Id;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.namespace.NamespaceAdmin;
 import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
 import io.cdap.cdap.common.security.auth.VerifiedCaller;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.gateway.handlers.AppStateHandler;
@@ -119,9 +120,10 @@ public class AppStateHandlerTest extends AppFabricTestBase {
 
   @Before
   public void setUp() throws Exception {
-    NettyHttpService service = new CommonNettyHttpServiceBuilder(CConfiguration.create(), getClass().getSimpleName(),
-                                                                 new NoOpMetricsCollectionService(), true,
-                                                                 auditLogContexts -> {}, new NoOpAeadCipher())
+    NettyHttpService service = new CommonNettyHttpServiceBuilder(CConfiguration.create(),
+        getClass().getSimpleName(), new NoOpMetricsCollectionService(),
+        ChannelAuthenticationMode.STRICT, new ServiceEndpointAuthPolicy(),
+        null, auditLogContexts -> {})
       .setHttpHandlers(new AppStateHandler(applicationLifecycleService, namespaceAdmin,
           new NoOpAccessController(),
           new AuthenticationTestContext(),
@@ -223,8 +225,8 @@ public class AppStateHandlerTest extends AppFabricTestBase {
         .build();
     NettyHttpService runtimeService = new CommonNettyHttpServiceBuilder(
         CConfiguration.create(), "AppStateRuntimeTest",
-        new NoOpMetricsCollectionService(), true,
-        auditLogContexts -> {}, new NoOpAeadCipher())
+        new NoOpMetricsCollectionService(), ChannelAuthenticationMode.STRICT,
+        new ServiceEndpointAuthPolicy(), null, auditLogContexts -> {})
         .setHttpHandlers(new AppStateHandler(applicationLifecycleService, namespaceAdmin,
             new NoOpAccessController(),
             new AuthenticationTestContext(),

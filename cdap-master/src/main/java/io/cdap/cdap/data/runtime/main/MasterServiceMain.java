@@ -82,6 +82,7 @@ import io.cdap.cdap.operations.guice.OperationalStatsModule;
 import io.cdap.cdap.security.TokenSecureStoreRenewer;
 import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
+import io.cdap.cdap.security.auth.verifier.SecurityStartupValidator;
 import io.cdap.cdap.security.authorization.AccessControllerInstantiator;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
@@ -172,6 +173,7 @@ public class MasterServiceMain extends DaemonMain {
   private final LeaderElection leaderElection;
   private final LeaderElectionInfoService electionInfoService;
   private final LogAppenderInitializer logAppenderInitializer;
+  private final SecurityStartupValidator securityStartupValidator;
   private final MasterLeaderElectionHandler electionHandler;
 
   private volatile boolean stopped;
@@ -225,6 +227,7 @@ public class MasterServiceMain extends DaemonMain {
     this.cConf = injector.getInstance(CConfiguration.class);
     this.hConf = injector.getInstance(Configuration.class);
     this.logAppenderInitializer = injector.getInstance(LogAppenderInitializer.class);
+    this.securityStartupValidator = injector.getInstance(SecurityStartupValidator.class);
     this.zkClient = injector.getInstance(ZKClientService.class);
     this.shutdownLock = new ReentrantDistributedLock(zkClient,
         "/lock/" + Constants.Service.MASTER_SERVICES);
@@ -257,6 +260,7 @@ public class MasterServiceMain extends DaemonMain {
 
   @Override
   public void init(String[] args) {
+    securityStartupValidator.validateMasterServiceStartup(true, false);
     resetShutdownTime();
     cleanupTempDir();
   }
@@ -506,6 +510,7 @@ public class MasterServiceMain extends DaemonMain {
   static Injector createProcessInjector(CConfiguration cConf, Configuration hConf) {
     return Guice.createInjector(
         new ConfigModule(cConf, hConf),
+        new UserCredentialAeadEncryptionModule(),
         new ZkClientModule(),
         new KafkaLogAppenderModule()
     );

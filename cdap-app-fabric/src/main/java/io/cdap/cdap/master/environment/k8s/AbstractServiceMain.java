@@ -58,6 +58,7 @@ import io.cdap.cdap.master.spi.environment.MasterEnvironmentContext;
 import io.cdap.cdap.metrics.guice.MetricsClientRuntimeModule;
 import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
+import io.cdap.cdap.security.auth.verifier.SecurityStartupValidator;
 import io.cdap.cdap.security.guice.CoreSecurityModule;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.guice.HttpServerSecurityModule;
@@ -66,13 +67,16 @@ import io.cdap.cdap.spi.data.StorageProvider;
 import java.io.File;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.tephra.TransactionSystemClient;
 import org.apache.twill.discovery.DiscoveryService;
 import org.apache.twill.discovery.DiscoveryServiceClient;
+import org.apache.twill.zookeeper.ZKClientService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.bridge.SLF4JBridgeHandler;
@@ -197,6 +201,7 @@ public abstract class AbstractServiceMain<T extends EnvironmentOptions> extends 
     modules.addAll(getServiceModules(masterEnv, options, cConf));
 
     injector = Guice.createInjector(modules);
+    validateSecurityStartup(injector);
 
     // Initialize logging context
     LogAppenderInitializer logAppenderInitializer = injector.getInstance(
@@ -207,12 +212,20 @@ public abstract class AbstractServiceMain<T extends EnvironmentOptions> extends 
     Optional.ofNullable(getLoggingContext(options))
         .ifPresent(LoggingContextAccessor::setLoggingContext);
 
-    // Add Services
-    services.add(injector.getInstance(MetricsCollectionService.class));
-    if (SecurityUtil.isInternalAuthEnabled(cConf)) {
-      services.add(injector.getInstance(TokenManager.class));
+    // Add Services (ZKClientService must precede TokenManager when ZK-backed key storage is used)
+    Set<Service> orderedServices = new LinkedHashSet<>();
+    orderedServices.add(injector.getInstance(MetricsCollectionService.class));
+    if (coreSecurityModule.requiresZKClient()) {
+      orderedServices.add(injector.getInstance(ZKClientService.class));
     }
-    addServices(injector, services, closeableResources, masterEnv, masterEnvContext, options);
+    if (SecurityUtil.isInternalAuthEnabled(cConf)) {
+      orderedServices.add(injector.getInstance(TokenManager.class));
+    }
+    List<Service> serviceMainServices = new ArrayList<>();
+    addServices(injector, serviceMainServices, closeableResources, masterEnv, masterEnvContext,
+        options);
+    orderedServices.addAll(serviceMainServices);
+    services.addAll(orderedServices);
 
     // Optionally get the storage provider. It is for destroy() method to close it on shutdown.
     Binding<StorageProvider> storageBinding = injector.getExistingBinding(
@@ -315,6 +328,16 @@ public abstract class AbstractServiceMain<T extends EnvironmentOptions> extends 
   @SuppressWarnings("checkstyle:AbbreviationAsWordInName")
   protected CConfiguration updateCConf(CConfiguration cConf) {
     return cConf;
+  }
+
+  /**
+   * Validates security startup invariants when {@code security.enabled=true}. Subclasses such as
+   * {@code RouterServiceMain} may override this to run router-specific checks.
+   *
+   * @param injector service Guice injector
+   */
+  protected void validateSecurityStartup(Injector injector) {
+    injector.getInstance(SecurityStartupValidator.class).validateMasterServiceStartup(true);
   }
 
   /**

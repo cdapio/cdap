@@ -103,6 +103,20 @@ public class MasterServiceMainTestBase {
     cConf.setInt(Constants.Router.ROUTER_PORT, 0);
     cConf.setInt(Constants.Router.ROUTER_SSL_PORT, 0);
 
+    if (cConf.getBoolean(Constants.Security.ENABLED)) {
+      String cipherName = cConf.get(
+          Constants.Security.Encryption.USER_CREDENTIAL_ENCRYPTION_CIPHER_NAME);
+      if (cipherName == null || cipherName.isEmpty() || "NONE".equalsIgnoreCase(cipherName)) {
+        cConf.set(Constants.Security.Encryption.USER_CREDENTIAL_ENCRYPTION_CIPHER_NAME,
+            TestAesGcmCipherCryptor.NAME);
+      }
+      cConf.setBoolean(Constants.TaskWorker.POOL_ENABLE, true);
+      if (cConf.getInt(Constants.Preview.CONTAINER_COUNT, 0) < 1) {
+        cConf.setInt(Constants.Preview.CONTAINER_COUNT, 1);
+      }
+      cConf.setBoolean(Constants.AppFabric.USER_PROGRAM_LAUNCH_DISABLED, true);
+    }
+
     cConf.setInt(Constants.Preview.POLLER_COUNT, 1);
 
     // Use remote fetcher for runtime server

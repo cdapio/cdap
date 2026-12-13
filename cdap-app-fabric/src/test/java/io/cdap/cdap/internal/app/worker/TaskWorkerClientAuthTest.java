@@ -31,7 +31,6 @@ import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.encryption.DisabledCredentialCipherService;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
@@ -44,6 +43,7 @@ import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.security.auth.CredentialVerifier;
 import io.cdap.cdap.common.security.auth.TokenClaimsCodec;
+import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.internal.app.worker.sidecar.ArtifactLocalizer;
 import io.cdap.cdap.internal.app.worker.sidecar.ArtifactLocalizerService;
@@ -346,8 +346,14 @@ public class TaskWorkerClientAuthTest {
         new NoOpInternalAuthenticator());
     ArtifactLocalizer artifactLocalizer = new ArtifactLocalizer(cConf, remoteClientFactory,
         (namespaceId, retryStrategy) -> Mockito.mock(ArtifactManager.class));
+    Map<ChannelAuthenticationMode, Provider<CredentialVerifier>> localizerVerifiers =
+        Guice.createInjector(new ConfigModule(cConf),
+                new HttpServerSecurityModule(HttpServerSecurityModule.Profile.WORKER))
+            .getInstance(
+                Key.get(new TypeLiteral<Map<ChannelAuthenticationMode,
+                    Provider<CredentialVerifier>>>() { }));
     CommonNettyHttpServiceFactory serviceFactory = new CommonNettyHttpServiceFactory(
-        cConf, METRICS, auditLogContexts -> { }, new NoOpAeadCipher(), Collections.emptyMap());
+        cConf, METRICS, auditLogContexts -> { }, localizerVerifiers);
     if (cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED)) {
       artifactLocalizerService = new ArtifactLocalizerService(cConf, artifactLocalizer,
           serviceFactory, remoteClientFactory, new NoOpRemoteAuthenticator(),
@@ -372,7 +378,7 @@ public class TaskWorkerClientAuthTest {
                     Provider<CredentialVerifier>>>() { }));
     taskWorkerService = new TaskWorkerService(cConf, SConfiguration.create(), discoveryService,
         discoveryService, METRICS, new CommonNettyHttpServiceFactory(cConf, METRICS,
-            auditLogContexts -> { }, new NoOpAeadCipher(), verifiers));
+            auditLogContexts -> { }, verifiers));
     Services.startAndWait(taskWorkerService);
   }
 
@@ -434,6 +440,10 @@ public class TaskWorkerClientAuthTest {
     URL url = new URL(String.format("http://%s:%d/v3Internal/worker/run", address.getHostName(),
         address.getPort()));
     HttpRequest.Builder builder = HttpRequest.post(url).withBody(GSON.toJson(request));
+    builder.addHeader(Constants.Security.Headers.USER_ID, "alice");
+    builder.addHeader(Constants.Security.Headers.RUNTIME_TOKEN,
+        Credential.CredentialType.EXTERNAL_ENCRYPTED.getQualifiedName()
+            + " " + WorkerScope.TASK_WORKER.getWireEnvelopePrefix() + "test-wrapped-credential");
     if (clientToken != null) {
       builder.addHeader(Constants.Security.Headers.WORKER_CLIENT_TOKEN, clientToken);
     }

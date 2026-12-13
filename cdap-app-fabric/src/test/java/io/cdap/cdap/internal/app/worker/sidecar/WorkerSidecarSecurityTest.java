@@ -34,7 +34,6 @@ import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.encryption.AeadCipher;
 import io.cdap.cdap.common.encryption.AeadCredentialCipherService;
 import io.cdap.cdap.common.encryption.CredentialCipherService;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.encryption.WorkerWrapContext;
 import io.cdap.cdap.common.encryption.WrappedWorkerCredential;
 import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
@@ -50,6 +49,8 @@ import io.cdap.cdap.common.internal.remote.NoOpRemoteAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
 import io.cdap.cdap.common.security.auth.SidecarWorkerRoleTokenSupplier;
 import io.cdap.cdap.common.security.auth.TokenClaimsCodec;
 import io.cdap.cdap.common.security.auth.WorkerScope;
@@ -196,8 +197,9 @@ public class WorkerSidecarSecurityTest {
         UserIdentity.IdentifierType.TASK_WORKER.name());
 
     NettyHttpService fakeAppFabric = new CommonNettyHttpServiceBuilder(
-        cConf, "fake-appfabric", new NoOpMetricsCollectionService(), false,
-        auditLogContexts -> { }, new NoOpAeadCipher())
+        CConfiguration.create(), "fake-appfabric", new NoOpMetricsCollectionService(),
+        ChannelAuthenticationMode.LOOPBACK_LOCAL, new ServiceEndpointAuthPolicy(),
+        null, auditLogContexts -> { })
         .setHost(InetAddress.getLoopbackAddress().getHostAddress())
         .setHttpHandlers(new FakeArtifactDownloadHandler(seenUserId, seenToken, seenUri))
         .build();
@@ -297,8 +299,9 @@ public class WorkerSidecarSecurityTest {
     AtomicReference<String> seenTaskId = new AtomicReference<>("unset");
     CConfiguration cConf = createBaseConf();
     NettyHttpService fakeSidecar = new CommonNettyHttpServiceBuilder(
-        cConf, "fake-sidecar-headers", new NoOpMetricsCollectionService(), false,
-        auditLogContexts -> { }, new NoOpAeadCipher())
+        cConf, "fake-sidecar-headers", new NoOpMetricsCollectionService(),
+        ChannelAuthenticationMode.LOOPBACK_LOCAL, new ServiceEndpointAuthPolicy(),
+        null, auditLogContexts -> { })
         .setHost(InetAddress.getLoopbackAddress().getHostAddress())
         .setHttpHandlers(new FakeSidecarHeaderHandler(seenUserId, seenToken, seenTaskId))
         .build();
@@ -331,8 +334,9 @@ public class WorkerSidecarSecurityTest {
         discovery, new NoOpInternalAuthenticator());
 
     NettyHttpService server = new CommonNettyHttpServiceBuilder(
-        cConf, "gcp-meta-isolation-test", new NoOpMetricsCollectionService(), false,
-        auditLogContexts -> { }, new NoOpAeadCipher())
+        cConf, "gcp-meta-isolation-test", new NoOpMetricsCollectionService(),
+        ChannelAuthenticationMode.LOOPBACK_LOCAL, new ServiceEndpointAuthPolicy(),
+        null, auditLogContexts -> { })
         .setHost(InetAddress.getLoopbackAddress().getHostAddress())
         .setHttpHandlers(
             new GcpMetadataHttpHandlerInternal(cConf, clientFactory, new NoOpRemoteAuthenticator()),
@@ -465,8 +469,9 @@ public class WorkerSidecarSecurityTest {
         discovery, new NoOpInternalAuthenticator());
 
     NettyHttpService server = new CommonNettyHttpServiceBuilder(
-        cConf, "gcp-meta-w1-test", new NoOpMetricsCollectionService(), false,
-        auditLogContexts -> { }, new NoOpAeadCipher())
+        CConfiguration.create(), "gcp-meta-w1-test", new NoOpMetricsCollectionService(),
+        ChannelAuthenticationMode.LOOPBACK_LOCAL, new ServiceEndpointAuthPolicy(),
+        null, auditLogContexts -> { })
         .setHost(InetAddress.getLoopbackAddress().getHostAddress())
         .setHttpHandlers(
             new GcpMetadataHttpHandlerInternal(cConf, clientFactory,

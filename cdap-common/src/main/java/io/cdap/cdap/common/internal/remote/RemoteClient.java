@@ -44,6 +44,7 @@ import io.cdap.common.http.HttpRequests;
 import io.cdap.common.http.HttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.ConnectException;
 import java.net.HttpURLConnection;
 import java.net.MalformedURLException;
@@ -220,7 +221,12 @@ public class RemoteClient {
   private HttpResponse executeNonIdempotent(HttpRequest request,
       InternalAuthenticator authenticator) throws IOException, UnauthorizedException {
     URL rewrittenUrl = rewriteUrl(request.getURL());
-    Multimap<String, String> headers = setHeader(request, authenticator);
+    Multimap<String, String> headers;
+    try {
+      headers = setHeader(request, authenticator);
+    } catch (UncheckedIOException e) {
+      throw e.getCause();
+    }
 
     HttpRequest httpRequest = new HttpRequest(request.getMethod(), rewrittenUrl,
         headers, request.getBody(), request.getBodyLength());
