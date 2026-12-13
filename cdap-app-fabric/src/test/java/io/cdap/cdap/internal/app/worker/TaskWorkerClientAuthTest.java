@@ -30,6 +30,7 @@ import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
+import io.cdap.cdap.common.encryption.DisabledCredentialCipherService;
 import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
@@ -345,10 +346,19 @@ public class TaskWorkerClientAuthTest {
         new NoOpInternalAuthenticator());
     ArtifactLocalizer artifactLocalizer = new ArtifactLocalizer(cConf, remoteClientFactory,
         (namespaceId, retryStrategy) -> Mockito.mock(ArtifactManager.class));
-    artifactLocalizerService = new ArtifactLocalizerService(cConf, artifactLocalizer,
-        new CommonNettyHttpServiceFactory(cConf, METRICS, auditLogContexts -> { },
-            new NoOpAeadCipher(), Collections.emptyMap()),
-        remoteClientFactory, new NoOpRemoteAuthenticator(), injector);
+    CommonNettyHttpServiceFactory serviceFactory = new CommonNettyHttpServiceFactory(
+        cConf, METRICS, auditLogContexts -> { }, new NoOpAeadCipher(), Collections.emptyMap());
+    if (cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED)) {
+      artifactLocalizerService = new ArtifactLocalizerService(cConf, artifactLocalizer,
+          serviceFactory, remoteClientFactory, new NoOpRemoteAuthenticator(),
+          injector.getInstance(TokenManager.class),
+          injector.getInstance(Key.get(new TypeLiteral<Codec<AccessToken>>() { })),
+          new TokenClaimsCodec(),
+          new DisabledCredentialCipherService());
+    } else {
+      artifactLocalizerService = new ArtifactLocalizerService(cConf, artifactLocalizer,
+          serviceFactory, remoteClientFactory, new NoOpRemoteAuthenticator());
+    }
     Services.startAndWait(artifactLocalizerService);
   }
 

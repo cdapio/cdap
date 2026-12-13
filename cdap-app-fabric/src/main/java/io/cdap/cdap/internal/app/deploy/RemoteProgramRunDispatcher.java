@@ -43,6 +43,7 @@ import io.cdap.cdap.common.encryption.AeadCipher;
 import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.internal.remote.RemoteTaskExecutor;
+import io.cdap.cdap.common.internal.remote.RemoteTaskExecutorFactory;
 import io.cdap.cdap.common.service.Retries;
 import io.cdap.cdap.common.service.RetryStrategies;
 import io.cdap.cdap.common.service.RetryStrategy;
@@ -98,14 +99,17 @@ public class RemoteProgramRunDispatcher implements ProgramRunDispatcher {
   private final ProgramRunnerFactory remoteProgramRunnerFactory;
   private final RemoteExecutionTwillRunnerService remoteExecutionTwillRunnerService;
 
+  /**
+   * Creates a {@link RemoteProgramRunDispatcher} backed by an injected
+   * {@link RemoteTaskExecutorFactory}.
+   */
   @Inject
   public RemoteProgramRunDispatcher(CConfiguration cConf,
-      MetricsCollectionService metricsCollectionService,
-      RemoteClientFactory remoteClientFactory, Store store,
+      Store store,
       ProgramRunnerFactory programRunnerFactory, TwillRunnerService twillRunnerService,
       @RemoteExecution ProgramRunnerFactory remoteProgramRunnerFactory,
       @RemoteExecution TwillRunnerService remoteTwillRunnerService,
-      @Named(UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION) AeadCipher userEncryptionAeadCipher) {
+      RemoteTaskExecutorFactory remoteTaskExecutorFactory) {
     this.store = store;
     this.cConf = cConf;
     this.programRunnerFactory = programRunnerFactory;
@@ -116,9 +120,8 @@ public class RemoteProgramRunDispatcher implements ProgramRunDispatcher {
     int connectTimeout = cConf.getInt(Constants.SystemWorker.HTTP_CLIENT_CONNECTION_TIMEOUT_MS);
     int readTimeout = cConf.getInt(Constants.SystemWorker.HTTP_CLIENT_READ_TIMEOUT_MS);
     HttpRequestConfig httpRequestConfig = new HttpRequestConfig(connectTimeout, readTimeout, false);
-    this.remoteTaskExecutor = new RemoteTaskExecutor(cConf, metricsCollectionService,
-        remoteClientFactory,
-        RemoteTaskExecutor.Type.SYSTEM_WORKER, httpRequestConfig, userEncryptionAeadCipher);
+    this.remoteTaskExecutor = remoteTaskExecutorFactory.create(
+        RemoteTaskExecutor.Type.SYSTEM_WORKER, httpRequestConfig);
   }
 
   @Override

@@ -37,6 +37,7 @@ import io.cdap.cdap.master.spi.twill.SecurityContext;
 import io.cdap.cdap.master.spi.twill.StatefulDisk;
 import io.cdap.cdap.master.spi.twill.StatefulTwillPreparer;
 import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.security.auth.UserIdentity;
 import java.io.File;
 import java.io.IOException;
 import java.io.Writer;
@@ -160,6 +161,8 @@ public class TaskWorkerServiceLauncher extends AbstractScheduledService {
           // required.
           cConfCopy.setBoolean(InternalRouter.CLIENT_ENABLED,
               cConf.getBoolean(TaskWorker.INTERNAL_ROUTER_ENABLED));
+          cConfCopy.set(Constants.Security.Authentication.SIDECAR_WORKER_ROLE,
+              UserIdentity.IdentifierType.TASK_WORKER.name());
 
           Path cConfPath = runDir.resolve("cConf.xml");
           try (Writer writer = Files.newBufferedWriter(cConfPath, StandardCharsets.UTF_8)) {
