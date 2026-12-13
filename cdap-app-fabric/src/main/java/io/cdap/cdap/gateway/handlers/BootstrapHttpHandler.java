@@ -20,10 +20,14 @@ package io.cdap.cdap.gateway.handlers;
 import com.google.inject.Inject;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.internal.bootstrap.BootstrapService;
+import io.cdap.cdap.proto.id.InstanceId;
+import io.cdap.cdap.proto.security.StandardPermission;
+import io.cdap.cdap.security.spi.authorization.ContextAccessEnforcer;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HttpResponder;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
+import java.util.Objects;
 import javax.ws.rs.POST;
 import javax.ws.rs.Path;
 
@@ -34,15 +38,30 @@ import javax.ws.rs.Path;
 public class BootstrapHttpHandler extends AbstractHttpHandler {
 
   private final BootstrapService bootstrapService;
+  private final ContextAccessEnforcer contextAccessEnforcer;
 
+  /**
+   * Constructs a {@link BootstrapHttpHandler}.
+   *
+   * @param bootstrapService service executing instance bootstrap steps
+   * @param contextAccessEnforcer RBAC enforcer authorizing instance bootstrap execution
+   */
   @Inject
-  BootstrapHttpHandler(BootstrapService bootstrapService) {
-    this.bootstrapService = bootstrapService;
+  BootstrapHttpHandler(BootstrapService bootstrapService,
+      ContextAccessEnforcer contextAccessEnforcer) {
+    this.bootstrapService = Objects.requireNonNull(bootstrapService, "bootstrapService");
+    this.contextAccessEnforcer = Objects.requireNonNull(contextAccessEnforcer,
+        "contextAccessEnforcer");
   }
 
+  /**
+   * Reloads and re-runs instance bootstrap steps after enforcing {@link StandardPermission#UPDATE}
+   * on {@link InstanceId#SELF}.
+   */
   @POST
   @Path("/bootstrap")
   public void bootstrap(HttpRequest request, HttpResponder responder) throws InterruptedException {
+    contextAccessEnforcer.enforce(InstanceId.SELF, StandardPermission.UPDATE);
     bootstrapService.reload();
     bootstrapService.bootstrap();
     responder.sendStatus(HttpResponseStatus.OK);

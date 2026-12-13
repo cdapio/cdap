@@ -39,6 +39,6 @@ public class MetricsHandlerModule extends PrivateModule {
     Multibinder<HttpHandler> handlerBinder = Multibinder.newSetBinder(binder(), HttpHandler.class,
         Names.named(Constants.Service.METRICS));
     handlerBinder.addBinding().to(MetricsHandler.class);
-    CommonHandlers.add(handlerBinder);
+    CommonHandlers.add(handlerBinder, Constants.Service.METRICS);
   }
 }

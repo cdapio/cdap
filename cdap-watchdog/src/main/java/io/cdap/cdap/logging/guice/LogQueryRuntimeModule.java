@@ -43,7 +43,7 @@ public class LogQueryRuntimeModule extends RuntimeModule {
         Names.named(Constants.Service.LOG_QUERY));
     handlerBinder.addBinding().to(LogHttpHandler.class);
     handlerBinder.addBinding().to(ErrorClassificationHttpHandler.class);
-    CommonHandlers.add(handlerBinder);
+    CommonHandlers.add(handlerBinder, Constants.Service.LOG_QUERY);
   }
 
   private Module getLocalModule() {

@@ -90,7 +90,7 @@ public class MessagingServerRuntimeModule extends RuntimeModule {
     handlerBinder.addBinding().to(MetadataHandler.class);
     handlerBinder.addBinding().to(StoreHandler.class);
     handlerBinder.addBinding().to(FetchHandler.class);
-    CommonHandlers.add(handlerBinder);
+    CommonHandlers.add(handlerBinder, Constants.Service.MESSAGING_SERVICE);
   }
 
   /**

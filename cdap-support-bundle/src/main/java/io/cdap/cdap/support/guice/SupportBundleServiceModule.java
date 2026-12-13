@@ -45,7 +45,7 @@ public final class SupportBundleServiceModule extends AbstractModule {
   protected void configure() {
     Multibinder<HttpHandler> handlerBinder = Multibinder.newSetBinder(
         binder(), HttpHandler.class, Names.named(Constants.SupportBundle.HANDLERS_NAME));
-    CommonHandlers.add(handlerBinder);
+    CommonHandlers.add(handlerBinder, Constants.Service.SUPPORT_BUNDLE_SERVICE);
     handlerBinder.addBinding().to(SupportBundleHttpHandler.class);
     bind(SupportBundleInternalService.class).in(Scopes.SINGLETON);
     Multibinder<SupportBundleTaskFactory> supportBundleTaskFactoryMultibinder = Multibinder.newSetBinder(

@@ -25,6 +25,7 @@ import com.google.gson.reflect.TypeToken;
 import com.google.inject.Inject;
 import io.cdap.cdap.api.schedule.Trigger;
 import io.cdap.cdap.api.workflow.WorkflowToken;
+import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.id.Id;
@@ -314,7 +315,11 @@ public class AppFabricClient {
     HttpRequest request = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, uri);
     scope = scope == null ? WorkflowToken.Scope.USER : scope;
     key = key == null ? "" : key;
-    workflowHttpHandler.getWorkflowToken(request, responder, namespaceId, appId, wflowId, runId, scope.name(), key);
+    try {
+      workflowHttpHandler.getWorkflowToken(request, responder, namespaceId, appId, wflowId, runId, scope.name(), key);
+    } catch (BadRequestException e) {
+      throw new IllegalArgumentException(e);
+    }
 
     Type workflowTokenDetailType = new TypeToken<WorkflowTokenDetail>() { }.getType();
     WorkflowTokenDetail workflowTokenDetail = responder.decodeResponseContent(workflowTokenDetailType, GSON);
@@ -332,8 +337,12 @@ public class AppFabricClient {
     HttpRequest request = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, uri);
     scope = scope == null ? WorkflowToken.Scope.USER : scope;
     key = key == null ? "" : key;
-    workflowHttpHandler.getWorkflowToken(request, responder, namespaceId, appId, wflowId, runId, nodeName,
-                                         scope.name(), key);
+    try {
+      workflowHttpHandler.getWorkflowToken(request, responder, namespaceId, appId, wflowId, runId, nodeName,
+                                           scope.name(), key);
+    } catch (BadRequestException e) {
+      throw new IllegalArgumentException(e);
+    }
 
     Type workflowTokenNodeDetailType = new TypeToken<WorkflowTokenNodeDetail>() { }.getType();
     WorkflowTokenNodeDetail workflowTokenDetail = responder.decodeResponseContent(workflowTokenNodeDetailType, GSON);
@@ -348,9 +357,13 @@ public class AppFabricClient {
                                getNamespacePath(workflowRunId.getNamespace()), workflowRunId.getApplication(),
                                workflowRunId.getProgram(), workflowRunId.getRun());
     HttpRequest request = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, uri);
-    workflowHttpHandler.getWorkflowNodeStates(request, responder, workflowRunId.getNamespace(),
-                                              workflowRunId.getApplication(), workflowRunId.getProgram(),
-                                              workflowRunId.getRun());
+    try {
+      workflowHttpHandler.getWorkflowNodeStates(request, responder, workflowRunId.getNamespace(),
+                                                workflowRunId.getApplication(), workflowRunId.getProgram(),
+                                                workflowRunId.getRun());
+    } catch (BadRequestException e) {
+      throw new IllegalArgumentException(e);
+    }
 
     Type nodeStatesType = new TypeToken<Map<String, WorkflowNodeStateDetail>>() { }.getType();
     Map<String, WorkflowNodeStateDetail> nodeStates = responder.decodeResponseContent(nodeStatesType, GSON);

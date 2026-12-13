@@ -50,7 +50,7 @@ public class RuntimeServerModule extends PrivateModule {
         Names.named(Constants.Service.RUNTIME));
     handlerBinder.addBinding().to(RuntimeHandler.class);
     handlerBinder.addBinding().to(RuntimeServiceRoutingHandler.class);
-    CommonHandlers.add(handlerBinder);
+    CommonHandlers.add(handlerBinder, Constants.Service.RUNTIME);
 
     Multibinder<EndpointAuthPolicyFragment> policyBinder =
         Multibinder.newSetBinder(binder(),

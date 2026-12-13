@@ -234,7 +234,8 @@ public class TetheringServerHandlerTest {
                     messagingService,
                     contextAccessEnforcer,
                     messagingProgramStatePublisher),
-                new TetheringHandler(cConf, tetheringStore, messagingService, profileService))
+                new TetheringHandler(cConf, tetheringStore, messagingService, profileService,
+                    contextAccessEnforcer))
             .build();
     service.start();
     config =
