@@ -34,6 +34,8 @@ import io.cdap.cdap.common.internal.remote.NoOpRemoteAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
 import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.security.spi.authenticator.RemoteAuthenticator;
 import io.cdap.common.http.HttpMethod;
@@ -89,8 +91,9 @@ public class RemoteClientAuthenticatorTest {
 
     // Setup test HTTP handler and register the service.
     testHttpHandler = new TestHttpHandler();
-    httpService = new CommonNettyHttpServiceBuilder(cConf, TEST_SERVICE, new NoOpMetricsCollectionService(), true,
-                                                    auditLogContexts -> {}, aeadCipher)
+    httpService = new CommonNettyHttpServiceBuilder(cConf, TEST_SERVICE,
+        new NoOpMetricsCollectionService(), ChannelAuthenticationMode.STRICT,
+        new ServiceEndpointAuthPolicy(), null, auditLogContexts -> {})
       .setHttpHandlers(testHttpHandler).build();
     httpService.start();
     discoveryService.register(new Discoverable(TEST_SERVICE, httpService.getBindAddress()));

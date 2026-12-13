@@ -37,21 +37,18 @@ import io.cdap.cdap.common.guice.ZkDiscoveryModule;
 import io.cdap.cdap.common.logging.LoggingContextAccessor;
 import io.cdap.cdap.common.logging.ServiceLoggingContext;
 import io.cdap.cdap.common.namespace.guice.NamespaceQueryAdminModule;
-import io.cdap.cdap.common.twill.AbstractMasterTwillRunnable;
 import io.cdap.cdap.logging.appender.LogAppenderInitializer;
 import io.cdap.cdap.logging.guice.KafkaLogAppenderModule;
 import io.cdap.cdap.messaging.guice.MessagingServerRuntimeModule;
 import io.cdap.cdap.messaging.spi.MessagingService;
 import io.cdap.cdap.metrics.guice.MetricsClientRuntimeModule;
 import io.cdap.cdap.proto.id.NamespaceId;
-import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
 import io.cdap.cdap.security.authorization.InternalAccessEnforcer;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.guice.HttpServerSecurityModule;
-import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 import java.util.List;
 import org.apache.hadoop.conf.Configuration;
@@ -61,19 +58,14 @@ import org.apache.twill.api.TwillRunnable;
 /**
  * A {@link TwillRunnable} for messaging system.
  */
-public class MessagingServiceTwillRunnable extends AbstractMasterTwillRunnable {
-
-  private Injector injector;
+public class MessagingServiceTwillRunnable extends AbstractSecureMasterTwillRunnable {
 
   MessagingServiceTwillRunnable(String name, String cConfName, String hConfName) {
     super(name, cConfName, hConfName);
   }
 
   @Override
-  protected void addServices(List<? super Service> services) {
-    if (SecurityUtil.isInternalAuthEnabled(getCConfiguration())) {
-      services.add(injector.getInstance(TokenManager.class));
-    }
+  protected void addMasterServices(Injector injector, List<? super Service> services) {
     MessagingService messagingService = injector.getInstance(MessagingService.class);
     if (messagingService instanceof Service) {
       services.add((Service) messagingService);
@@ -81,18 +73,20 @@ public class MessagingServiceTwillRunnable extends AbstractMasterTwillRunnable {
   }
 
   @Override
-  protected Injector doInit(TwillContext context) {
+  protected Injector createMasterInjector(TwillContext context) {
     CConfiguration cConf = getCConfiguration();
     cConf.set(Constants.MessagingSystem.HTTP_SERVER_BIND_ADDRESS, context.getHost().getHostName());
     cConf.setInt(Constants.MessagingSystem.CONTAINER_INSTANCE_ID, context.getInstanceId());
+    return createInjector(cConf, getConfiguration());
+  }
 
-    injector = createInjector(cConf, getConfiguration());
+  @Override
+  protected void postMasterInit(TwillContext context, Injector injector) {
     injector.getInstance(LogAppenderInitializer.class).initialize();
     LoggingContextAccessor.setLoggingContext(
         new ServiceLoggingContext(NamespaceId.SYSTEM.getNamespace(),
             Constants.Logging.COMPONENT_NAME,
             Constants.Service.MESSAGING_SERVICE));
-    return injector;
   }
 
   /**

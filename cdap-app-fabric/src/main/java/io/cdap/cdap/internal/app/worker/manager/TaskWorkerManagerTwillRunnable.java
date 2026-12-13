@@ -31,6 +31,7 @@ import com.google.inject.Scopes;
 import com.google.inject.name.Names;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.RemoteAuthenticatorModules;
@@ -55,6 +56,7 @@ import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.auth.context.SystemInternalTokenIssuer;
 import io.cdap.cdap.security.auth.verifier.DefaultTaskDelegationTokenIssuer;
+import io.cdap.cdap.security.auth.verifier.SecurityStartupValidator;
 import io.cdap.cdap.security.guice.CoreSecurityModule;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
@@ -110,6 +112,7 @@ public class TaskWorkerManagerTwillRunnable extends AbstractTwillRunnable {
     List<Module> modules = new ArrayList<>();
     modules.add(new ConfigModule(cConf, hConf));
     modules.add(new IOModule());
+    modules.add(new UserCredentialAeadEncryptionModule());
     modules.add(coreSecurityModule);
     if (coreSecurityModule.requiresZKClient()) {
       modules.add(new ZkClientModule());
@@ -209,6 +212,8 @@ public class TaskWorkerManagerTwillRunnable extends AbstractTwillRunnable {
     hConf.addResource(new File(getArgument("hConf")).toURI().toURL());
 
     Injector injector = createInjector(cConf, hConf);
+    injector.getInstance(SecurityStartupValidator.class)
+        .validateMasterServiceStartup(true, true);
 
     if (injector.getExistingBinding(Key.get(ZKClientService.class)) != null) {
       zkClientService = injector.getInstance(ZKClientService.class);

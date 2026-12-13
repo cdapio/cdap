@@ -57,6 +57,7 @@ import io.cdap.cdap.metrics.guice.MetricsClientRuntimeModule;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
+import io.cdap.cdap.security.auth.verifier.SecurityStartupValidator;
 import io.cdap.cdap.security.guice.CoreSecurityModule;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.guice.HttpServerSecurityModule;
@@ -245,6 +246,8 @@ public class ArtifactLocalizerTwillRunnable extends AbstractTwillRunnable {
     hConf.addResource(new File(getArgument("hConf")).toURI().toURL());
 
     Injector injector = createInjector(cConf, hConf);
+    injector.getInstance(SecurityStartupValidator.class)
+        .validateMasterServiceStartup(true, MasterEnvironments.getMasterEnvironment() != null);
 
     // Initialize logging context
     logAppenderInitializer = injector.getInstance(LogAppenderInitializer.class);

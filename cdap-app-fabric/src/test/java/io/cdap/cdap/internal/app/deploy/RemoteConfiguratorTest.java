@@ -40,7 +40,6 @@ import io.cdap.cdap.common.encryption.AeadCipher;
 import com.google.inject.Guice;
 import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.encryption.CredentialCipherService;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.internal.remote.DefaultRemoteTaskExecutorFactory;
@@ -54,6 +53,8 @@ import io.cdap.cdap.common.internal.remote.TaskWorkerHttpHandlerInternal;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.namespace.InMemoryNamespaceAdmin;
 import io.cdap.cdap.common.namespace.NamespaceAdmin;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
 import io.cdap.cdap.common.test.AppJarHelper;
 import io.cdap.cdap.gateway.handlers.ArtifactHttpHandlerInternal;
 import io.cdap.cdap.internal.app.ApplicationSpecificationAdapter;
@@ -129,8 +130,9 @@ public class RemoteConfiguratorTest {
     InMemoryDiscoveryService discoveryService = new InMemoryDiscoveryService();
     remoteClientFactory = new RemoteClientFactory(discoveryService,
                                                   new DefaultInternalAuthenticator(new AuthenticationTestContext()));
-    httpService = new CommonNettyHttpServiceBuilder(cConf, "test", new NoOpMetricsCollectionService(), true,
-                                                    auditLogContexts -> {}, new NoOpAeadCipher())
+    httpService = new CommonNettyHttpServiceBuilder(cConf, "test",
+        new NoOpMetricsCollectionService(), ChannelAuthenticationMode.STRICT,
+        new ServiceEndpointAuthPolicy(), null, auditLogContexts -> {})
       .setHttpHandlers(
           new TaskWorkerHttpHandlerInternal(cConf, discoveryService, discoveryService, className -> { },
                                           new NoOpMetricsCollectionService(),

@@ -635,7 +635,6 @@ public final class Constants {
     public static final String WORKER_THREADS = "system.worker.worker.threads";
     public static final String REQUEST_LIMIT = "system.worker.request.limit";
     public static final String METRIC_PREFIX = "task.worker.";
-    public static final String MESSAGING_TOPICS = "system.worker.messaging.topics";
     public static final String TASK_MESSAGING_TOPICS = "system.worker.task.messaging.topics";
     public static final String PREVIEW_MESSAGING_TOPICS = "system.worker.preview.messaging.topics";
   }
@@ -1567,8 +1566,6 @@ public final class Constants {
     public static final String MONITOR_TYPE_PREFIX = "app.program.runtime.monitor.type.";
     public static final String MONITOR_URL_AUTHENTICATOR_NAME_PREFIX =
         "app.program.runtime.monitor.url.authenticator.name.";
-    public static final String MONITOR_AUDIT_LOG_ENABLED = "app.program.runtime.monitor.audit.log.enabled";
-    public static final String MONITOR_AUDIT_LOGGER_NAME = "http-access";
     public static final String RUNTIME_TOKEN_ENABLED = "app.program.runtime.token.enabled";
     public static final String RUNTIME_TOKEN_VALIDATION_ENABLED =
         "app.program.runtime.token.validation.enabled";
@@ -1756,13 +1753,6 @@ public final class Constants {
     public static final String INTERNAL_AUTH_ENABLED = "security.internal.auth.enabled";
 
     /**
-     * This is a backwards compatibility measure which disables the usage of the
-     * RuntimeIdentityHandler.
-     */
-    public static final String RUNTIME_IDENTITY_COMPATIBILITY_ENABLED =
-        "security.runtime.identity.compatibility.enabled";
-
-    /**
      * App Fabric.
      */
     @SuppressWarnings("checkstyle:AbbreviationAsWordInName")
@@ -1869,7 +1859,7 @@ public final class Constants {
       public static final String SPARK_RUNTIME_TOKEN = "security.authentication.spark.runtime.token";
       /**
        * Guice {@code @Named} binding key for the master-service {@code SYSTEM}
-       * {@code InternalAuthenticator}. Bound strictly in master/control-plane injectors.
+       * {@code InternalAuthenticator}. Bound strictly in system/master service injectors.
        */
       public static final String SYSTEM_INTERNAL_AUTHENTICATOR = "system";
       /**
@@ -2147,24 +2137,6 @@ public final class Constants {
        */
       public static final String DATA_STORAGE_ENCRYPTION_PROPERTIES_PREFIX =
           "security.encryption.data.storage.encryption.properties.";
-
-      /**
-       * Associated Data for user credential encryption.
-       */
-      public static final String USER_CREDENTIAL_ENCRYPTION_ASSOCIATED_DATA
-          = "UserCredentialEncryptionAD";
-
-      /**
-       * Associated data for task worker credential encryption.
-       */
-      public static final String TASK_WORKER_ENCRYPTION_ASSOCIATED_DATA
-          = "TaskWorkerEncryptionAD";
-
-      /**
-       * Associated data for preview runner credential encryption.
-       */
-      public static final String PREVIEW_RUNNER_ENCRYPTION_ASSOCIATED_DATA
-          = "PreviewRunnerEncryptionAD";
     }
 
     /**

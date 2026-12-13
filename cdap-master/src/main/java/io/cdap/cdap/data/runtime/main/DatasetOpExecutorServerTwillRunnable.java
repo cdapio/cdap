@@ -38,7 +38,6 @@ import io.cdap.cdap.common.guice.ZkDiscoveryModule;
 import io.cdap.cdap.common.logging.LoggingContextAccessor;
 import io.cdap.cdap.common.logging.ServiceLoggingContext;
 import io.cdap.cdap.common.namespace.guice.NamespaceQueryAdminModule;
-import io.cdap.cdap.common.twill.AbstractMasterTwillRunnable;
 import io.cdap.cdap.data.runtime.DataFabricModules;
 import io.cdap.cdap.data.runtime.DataSetServiceModules;
 import io.cdap.cdap.data.runtime.DataSetsModules;
@@ -58,7 +57,6 @@ import io.cdap.cdap.metadata.MetadataServiceModule;
 import io.cdap.cdap.metadata.MetadataSubscriberService;
 import io.cdap.cdap.metrics.guice.MetricsClientRuntimeModule;
 import io.cdap.cdap.proto.id.NamespaceId;
-import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.authorization.RemotePermissionManager;
@@ -68,7 +66,6 @@ import io.cdap.cdap.security.guice.SecureStoreClientModule;
 import io.cdap.cdap.security.impersonation.DefaultOwnerAdmin;
 import io.cdap.cdap.security.impersonation.OwnerAdmin;
 import io.cdap.cdap.security.impersonation.RemoteUGIProvider;
-import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.cdap.security.impersonation.UGIProvider;
 import io.cdap.cdap.security.spi.authorization.PermissionManager;
 import java.util.List;
@@ -78,16 +75,14 @@ import org.apache.twill.api.TwillContext;
 /**
  * Executes user code on behalf of a particular user inside a YARN container, for security.
  */
-public class DatasetOpExecutorServerTwillRunnable extends AbstractMasterTwillRunnable {
-
-  private Injector injector;
+public class DatasetOpExecutorServerTwillRunnable extends AbstractSecureMasterTwillRunnable {
 
   public DatasetOpExecutorServerTwillRunnable(String name, String cConfName, String hConfName) {
     super(name, cConfName, hConfName);
   }
 
   @Override
-  protected Injector doInit(TwillContext context) {
+  protected Injector createMasterInjector(TwillContext context) {
     CConfiguration cConf = getCConfiguration();
     Configuration hConf = getConfiguration();
 
@@ -97,14 +92,16 @@ public class DatasetOpExecutorServerTwillRunnable extends AbstractMasterTwillRun
 
     String txClientId = String.format("cdap.service.%s.%d", Constants.Service.DATASET_EXECUTOR,
         context.getInstanceId());
-    injector = createInjector(cConf, hConf, txClientId);
+    return createInjector(cConf, hConf, txClientId);
+  }
 
+  @Override
+  protected void postMasterInit(TwillContext context, Injector injector) {
     injector.getInstance(LogAppenderInitializer.class).initialize();
     LoggingContextAccessor.setLoggingContext(
         new ServiceLoggingContext(NamespaceId.SYSTEM.getNamespace(),
             Constants.Logging.COMPONENT_NAME,
             Constants.Service.DATASET_EXECUTOR));
-    return injector;
   }
 
   @VisibleForTesting
@@ -149,10 +146,7 @@ public class DatasetOpExecutorServerTwillRunnable extends AbstractMasterTwillRun
   }
 
   @Override
-  protected void addServices(List<? super Service> services) {
-    if (SecurityUtil.isInternalAuthEnabled(getCConfiguration())) {
-      services.add(injector.getInstance(TokenManager.class));
-    }
+  protected void addMasterServices(Injector injector, List<? super Service> services) {
     services.add(injector.getInstance(DatasetOpExecutorService.class));
     services.add(injector.getInstance(MetadataService.class));
     services.add(injector.getInstance(MetadataSubscriberService.class));

@@ -72,7 +72,6 @@ public class RuntimeServer extends AbstractIdleService {
     ServiceEndpointAuthPolicy endpointAuthPolicy = new ServiceEndpointAuthPolicy(policyFragments);
     NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(
             Constants.Service.RUNTIME, ChannelAuthenticationMode.STRICT, endpointAuthPolicy)
-        .setResolvedHandlerAuthEnabled(cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED))
         .setHttpHandlers(handlers)
         .setExceptionHandler(new RuntimeHttpExceptionHandler())
         .setChannelPipelineModifier(new ChannelPipelineModifier() {
