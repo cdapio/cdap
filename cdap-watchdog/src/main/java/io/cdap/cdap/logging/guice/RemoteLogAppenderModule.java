@@ -1,5 +1,5 @@
 /*
- * Copyright © 2019 Cask Data, Inc.
+ * Copyright © 2019-2026 Cask Data, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you may not
  * use this file except in compliance with the License. You may obtain a copy of
@@ -17,9 +17,9 @@
 package io.cdap.cdap.logging.guice;
 
 import com.google.inject.AbstractModule;
-import com.google.inject.Provides;
+import com.google.inject.Inject;
+import com.google.inject.Provider;
 import com.google.inject.Scopes;
-import com.google.inject.Singleton;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.logging.appender.CompositeLogAppender;
@@ -40,18 +40,37 @@ public class RemoteLogAppenderModule extends AbstractModule {
   protected void configure() {
     bind(RemoteLogAppender.class).in(Scopes.SINGLETON);
     bind(ExtensionLogAppender.class).in(Scopes.SINGLETON);
+    bind(LogAppender.class).toProvider(CompositeLogAppenderProvider.class).in(Scopes.SINGLETON);
   }
 
-  @Provides
-  @Singleton
-  @SuppressWarnings("unused")
-  protected LogAppender provideCompositeLogAppender(RemoteLogAppender remoteLogAppender,
-      ExtensionLogAppender extensionLogAppender, CConfiguration cConf) {
-    if (!cConf.getBoolean(Constants.Logging.LOG_PUBLISHER_ENABLED)) {
-      return remoteLogAppender;
+  /**
+   * Provides {@link CompositeLogAppender} when the log publisher extension is enabled; otherwise
+   * returns {@link RemoteLogAppender} alone without eagerly instantiating
+   * {@link ExtensionLogAppender}.
+   */
+  private static final class CompositeLogAppenderProvider implements Provider<LogAppender> {
+
+    private final RemoteLogAppender remoteLogAppender;
+    private final Provider<ExtensionLogAppender> extensionLogAppenderProvider;
+    private final CConfiguration cConf;
+
+    @Inject
+    CompositeLogAppenderProvider(RemoteLogAppender remoteLogAppender,
+        Provider<ExtensionLogAppender> extensionLogAppenderProvider, CConfiguration cConf) {
+      this.remoteLogAppender = remoteLogAppender;
+      this.extensionLogAppenderProvider = extensionLogAppenderProvider;
+      this.cConf = cConf;
     }
 
-    List<LogAppender> appenders = Arrays.asList(remoteLogAppender, extensionLogAppender);
-    return new CompositeLogAppender(appenders);
+    @Override
+    public LogAppender get() {
+      if (!cConf.getBoolean(Constants.Logging.LOG_PUBLISHER_ENABLED)) {
+        return remoteLogAppender;
+      }
+
+      List<LogAppender> appenders = Arrays.asList(
+          remoteLogAppender, extensionLogAppenderProvider.get());
+      return new CompositeLogAppender(appenders);
+    }
   }
 }

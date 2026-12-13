@@ -23,10 +23,12 @@ import io.cdap.cdap.common.utils.ProjectInfo;
 import io.cdap.cdap.runtime.spi.provisioner.ProvisionerSystemContext;
 import java.util.Collections;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 
 /**
  * Context for initializing a provisioner.
@@ -39,9 +41,24 @@ public class DefaultSystemProvisionerContext implements ProvisionerSystemContext
   private final String cdapVersion;
   private final Map<String, Lock> locks;
   private final long confReloadInterval;
+  private final Supplier<Map<String, String>> tokenAuthHeadersSupplier;
   private long lastConfReloadTime;
 
   DefaultSystemProvisionerContext(CConfiguration cConf, String provisionerName) {
+    this(cConf, provisionerName, Collections::emptyMap);
+  }
+
+  /**
+   * Constructs a {@link DefaultSystemProvisionerContext} with a remote token-endpoint
+   * authentication header supplier.
+   *
+   * @param cConf cluster configuration
+   * @param provisionerName provisioner name
+   * @param tokenAuthHeadersSupplier supplier of HTTP authentication headers for remote
+   *     token-endpoint calls
+   */
+  DefaultSystemProvisionerContext(CConfiguration cConf, String provisionerName,
+      Supplier<Map<String, String>> tokenAuthHeadersSupplier) {
     this.prefix = String.format("%s%s.", Constants.Provisioner.SYSTEM_PROPERTY_PREFIX,
         provisionerName);
     this.cConf = CConfiguration.copy(cConf);
@@ -49,6 +66,8 @@ public class DefaultSystemProvisionerContext implements ProvisionerSystemContext
     this.cdapVersion = ProjectInfo.getVersion().toString();
     this.locks = new ConcurrentHashMap<>();
     this.confReloadInterval = cConf.getLong(Constants.Provisioner.RELOAD_INTERVAL);
+    this.tokenAuthHeadersSupplier = Objects.requireNonNull(
+        tokenAuthHeadersSupplier, "tokenAuthHeadersSupplier");
     this.lastConfReloadTime = 0;
 
     reloadProperties();
@@ -77,5 +96,10 @@ public class DefaultSystemProvisionerContext implements ProvisionerSystemContext
   @Override
   public Lock getLock(String name) {
     return locks.computeIfAbsent(name, n -> new ReentrantLock());
+  }
+
+  @Override
+  public Map<String, String> getTokenEndpointAuthHeaders() {
+    return tokenAuthHeadersSupplier.get();
   }
 }

@@ -97,7 +97,7 @@ public class DataprocProvisioner extends AbstractDataprocProvisioner {
   @Override
   public void validateProperties(Map<String, String> properties) {
     validateNoSystemOnlyProperties(properties);
-    DataprocConf conf = DataprocConf.create(properties);
+    DataprocConf conf = createDataprocConf(properties);
     boolean privateInstance = Boolean.parseBoolean(
         getSystemContext().getProperties().get(PRIVATE_INSTANCE));
 
@@ -158,7 +158,7 @@ public class DataprocProvisioner extends AbstractDataprocProvisioner {
 
   @Override
   public Optional<String> getTotalProcessingCpusLabel(Map<String, String> properties) {
-    DataprocConf conf = DataprocConf.create(removeSystemOnlyProperties(properties));
+    DataprocConf conf = createDataprocConf(removeSystemOnlyProperties(properties));
     StringBuilder label = new StringBuilder();
 
     if (conf.isPredefinedAutoScaleEnabled()) {
@@ -177,7 +177,7 @@ public class DataprocProvisioner extends AbstractDataprocProvisioner {
   @Override
   public Cluster createCluster(ProvisionerContext context) throws Exception {
     rejectSshMonitorType(context);
-    DataprocConf conf = DataprocConf.create(createContextProperties(context));
+    DataprocConf conf = createDataprocConf(createContextProperties(context));
     if (!isAutoscalingFieldsValid(conf, createContextProperties(context))) {
       LOG.warn("The configs : {}, {}, {} will not be considered when {} is enabled ",
           DataprocConf.WORKER_NUM_NODES,
@@ -462,7 +462,7 @@ public class DataprocProvisioner extends AbstractDataprocProvisioner {
   @Override
   public ClusterStatus getClusterStatus(ProvisionerContext context, Cluster cluster)
       throws Exception {
-    DataprocConf conf = DataprocConf.create(createContextProperties(context));
+    DataprocConf conf = createDataprocConf(createContextProperties(context));
     String clusterName = cluster.getName();
 
     ClusterStatus previousStatus = cluster.getStatus();
@@ -588,7 +588,7 @@ public class DataprocProvisioner extends AbstractDataprocProvisioner {
 
   @Override
   public String getClusterFailureMsg(ProvisionerContext context, Cluster cluster) throws Exception {
-    DataprocConf conf = DataprocConf.create(createContextProperties(context));
+    DataprocConf conf = createDataprocConf(createContextProperties(context));
     String clusterName = cluster.getName();
 
     try (DataprocClient client = clientFactory.create(conf, context.getErrorCategory())) {
@@ -598,7 +598,7 @@ public class DataprocProvisioner extends AbstractDataprocProvisioner {
 
   @Override
   public Cluster getClusterDetail(ProvisionerContext context, Cluster cluster) throws Exception {
-    DataprocConf conf = DataprocConf.create(createContextProperties(context));
+    DataprocConf conf = createDataprocConf(createContextProperties(context));
     String clusterName = cluster.getName();
     try (DataprocClient client = clientFactory.create(conf, context.getErrorCategory())) {
       Optional<Cluster> existing = client.getCluster(clusterName);
@@ -646,7 +646,7 @@ public class DataprocProvisioner extends AbstractDataprocProvisioner {
 
   @Override
   protected String getClusterName(ProvisionerContext context) throws Exception {
-    DataprocConf conf = DataprocConf.create(createContextProperties(context));
+    DataprocConf conf = createDataprocConf(createContextProperties(context));
     String clusterKey = getRunKey(context);
     if (isReuseSupported(conf)) {
       try (DataprocClient client = clientFactory.create(conf, context.getErrorCategory())) {
@@ -664,7 +664,7 @@ public class DataprocProvisioner extends AbstractDataprocProvisioner {
 
   @Override
   public PollingStrategy getPollingStrategy(ProvisionerContext context, Cluster cluster) {
-    DataprocConf conf = DataprocConf.create(createContextProperties(context));
+    DataprocConf conf = createDataprocConf(createContextProperties(context));
     PollingStrategy strategy = PollingStrategies.fixedInterval(conf.getPollInterval(),
         TimeUnit.SECONDS);
     switch (cluster.getStatus()) {
