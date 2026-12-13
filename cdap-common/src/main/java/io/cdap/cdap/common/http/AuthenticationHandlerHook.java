@@ -42,7 +42,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Stage 2 non-removable {@link AbstractHandlerHook} executing inside {@code netty-http}'s
+ * Non-removable {@link AbstractHandlerHook} executing inside {@code netty-http}'s
  * {@code RequestRouter} (wrapped by {@link WorkerRoutingChannelHandler} on the worker executor
  * group) on the resolved {@link HandlerInfo} before {@code HttpObjectAggregator} or
  * {@code HttpServerExpectContinueHandler} is attached.
@@ -56,6 +56,7 @@ import org.slf4j.LoggerFactory;
 public final class AuthenticationHandlerHook extends AbstractHandlerHook {
 
   private static final Logger LOG = LoggerFactory.getLogger(AuthenticationHandlerHook.class);
+  private static final String BAD_REQUEST_BODY = "Bad Request";
   private static final String UNAUTHORIZED_BODY = "Unauthorized";
   private static final String FORBIDDEN_BODY = "Forbidden";
   private static final String INTERNAL_ERROR_BODY = "Internal Server Error";
@@ -84,11 +85,17 @@ public final class AuthenticationHandlerHook extends AbstractHandlerHook {
     }
 
     String canonicalPath = targetValidator.extractCanonicalPath(request.uri());
-    String normalizedPath = canonicalPath != null ? canonicalPath : "/";
+    String extractedRawPath = targetValidator.extractRawPath(request.uri());
+    if (canonicalPath == null || extractedRawPath == null) {
+      markRejected(channel);
+      sendGenericError(responder, HttpResponseStatus.BAD_REQUEST, BAD_REQUEST_BODY);
+      return false;
+    }
     HandlerKey handlerKey = new HandlerKey(handlerInfo.getHandlerName(),
         handlerInfo.getMethodName(), request.method().name());
 
-    AuthenticationRequest authRequest = buildAuthenticationRequest(request, normalizedPath, channel);
+    AuthenticationRequest authRequest = buildAuthenticationRequest(request, extractedRawPath,
+        canonicalPath, channel);
     try {
       VerifiedCaller verifiedCaller = requestAuthenticator.authenticate(authRequest, handlerKey);
       channel.attr(ChannelAuthAttributes.VERIFIED_CALLER).set(verifiedCaller);
@@ -113,7 +120,7 @@ public final class AuthenticationHandlerHook extends AbstractHandlerHook {
   /**
    * Builds an immutable {@link AuthenticationRequest} snapshot from the Netty request and channel.
    */
-  private AuthenticationRequest buildAuthenticationRequest(HttpRequest request,
+  private AuthenticationRequest buildAuthenticationRequest(HttpRequest request, String rawPath,
       String normalizedPath, Channel channel) {
     HttpHeaders nettyHeaders = request.headers();
     Map<String, List<String>> headerMap = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
@@ -121,6 +128,7 @@ public final class AuthenticationHandlerHook extends AbstractHandlerHook {
       headerMap.computeIfAbsent(entry.getKey(), k -> new ArrayList<>()).add(entry.getValue());
     }
     return new AuthenticationRequest.Builder(request.method().name(), request.uri(), normalizedPath)
+        .setRawPath(rawPath)
         .setUserId(nettyHeaders.get(Constants.Security.Headers.USER_ID))
         .setRuntimeTokenHeader(nettyHeaders.get(Constants.Security.Headers.RUNTIME_TOKEN))
         .setUserIp(nettyHeaders.get(Constants.Security.Headers.USER_IP))

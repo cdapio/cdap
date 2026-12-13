@@ -40,6 +40,7 @@ public final class AuthenticationRequest {
 
   private final String httpMethod;
   private final String rawUri;
+  private final String rawPath;
   private final String normalizedPath;
   @Nullable
   private final String userId;
@@ -58,6 +59,7 @@ public final class AuthenticationRequest {
         .toUpperCase(Locale.ROOT);
     this.rawUri = Objects.requireNonNull(builder.rawUri, "rawUri");
     this.normalizedPath = Objects.requireNonNull(builder.normalizedPath, "normalizedPath");
+    this.rawPath = builder.rawPath != null ? builder.rawPath : this.normalizedPath;
     this.remoteAddress = builder.remoteAddress;
     Map<String, List<String>> merged = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
     for (Map.Entry<String, List<String>> entry : builder.headers.entrySet()) {
@@ -96,6 +98,16 @@ public final class AuthenticationRequest {
    */
   public String getRawUri() {
     return rawUri;
+  }
+
+  /**
+   * Returns the validated undecoded request path (without query string and without decoding
+   * {@code %2F} into {@code '/'}), matching {@code netty-http} segment routing.
+   *
+   * @return raw path
+   */
+  public String getRawPath() {
+    return rawPath;
   }
 
   /**
@@ -231,6 +243,8 @@ public final class AuthenticationRequest {
     private final String rawUri;
     private final String normalizedPath;
     @Nullable
+    private String rawPath;
+    @Nullable
     private String userId;
     @Nullable
     private String runtimeTokenHeader;
@@ -253,6 +267,18 @@ public final class AuthenticationRequest {
       this.httpMethod = httpMethod;
       this.rawUri = rawUri;
       this.normalizedPath = normalizedPath;
+    }
+
+    /**
+     * Sets the validated undecoded request path (preserving percent-encoded segments such as
+     * {@code %2F} without splitting them into extra path segments).
+     *
+     * @param rawPath validated undecoded path
+     * @return this builder
+     */
+    public Builder setRawPath(String rawPath) {
+      this.rawPath = Objects.requireNonNull(rawPath, "rawPath");
+      return this;
     }
 
     /**

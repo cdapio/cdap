@@ -1,5 +1,5 @@
 /*
- * Copyright © 2021 Cask Data, Inc.
+ * Copyright © 2021-2026 Cask Data, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you may not
  * use this file except in compliance with the License. You may obtain a copy of
@@ -19,6 +19,7 @@ package io.cdap.cdap.security.authorization;
 import com.google.inject.Inject;
 import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.common.conf.CConfiguration;
+import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.proto.element.EntityType;
 import io.cdap.cdap.proto.id.EntityId;
@@ -29,16 +30,19 @@ import io.cdap.cdap.security.auth.AccessToken;
 import io.cdap.cdap.security.auth.InvalidTokenException;
 import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.UserIdentity;
+import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import java.io.IOException;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.Objects;
 import java.util.Set;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
+/**
+ * {@link AbstractAccessEnforcer} validating internal {@code SYSTEM} principals by verifying their
+ * HMAC-signed {@link UserIdentity.IdentifierType#INTERNAL} access token and exact principal-name
+ * binding.
+ */
 public class InternalAccessEnforcer extends AbstractAccessEnforcer {
-
-  private static final Logger LOG = LoggerFactory.getLogger(InternalAccessEnforcer.class);
 
   private final TokenManager tokenManager;
   private final Codec<AccessToken> accessTokenCodec;
@@ -47,8 +51,8 @@ public class InternalAccessEnforcer extends AbstractAccessEnforcer {
   InternalAccessEnforcer(CConfiguration cConf, TokenManager tokenManager,
       Codec<AccessToken> accessTokenCodec) {
     super(cConf);
-    this.tokenManager = tokenManager;
-    this.accessTokenCodec = accessTokenCodec;
+    this.tokenManager = Objects.requireNonNull(tokenManager, "tokenManager");
+    this.accessTokenCodec = Objects.requireNonNull(accessTokenCodec, "accessTokenCodec");
   }
 
   @Override
@@ -74,38 +78,50 @@ public class InternalAccessEnforcer extends AbstractAccessEnforcer {
     }
   }
 
+  /**
+   * Validates that {@code credential} is a signed {@link UserIdentity.IdentifierType#INTERNAL}
+   * token whose username matches {@code principalName} and is not the reserved {@code "runtime"}
+   * identity.
+   */
   private void validateAccessTokenAndIdentity(String principalName, Credential credential)
       throws AccessException {
-    if (credential == null) {
-      throw new IllegalStateException("Attempted to internally enforce access on null credential");
+    if (principalName == null || principalName.isEmpty()) {
+      throw new UnauthorizedException("Internal enforcement principal name is missing");
     }
-    if (!credential.getType().equals(Credential.CredentialType.INTERNAL)) {
-      throw new IllegalStateException(
-          "Attempted to internally enforce access on non-internal credential type");
+    if (credential == null || credential.getValue() == null || credential.getValue().isEmpty()) {
+      throw new UnauthorizedException(
+          String.format("Missing internal credential for principal '%s'", principalName));
+    }
+    if (!Credential.CredentialType.INTERNAL.equals(credential.getType())) {
+      throw new UnauthorizedException(String.format(
+          "Attempted to internally enforce access on non-internal credential type '%s'",
+          credential.getType()));
     }
     AccessToken accessToken;
     try {
       accessToken = accessTokenCodec.decode(Base64.getDecoder().decode(credential.getValue()));
-    } catch (IOException e) {
-      throw new AccessException("Failed to deserialize access token", e);
-    }
-    try {
       tokenManager.validateSecret(accessToken);
-    } catch (InvalidTokenException e) {
-      throw new AccessException("Failed to validate access token", e);
+    } catch (IllegalArgumentException | IOException | InvalidTokenException e) {
+      throw new UnauthorizedException(String.format(
+          "Internal access token validation failed for principal '%s': %s",
+          principalName, e.getMessage()), e);
     }
+
     UserIdentity userIdentity = accessToken.getIdentifier();
-    if (!userIdentity.getUsername().equals(principalName)) {
-      LOG.debug(
-          String.format("Internal access token username differs from principal name; got token "
-                  + "name '%s', expected principal name '%s'",
-              userIdentity.getUsername(), principalName));
+    if (userIdentity == null
+        || userIdentity.getIdentifierType() != UserIdentity.IdentifierType.INTERNAL) {
+      throw new UnauthorizedException(String.format(
+          "Invalid internal access token type for principal '%s'; got '%s', want '%s'",
+          principalName,
+          userIdentity == null ? null : userIdentity.getIdentifierType(),
+          UserIdentity.IdentifierType.INTERNAL));
     }
-    if (userIdentity.getIdentifierType() == null || !userIdentity.getIdentifierType()
-        .equals(UserIdentity.IdentifierType.INTERNAL)) {
-      throw new AccessException(
-          String.format("Invalid internal access token type; got '%s', want '%s'",
-              userIdentity.getIdentifierType(), UserIdentity.IdentifierType.INTERNAL));
+    if (Constants.Security.Authentication.RUNTIME_IDENTITY.equals(userIdentity.getUsername())) {
+      throw new UnauthorizedException("Legacy runtime token cannot act as SYSTEM");
+    }
+    if (!principalName.equals(userIdentity.getUsername())) {
+      throw new UnauthorizedException(String.format(
+          "Internal access token username does not match principal '%s'", principalName));
     }
   }
 }

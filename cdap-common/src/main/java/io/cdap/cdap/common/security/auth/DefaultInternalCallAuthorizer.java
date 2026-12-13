@@ -24,6 +24,7 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.security.spi.authentication.UnauthenticatedException;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import java.util.Collections;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import javax.annotation.Nullable;
@@ -41,7 +42,7 @@ public final class DefaultInternalCallAuthorizer implements InternalCallAuthoriz
   private final boolean enforcementEnabled;
   private final CallerIdentityAccessor callerIdentityAccessor;
   @Nullable
-  private MetricsCollectionService metricsCollectionService;
+  private volatile MetricsCollectionService metricsCollectionService;
 
   /**
    * Creates a strict {@link InternalCallAuthorizer} driven by {@link CConfiguration}.
@@ -52,8 +53,7 @@ public final class DefaultInternalCallAuthorizer implements InternalCallAuthoriz
   @Inject
   DefaultInternalCallAuthorizer(CConfiguration cConf,
       CallerIdentityAccessor callerIdentityAccessor) {
-    this(cConf.getBoolean(Constants.Security.ENABLED)
-            && cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED),
+    this(cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED),
         callerIdentityAccessor, null);
   }
 
@@ -103,7 +103,8 @@ public final class DefaultInternalCallAuthorizer implements InternalCallAuthoriz
     }
 
     if (!allowedTiers.contains(caller.getTrustTier())) {
-      recordRejection("disallowed_tier_" + caller.getTrustTier().name().toLowerCase());
+      recordRejection(
+          "disallowed_tier_" + caller.getTrustTier().name().toLowerCase(Locale.ROOT));
       throw new UnauthorizedException(String.format(
           "Rejected caller tier %s (allowed: %s)", caller.getTrustTier(), allowedTiers));
     }
@@ -114,8 +115,9 @@ public final class DefaultInternalCallAuthorizer implements InternalCallAuthoriz
    * Records an internal authorization rejection metric.
    */
   private void recordRejection(String reason) {
-    if (metricsCollectionService != null) {
-      metricsCollectionService.getContext(Collections.singletonMap(
+    MetricsCollectionService metrics = this.metricsCollectionService;
+    if (metrics != null) {
+      metrics.getContext(Collections.singletonMap(
               Constants.Metrics.Authorization.AUTH_REJECT_REASON_TAG, reason))
           .increment(Constants.Metrics.Authorization.AUTH_REJECTED, 1L);
     }

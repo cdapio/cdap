@@ -30,7 +30,7 @@ public interface InternalSystemContextRunner {
    * @param <E> checked exception type
    */
   @FunctionalInterface
-  interface ScopedAction<T, E extends Exception> {
+  interface ScopedAction<T, E extends Throwable> {
 
     /**
      * Runs the scoped internal action.
@@ -53,5 +53,5 @@ public interface InternalSystemContextRunner {
    * @return result of {@code action}
    * @throws E if {@code action} throws
    */
-  <T, E extends Exception> T runAsSystem(ScopedAction<T, E> action) throws E;
+  <T, E extends Throwable> T runAsSystem(ScopedAction<T, E> action) throws E;
 }

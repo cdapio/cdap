@@ -44,9 +44,9 @@ import java.util.Objects;
 public final class AeadCredentialCipherService implements CredentialCipherService {
 
   private static final String NOOP_CIPHER_NAME = "NONE";
-  private static final String WORKER_ENVELOPE_PREFIX = "w1:";
-  private static final String LAYER1_AD_PREFIX = "v1|user-cred|";
-  private static final String LAYER2_AD_PREFIX = "v1|worker-wrap|";
+  private static final String USER_CREDENTIAL_AD_PREFIX = "v1|user-cred|";
+  private static final String WORKER_ENVELOPE_AD_PREFIX = "v1|worker-wrap|";
+  private static final int EXTERNAL_PAYLOAD_VERSION = 1;
   private static final int WORKER_PAYLOAD_VERSION = 1;
   private static final String SELF_TEST_PLAINTEXT = "cdap-credential-cipher-self-test";
   private static final String SELF_TEST_AD_VALID = "v1|self-test|valid";
@@ -119,15 +119,24 @@ public final class AeadCredentialCipherService implements CredentialCipherServic
   }
 
   @Override
-  public Credential wrapExternalCredential(String userId, String rawToken) throws CipherException {
+  public Credential wrapExternalCredential(String userId, String rawToken, long ttlMs)
+      throws CipherException {
     requireEncryptionEnabled();
     validateUserId(userId);
     Objects.requireNonNull(rawToken, "rawToken");
     if (rawToken.isEmpty()) {
       throw new CipherOperationException("External credential token must not be empty");
     }
-    byte[] associatedData = buildLayer1AssociatedData(userId);
-    String encoded = cipher.encryptToBase64(rawToken, associatedData);
+    if (ttlMs <= 0L) {
+      throw new CipherOperationException("External credential TTL must be positive");
+    }
+    long now = clock.millis();
+    long expiryEpochMs = (Long.MAX_VALUE - now < ttlMs) ? Long.MAX_VALUE : now + ttlMs;
+    ExternalCredentialPayload payload = new ExternalCredentialPayload(
+        EXTERNAL_PAYLOAD_VERSION, rawToken, expiryEpochMs);
+    byte[] plainBytes = GSON.toJson(payload).getBytes(StandardCharsets.UTF_8);
+    byte[] associatedData = buildUserCredentialAssociatedData(userId);
+    String encoded = cipher.encryptToBase64(plainBytes, associatedData);
     return new Credential(encoded, Credential.CredentialType.EXTERNAL_ENCRYPTED);
   }
 
@@ -142,13 +151,22 @@ public final class AeadCredentialCipherService implements CredentialCipherServic
     }
     String value = encrypted.getValue();
     if (value == null || value.isEmpty() || isWorkerWrappedValue(value)) {
-      throw new CipherOperationException("Invalid Layer-1 encrypted credential format");
+      throw new CipherOperationException("Invalid encrypted external credential format");
     }
     byte[] cipherBytes = decodeBase64Strict(value);
-    byte[] associatedData = buildLayer1AssociatedData(userId);
+    byte[] associatedData = buildUserCredentialAssociatedData(userId);
     byte[] plainBytes = cipher.decrypt(cipherBytes, associatedData);
-    return new Credential(new String(plainBytes, StandardCharsets.UTF_8),
-        Credential.CredentialType.EXTERNAL);
+    ExternalCredentialPayload payload;
+    try {
+      payload = GSON.fromJson(new String(plainBytes, StandardCharsets.UTF_8),
+          ExternalCredentialPayload.class);
+    } catch (JsonParseException e) {
+      throw new CipherOperationException("Malformed encrypted external credential payload", e);
+    }
+    if (payload == null || !payload.isValid(clock)) {
+      throw new CipherOperationException("Invalid or expired encrypted external credential");
+    }
+    return new Credential(payload.token, Credential.CredentialType.EXTERNAL);
   }
 
   @Override
@@ -165,13 +183,22 @@ public final class AeadCredentialCipherService implements CredentialCipherServic
     }
     if (inner.getType() == Credential.CredentialType.EXTERNAL_BEARER) {
       throw new CipherOperationException(
-          "Raw EXTERNAL_BEARER credentials must be Layer-1 encrypted before worker wrapping");
+          "Raw EXTERNAL_BEARER credentials must be user-bound encrypted before worker wrapping");
     }
     if (isWorkerWrappedValue(innerValue)) {
       throw new CipherOperationException("Cannot double-wrap an already worker-wrapped credential");
     }
-    if (context.getExpiryEpochMs() <= clock.millis()) {
+    long now = clock.millis();
+    if (context.getExpiryEpochMs() <= now) {
       throw new CipherOperationException("Worker envelope expiry must be in the future");
+    }
+
+    // Verify and re-wrap EXTERNAL_ENCRYPTED inner credentials with the worker envelope's expiry
+    // so long tasks/previews do not expire mid-run and both envelopes expire together.
+    if (inner.getType() == Credential.CredentialType.EXTERNAL_ENCRYPTED) {
+      Credential decryptedInner = unwrapExternalCredential(userId, inner);
+      long innerTtlMs = Math.max(1L, context.getExpiryEpochMs() - now);
+      innerValue = wrapExternalCredential(userId, decryptedInner.getValue(), innerTtlMs).getValue();
     }
 
     WorkerEnvelopePayload payload = new WorkerEnvelopePayload(
@@ -182,9 +209,9 @@ public final class AeadCredentialCipherService implements CredentialCipherServic
         context.getNamespace(),
         context.getTaskId());
     byte[] plainBytes = GSON.toJson(payload).getBytes(StandardCharsets.UTF_8);
-    byte[] associatedData = buildLayer2AssociatedData(scope, userId);
+    byte[] associatedData = buildWorkerEnvelopeAssociatedData(scope, userId);
     String encodedCiphertext = cipher.encryptToBase64(plainBytes, associatedData);
-    String wireValue = WORKER_ENVELOPE_PREFIX + scope.getWireCode() + ":" + encodedCiphertext;
+    String wireValue = scope.getWireEnvelopePrefix() + encodedCiphertext;
     Credential.CredentialType wireType = inner.getType() == Credential.CredentialType.INTERNAL
         ? Credential.CredentialType.INTERNAL
         : Credential.CredentialType.EXTERNAL_ENCRYPTED;
@@ -212,7 +239,7 @@ public final class AeadCredentialCipherService implements CredentialCipherServic
         .orElseThrow(() -> new CipherOperationException("Unknown worker envelope role code"));
 
     byte[] cipherBytes = decodeBase64Strict(encodedCiphertext);
-    byte[] associatedData = buildLayer2AssociatedData(scope, userId);
+    byte[] associatedData = buildWorkerEnvelopeAssociatedData(scope, userId);
     byte[] plainBytes = cipher.decrypt(cipherBytes, associatedData);
 
     WorkerEnvelopePayload payload;
@@ -291,19 +318,19 @@ public final class AeadCredentialCipherService implements CredentialCipherServic
   }
 
   /**
-   * Builds deterministic length-prefixed Layer-1 associated data:
-   * {@code v1|user-cred|<utf8ByteLen(userId)>:<userId>}.
+   * Builds deterministic length-prefixed associated data for user-bound encrypted external
+   * credentials: {@code v1|user-cred|<utf8ByteLen(userId)>:<userId>}.
    */
-  private byte[] buildLayer1AssociatedData(String userId) {
-    return buildLengthPrefixedAd(LAYER1_AD_PREFIX, userId);
+  private byte[] buildUserCredentialAssociatedData(String userId) {
+    return buildLengthPrefixedAd(USER_CREDENTIAL_AD_PREFIX, userId);
   }
 
   /**
-   * Builds deterministic length-prefixed Layer-2 associated data:
+   * Builds deterministic length-prefixed associated data for worker-wrapped envelopes:
    * {@code v1|worker-wrap|<role>|<utf8ByteLen(userId)>:<userId>}.
    */
-  private byte[] buildLayer2AssociatedData(WorkerScope scope, String userId) {
-    return buildLengthPrefixedAd(LAYER2_AD_PREFIX + scope.getWireCode() + "|", userId);
+  private byte[] buildWorkerEnvelopeAssociatedData(WorkerScope scope, String userId) {
+    return buildLengthPrefixedAd(WORKER_ENVELOPE_AD_PREFIX + scope.getWireCode() + "|", userId);
   }
 
   /**
@@ -326,6 +353,35 @@ public final class AeadCredentialCipherService implements CredentialCipherServic
       return Base64.getDecoder().decode(base64);
     } catch (IllegalArgumentException e) {
       throw new CipherOperationException("Invalid Base64 ciphertext", e);
+    }
+  }
+
+  /**
+   * Compact JSON representation serialized inside a user-bound {@code EXTERNAL_ENCRYPTED} AEAD
+   * envelope so every encrypted external credential enforces an authenticated TTL.
+   */
+  private static final class ExternalCredentialPayload {
+    @SerializedName("v")
+    private final int version;
+    @SerializedName("t")
+    private final String token;
+    @SerializedName("exp")
+    private final long expiryEpochMs;
+
+    private ExternalCredentialPayload(int version, String token, long expiryEpochMs) {
+      this.version = version;
+      this.token = token;
+      this.expiryEpochMs = expiryEpochMs;
+    }
+
+    /**
+     * Returns {@code true} if the payload matches the expected schema version, carries a non-empty
+     * token, and has not expired relative to {@code clock}.
+     */
+    private boolean isValid(Clock clock) {
+      return version == EXTERNAL_PAYLOAD_VERSION
+          && token != null && !token.isEmpty()
+          && clock.millis() <= expiryEpochMs;
     }
   }
 

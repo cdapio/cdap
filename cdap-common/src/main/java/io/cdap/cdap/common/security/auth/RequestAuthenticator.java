@@ -59,7 +59,7 @@ public final class RequestAuthenticator {
    */
   public VerifiedCaller authenticate(AuthenticationRequest request, HandlerKey handlerKey)
       throws UnauthenticatedException, UnauthorizedException {
-    EndpointAuthRule rule = policy.resolve(handlerKey, request.getNormalizedPath());
+    EndpointAuthRule rule = policy.resolve(handlerKey, request.getRawPath());
     try {
       return verifier.verify(request, rule);
     } catch (UnauthenticatedException e) {
