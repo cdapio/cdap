@@ -126,6 +126,9 @@ public final class SystemInternalTokenIssuer {
       throw new IllegalArgumentException("Token TTL must be positive: " + ttlMs);
     }
     long now = System.currentTimeMillis();
+    if (now > Long.MAX_VALUE - ttlMs) {
+      throw new IllegalArgumentException("Token TTL overflows expiration timestamp: " + ttlMs);
+    }
     UserIdentity identity = new UserIdentity(username, identifierType, groups, now, now + ttlMs);
     AccessToken signed = tokenManager.signIdentifier(identity);
     try {

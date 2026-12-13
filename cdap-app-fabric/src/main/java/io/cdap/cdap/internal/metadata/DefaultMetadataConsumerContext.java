@@ -24,6 +24,8 @@ import io.cdap.cdap.spi.metadata.MetadataConsumerMetrics;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
+import java.util.function.Supplier;
 
 /**
  * Provides an initialized default context for MetadataConsumer implementing {@link MetadataConsumerContext}.
@@ -34,6 +36,7 @@ public class DefaultMetadataConsumerContext implements MetadataConsumerContext {
   private final MetricsCollectionService metricsCollectionService;
   private final String namespace;
   private final String app;
+  private final Supplier<Map<String, String>> tokenAuthHeadersSupplier;
 
   /**
    * Constructs a new instance of ${@link DefaultMetadataConsumerContext}.
@@ -47,11 +50,32 @@ public class DefaultMetadataConsumerContext implements MetadataConsumerContext {
   DefaultMetadataConsumerContext(CConfiguration cConf, String metadataConsumerName,
                                  MetricsCollectionService metricsCollectionService,
                                  String namespace, String app) {
+    this(cConf, metadataConsumerName, metricsCollectionService, namespace, app,
+        Collections::emptyMap);
+  }
+
+  /**
+   * Constructs a new instance of {@link DefaultMetadataConsumerContext} with a remote
+   * token-endpoint authentication header supplier.
+   *
+   * @param cConf cluster configuration
+   * @param metadataConsumerName name of the metadata consumer extension
+   * @param metricsCollectionService underlying service for metrics publishing
+   * @param namespace namespace in which the program was run
+   * @param app name of the app
+   * @param tokenAuthHeadersSupplier supplier of HTTP authentication headers for remote
+   *     token-endpoint calls
+   */
+  DefaultMetadataConsumerContext(CConfiguration cConf, String metadataConsumerName,
+      MetricsCollectionService metricsCollectionService, String namespace, String app,
+      Supplier<Map<String, String>> tokenAuthHeadersSupplier) {
     String prefix = String.format("%s.%s.", Constants.MetadataConsumer.METADATA_CONSUMER_PREFIX, metadataConsumerName);
     this.properties = Collections.unmodifiableMap(cConf.getPropsWithPrefix(prefix));
     this.metricsCollectionService = metricsCollectionService;
     this.namespace = namespace;
     this.app = app;
+    this.tokenAuthHeadersSupplier = Objects.requireNonNull(
+        tokenAuthHeadersSupplier, "tokenAuthHeadersSupplier");
   }
 
   @Override
@@ -65,5 +89,10 @@ public class DefaultMetadataConsumerContext implements MetadataConsumerContext {
     tags.put(Constants.Metrics.Tag.NAMESPACE, this.namespace);
     tags.put(Constants.Metrics.Tag.APP, this.app);
     return new DefaultMetadataConsumerMetrics(metricsCollectionService.getContext(tags));
+  }
+
+  @Override
+  public Map<String, String> getTokenEndpointAuthHeaders() {
+    return tokenAuthHeadersSupplier.get();
   }
 }

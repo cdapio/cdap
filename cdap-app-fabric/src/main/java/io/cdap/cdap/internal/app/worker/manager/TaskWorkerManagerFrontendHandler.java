@@ -17,6 +17,10 @@
 package io.cdap.cdap.internal.app.worker.manager;
 
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.http.HttpRequestTargetValidator;
+import io.cdap.cdap.common.internal.remote.ClientValidator;
+import io.cdap.cdap.common.logging.LogSamplers;
+import io.cdap.cdap.common.logging.Loggers;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -43,14 +47,19 @@ import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http.LastHttpContent;
-import io.netty.handler.codec.http.QueryStringDecoder;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.util.InsecureTrustManagerFactory;
+import io.netty.handler.timeout.IdleState;
+import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.util.ReferenceCountUtil;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedList;
+import java.util.List;
+import java.util.Objects;
 import java.util.Queue;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLException;
 import org.apache.twill.discovery.Discoverable;
 import org.apache.twill.discovery.DiscoveryServiceClient;
@@ -66,13 +75,25 @@ public class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapt
   /** Answered by the manager itself; the launcher uses it as the readiness probe. */
   private static final String PING_PATH = "/ping";
 
+  /** The sole backend endpoint proxied by the manager. */
+  private static final String WORKER_RUN_PATH =
+      Constants.Gateway.INTERNAL_API_VERSION_3 + "/worker/run";
+
+  private static final HttpRequestTargetValidator TARGET_VALIDATOR =
+      new HttpRequestTargetValidator(true);
+
   private static final Logger LOG = LoggerFactory.getLogger(TaskWorkerManagerFrontendHandler.class);
+  private static final Logger SAMPLED_LOG = Loggers.sampling(
+      LOG, LogSamplers.limitRate(TimeUnit.SECONDS.toMillis(30)));
 
   /** Built once, since creating an SslContext per connection is expensive. */
   private static final SslContext CLIENT_SSL_CONTEXT = createClientSslContext();
 
   /** Fail fast on unreachable workers instead of waiting out Netty's 30s default. */
   private static final int WORKER_CONNECT_TIMEOUT_MS = 5000;
+
+  /** Bounded drain window for rejected incomplete/chunked requests before forcibly closing. */
+  private static final long REJECT_DRAIN_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(5);
 
   /**
    * Sent by {@link TaskWorkerManagerBackendHandler} to the caller's pipeline when the worker's TLS
@@ -85,11 +106,13 @@ public class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapt
   private final TaskWorkerLeaseManager leaseManager;
   private final DiscoveryServiceClient discoveryServiceClient;
   private final boolean internalSslEnabled;
+  private final ClientValidator clientValidator;
   /** The connection to the task worker; this handler sits on the client pipeline. */
   private Channel workerChannel;
   private boolean connecting;
   private boolean rejecting;
   private boolean requestComplete;
+  private ScheduledFuture<?> drainTimeoutFuture;
   private final Queue<Object> pendingMessages = new LinkedList<>();
 
   /**
@@ -98,12 +121,17 @@ public class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapt
    * @param leaseManager the lease table to pick a worker from
    * @param discoveryServiceClient resolves each task worker's own address
    * @param internalSslEnabled whether to connect to workers over TLS
+   * @param clientValidator validates inbound caller tokens before lease admission
    */
   public TaskWorkerManagerFrontendHandler(TaskWorkerLeaseManager leaseManager,
-      DiscoveryServiceClient discoveryServiceClient, boolean internalSslEnabled) {
-    this.leaseManager = leaseManager;
-    this.discoveryServiceClient = discoveryServiceClient;
+      DiscoveryServiceClient discoveryServiceClient, boolean internalSslEnabled,
+      ClientValidator clientValidator) {
+    this.leaseManager = Objects.requireNonNull(leaseManager, "leaseManager cannot be null");
+    this.discoveryServiceClient = Objects.requireNonNull(discoveryServiceClient,
+        "discoveryServiceClient cannot be null");
     this.internalSslEnabled = internalSslEnabled;
+    this.clientValidator = Objects.requireNonNull(clientValidator,
+        "clientValidator cannot be null");
   }
 
   @Override
@@ -112,7 +140,7 @@ public class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapt
       requestComplete = true;
     }
     if (msg instanceof HttpObject && ((HttpObject) msg).decoderResult().isFailure()) {
-      LOG.warn("Malformed inbound HTTP message; closing connection.",
+      SAMPLED_LOG.warn("Malformed inbound HTTP message; closing connection.",
           ((HttpObject) msg).decoderResult().cause());
       if (workerChannel == null && !connecting && !rejecting) {
         rejectMalformedAndClose(ctx, msg);
@@ -132,39 +160,72 @@ public class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapt
 
       // One request per connection: reject pipelined requests before touching leases or state.
       if (connecting || rejecting || workerChannel != null) {
-        LOG.warn("Rejecting pipelined HTTP request {} {} on an active manager connection.",
+        SAMPLED_LOG.warn("Rejecting pipelined HTTP request {} {} on an active manager connection.",
             req.method(), req.uri());
         respondAndClose(ctx, msg, HttpResponseStatus.BAD_REQUEST);
         closeOnFlush(ctx.channel());
         return;
       }
 
-      // STEP 0: Readiness probe. Checked before the namespace, since the probe sends none.
-      if (HttpMethod.GET.equals(req.method())
-          && PING_PATH.equals(
-              new QueryStringDecoder(req.uri()).path())) {
+      // STEP 0: Validate and canonicalize request target before any route or auth check.
+      String normalizedPath = TARGET_VALIDATOR.extractCanonicalPath(req.uri());
+      if (normalizedPath == null) {
+        respondAndClose(ctx, msg, HttpResponseStatus.BAD_REQUEST);
+        return;
+      }
+
+      // Readiness probe. Checked before authentication and namespace, since the probe sends neither.
+      if (HttpMethod.GET.equals(req.method()) && PING_PATH.equals(normalizedPath)) {
         respondAndClose(ctx, msg, HttpResponseStatus.OK);
         return;
       }
 
-      // STEP 1: Resolve the Target Namespace
+      // STEP 1: Restrict proxying strictly to POST /v3Internal/worker/run (never proxy /token or
+      // arbitrary worker routes).
+      if (!HttpMethod.POST.equals(req.method()) || !WORKER_RUN_PATH.equals(normalizedPath)) {
+        respondAndClose(ctx, msg, HttpResponseStatus.FORBIDDEN);
+        return;
+      }
+
+      // STEP 2: Authenticate Caller
+      // Reject unauthenticated callers before reading namespaces, touching leases, or opening
+      // outbound worker connections.
+      HttpResponseStatus authStatus = clientValidator.checkClient(req);
+      if (!HttpResponseStatus.OK.equals(authStatus)) {
+        HttpResponseStatus responseStatus =
+            HttpResponseStatus.SERVICE_UNAVAILABLE.equals(authStatus)
+                ? HttpResponseStatus.SERVICE_UNAVAILABLE : HttpResponseStatus.FORBIDDEN;
+        respondAndClose(ctx, msg, responseStatus);
+        return;
+      }
+
+      // STEP 3: Resolve the Target Namespace (single-valued, non-blank, no surrounding whitespace)
       // The namespace is the lease key, so reject requests without one before leasing.
-      String targetNamespace = req.headers().get(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE);
-      if (targetNamespace == null || targetNamespace.trim().isEmpty()) {
-        LOG.warn("Rejecting task request {} {} without the {} header.",
+      List<String> namespaceHeaders =
+          req.headers().getAll(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE);
+      if (namespaceHeaders.size() != 1 || namespaceHeaders.get(0) == null) {
+        LOG.debug("Rejecting task request {} {} with missing or duplicate {} header.",
+            req.method(), req.uri(), Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE);
+        respondAndClose(ctx, msg, HttpResponseStatus.BAD_REQUEST);
+        return;
+      }
+      String rawNamespace = namespaceHeaders.get(0);
+      String targetNamespace = rawNamespace.trim();
+      if (targetNamespace.isEmpty() || !targetNamespace.equals(rawNamespace)) {
+        LOG.debug("Rejecting task request {} {} with blank or whitespace-padded {} header.",
             req.method(), req.uri(), Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE);
         respondAndClose(ctx, msg, HttpResponseStatus.BAD_REQUEST);
         return;
       }
 
-      // STEP 2: Discover Live Task Workers and Acquire a Lease
+      // STEP 4: Discover Live Task Workers and Acquire a Lease
       // Discovery is served from an in-memory cache fed by the discovery watch.
       Iterable<Discoverable> discoverables =
           discoveryServiceClient.discover(Constants.Service.TASK_WORKER);
       leaseManager.syncDiscovery(discoverables);
       String targetWorkerAddress = leaseManager.acquireSlot(targetNamespace);
 
-      // STEP 3: Saturation Rejection (HTTP 429)
+      // STEP 5: Saturation Rejection (HTTP 429)
       // Every worker is full or leased to another namespace, so let AppFabric retry.
       if (targetWorkerAddress == null) {
         LOG.warn("All task workers are saturated or leased to other namespaces. "
@@ -192,7 +253,7 @@ public class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapt
       LOG.debug("Opening connection to task worker {} for namespace {}",
           targetWorkerAddress, targetNamespace);
 
-      // STEP 4: Connect to the worker, pausing client reads until the connection is up.
+      // STEP 6: Connect to the worker, pausing client reads until the connection is up.
       ctx.channel().config().setAutoRead(false);
       connecting = true;
 
@@ -215,6 +276,9 @@ public class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapt
             }
           });
 
+      // Strip Authorization as defense-in-depth so master RemoteAuthenticator bearer tokens
+      // can never be relayed to an untrusted TaskWorker container.
+      req.headers().remove(HttpHeaderNames.AUTHORIZATION);
       // One request per worker connection: the worker closes it after responding, which closes the
       // caller's connection too, so a keep-alive request can't reuse a stale workerChannel.
       HttpUtil.setKeepAlive(req, false);
@@ -262,12 +326,13 @@ public class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapt
       });
 
     } else if (msg instanceof HttpContent) {
-      // STEP 5: Stream Inbound HTTP Request Body Chunks
+      // STEP 7: Stream Inbound HTTP Request Body Chunks
       if (rejecting) {
         // Drain the rejected request's body before closing, so the client isn't reset mid-upload.
         boolean isLast = msg instanceof LastHttpContent;
         ReferenceCountUtil.release(msg);
         if (isLast) {
+          cancelDrainTimeout();
           // Close after the rejection is written; a plain close() can drop it.
           closeOnFlush(ctx.channel());
         }
@@ -309,6 +374,7 @@ public class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapt
 
   @Override
   public void channelInactive(ChannelHandlerContext ctx) {
+    cancelDrainTimeout();
     // Release anything queued if the client leaves before the connect completes.
     releasePendingMessages();
 
@@ -321,7 +387,8 @@ public class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapt
 
   @Override
   public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
-    LOG.error("Error on the inbound manager connection", cause);
+    SAMPLED_LOG.warn("Error on the inbound manager connection: {}", cause.getMessage());
+    LOG.debug("Error details on the inbound manager connection", cause);
     closeOnFlush(ctx.channel());
   }
 
@@ -331,7 +398,24 @@ public class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapt
       respondWorkerUnreachable(ctx);
       return;
     }
+    if (evt instanceof IdleStateEvent
+        && ((IdleStateEvent) evt).state() == IdleState.READER_IDLE
+        && workerChannel == null && !connecting && !requestComplete) {
+      LOG.debug("Closing idle inbound manager connection before request completion");
+      closeOnFlush(ctx.channel());
+      return;
+    }
     ctx.fireUserEventTriggered(evt);
+  }
+
+  /**
+   * Cancels any pending rejected-request drain timeout.
+   */
+  private void cancelDrainTimeout() {
+    if (drainTimeoutFuture != null) {
+      drainTimeoutFuture.cancel(false);
+      drainTimeoutFuture = null;
+    }
   }
 
   /**
@@ -346,14 +430,19 @@ public class TaskWorkerManagerFrontendHandler extends ChannelInboundHandlerAdapt
   }
 
   /**
-   * Responds with {@code status} and closes the connection once the request body is drained, so
-   * the client isn't reset mid-upload.
+   * Responds with {@code status} and closes the connection once the request body is drained (or
+   * after a bounded drain timeout), so legitimate clients aren't reset mid-upload while stalled
+   * peers cannot hold sockets open indefinitely.
    */
   private void respondAndClose(ChannelHandlerContext ctx, Object msg, HttpResponseStatus status) {
     rejecting = true;
     ChannelFuture writeFuture = ctx.writeAndFlush(closingResponse(status, Unpooled.EMPTY_BUFFER));
     if (requestComplete) {
+      cancelDrainTimeout();
       writeFuture.addListener(ChannelFutureListener.CLOSE);
+    } else if (drainTimeoutFuture == null) {
+      drainTimeoutFuture = ctx.executor().schedule(
+          () -> closeOnFlush(ctx.channel()), REJECT_DRAIN_TIMEOUT_MS, TimeUnit.MILLISECONDS);
     }
     ReferenceCountUtil.release(msg);
   }

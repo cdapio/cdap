@@ -16,11 +16,13 @@
 package io.cdap.cdap.common.guice;
 
 import com.google.inject.AbstractModule;
+import com.google.inject.Scopes;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.CConfigurationUtil;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
+import io.cdap.cdap.common.security.auth.TaskWorkerClientAuthHeaders;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.yarn.conf.YarnConfiguration;
 import org.slf4j.Logger;
@@ -89,5 +91,6 @@ public final class ConfigModule extends AbstractModule {
     bind(Configuration.class).toInstance(hConf);
     bind(SConfiguration.class).toInstance(sConf);
     bind(YarnConfiguration.class).toInstance(new YarnConfiguration(hConf));
+    bind(TaskWorkerClientAuthHeaders.class).in(Scopes.SINGLETON);
   }
 }
