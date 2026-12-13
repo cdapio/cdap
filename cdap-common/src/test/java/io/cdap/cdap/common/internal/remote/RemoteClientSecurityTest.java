@@ -106,6 +106,41 @@ public class RemoteClientSecurityTest {
   }
 
   @Test
+  public void testRejectsCallerSuppliedIdentityHeaders() {
+    RemoteClientFactory factory = new RemoteClientFactory(discoveryService,
+        headerSetter -> {
+          headerSetter.accept(Constants.Security.Headers.USER_ID, "alice");
+          headerSetter.accept(Constants.Security.Headers.RUNTIME_TOKEN, "CDAP-External tok");
+        });
+    RemoteClient client = factory.createRemoteClient(
+        Constants.Service.APP_FABRIC_HTTP, new DefaultHttpRequestConfig(false), "/v3");
+
+    HttpRequest forgedUserReq = client.requestBuilder(HttpMethod.GET, "echo")
+        .addHeader("cdap-userid", "admin")
+        .build();
+    try {
+      client.execute(forgedUserReq);
+      Assert.fail("Expected IllegalArgumentException when caller adds CDAP-UserId");
+    } catch (IllegalArgumentException expected) {
+      // expected
+    } catch (Exception e) {
+      Assert.fail("Unexpected exception: " + e);
+    }
+
+    HttpRequest forgedTokenReq = client.requestBuilder(HttpMethod.GET, "echo")
+        .addHeader("x-cdap-runtime-token", "CDAP-Internal forged")
+        .build();
+    try {
+      client.execute(forgedTokenReq);
+      Assert.fail("Expected IllegalArgumentException when caller adds X-CDAP-Runtime-Token");
+    } catch (IllegalArgumentException expected) {
+      // expected
+    } catch (Exception e) {
+      Assert.fail("Unexpected exception: " + e);
+    }
+  }
+
+  @Test
   public void testSingleValuedIdentityHeaderReplacement() throws Exception {
     // Authenticator intentionally attempts to emit two values; RemoteClient must keep single value.
     InternalAuthenticator duplicateEmittingAuth = headerSetter -> {

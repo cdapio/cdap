@@ -23,6 +23,7 @@ import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.inject.Inject;
+import com.google.inject.name.Named;
 import io.cdap.cdap.api.dataset.Dataset;
 import io.cdap.cdap.api.dataset.DatasetAdmin;
 import io.cdap.cdap.api.dataset.DatasetContext;
@@ -33,7 +34,10 @@ import io.cdap.cdap.api.dataset.module.DatasetDefinitionRegistry;
 import io.cdap.cdap.api.dataset.module.DatasetModule;
 import io.cdap.cdap.api.retry.RetryableException;
 import io.cdap.cdap.common.conf.CConfiguration;
+import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
+import io.cdap.cdap.common.security.auth.CallerIdentityAccessor;
 import io.cdap.cdap.common.service.Retries;
 import io.cdap.cdap.common.service.RetryStrategies;
 import io.cdap.cdap.common.service.RetryStrategy;
@@ -53,7 +57,6 @@ import io.cdap.cdap.proto.id.DatasetTypeId;
 import io.cdap.cdap.proto.id.EntityId;
 import io.cdap.cdap.proto.id.KerberosPrincipalId;
 import io.cdap.cdap.proto.id.NamespaceId;
-import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import java.io.IOException;
 import java.util.Collection;
 import java.util.Map;
@@ -79,22 +82,66 @@ public class RemoteDatasetFramework implements DatasetFramework {
   private final LoadingCache<NamespaceId, DatasetServiceClient> clientCache;
   private final DatasetDefinitionRegistryFactory registryFactory;
   private final RetryStrategy retryStrategy;
+  @Nullable
+  private volatile InternalAuthenticator systemInternalAuthenticator;
+  @Nullable
+  private volatile CallerIdentityAccessor callerIdentityAccessor;
 
+  /**
+   * Creates a {@link RemoteDatasetFramework} via Guice. Master-service injectors additionally
+   * populate {@code systemInternalAuthenticator} and {@code callerIdentityAccessor} via optional
+   * method injection; worker and isolated program injectors leave {@code systemInternalAuthenticator}
+   * unset so calls forward the caller's verified credential.
+   */
   @Inject
   public RemoteDatasetFramework(final CConfiguration cConf,
       DatasetDefinitionRegistryFactory registryFactory,
-      final AuthenticationContext authenticationContext,
       RemoteClientFactory remoteClientFactory) {
+    this(cConf, registryFactory, remoteClientFactory, null, null);
+  }
+
+  /**
+   * Creates a {@link RemoteDatasetFramework} with explicit master-service {@code SYSTEM}
+   * authenticator and caller-identity accessor.
+   */
+  public RemoteDatasetFramework(final CConfiguration cConf,
+      DatasetDefinitionRegistryFactory registryFactory,
+      RemoteClientFactory remoteClientFactory,
+      @Nullable InternalAuthenticator systemInternalAuthenticator,
+      @Nullable CallerIdentityAccessor callerIdentityAccessor) {
+    this.systemInternalAuthenticator = systemInternalAuthenticator;
+    this.callerIdentityAccessor = callerIdentityAccessor;
     this.clientCache = CacheBuilder.newBuilder()
         .build(new CacheLoader<NamespaceId, DatasetServiceClient>() {
           @Override
           public DatasetServiceClient load(NamespaceId namespace) throws Exception {
-            return new DatasetServiceClient(namespace, cConf, authenticationContext,
-                remoteClientFactory);
+            return new DatasetServiceClient(namespace, cConf,
+                remoteClientFactory, RemoteDatasetFramework.this.systemInternalAuthenticator,
+                RemoteDatasetFramework.this.callerIdentityAccessor);
           }
         });
     this.registryFactory = registryFactory;
     this.retryStrategy = RetryStrategies.fromConfiguration(cConf, "system.dataset.remote.");
+  }
+
+  /**
+   * Optionally injects the master-service {@code SYSTEM} authenticator when running in a master
+   * injector (intentionally absent in worker, preview, and isolated program injectors).
+   */
+  @Inject(optional = true)
+  void setSystemInternalAuthenticator(
+      @Named(Constants.Security.Authentication.SYSTEM_INTERNAL_AUTHENTICATOR)
+      InternalAuthenticator systemInternalAuthenticator) {
+    this.systemInternalAuthenticator = systemInternalAuthenticator;
+  }
+
+  /**
+   * Optionally injects {@link CallerIdentityAccessor} when running inside an HTTP server injector
+   * so {@link DatasetServiceClient} can detect {@code AuthorizationUtil.authorizeAs} hops.
+   */
+  @Inject(optional = true)
+  void setCallerIdentityAccessor(CallerIdentityAccessor callerIdentityAccessor) {
+    this.callerIdentityAccessor = callerIdentityAccessor;
   }
 
   @Override
