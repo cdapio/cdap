@@ -42,6 +42,7 @@ import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.guice.ConfigModule;
+import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.guice.LocalLocationModule;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
@@ -82,6 +83,8 @@ import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.authorization.AuthorizationTestModule;
 import io.cdap.cdap.security.authorization.DefaultContextAccessEnforcer;
 import io.cdap.cdap.security.authorization.InMemoryAccessController;
+import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.spi.authorization.ContextAccessEnforcer;
 import io.cdap.cdap.spi.data.StructuredTableAdmin;
 import io.cdap.cdap.spi.data.transaction.TransactionRunner;
@@ -151,6 +154,10 @@ public class TetheringServerHandlerTest {
     injector =
         Guice.createInjector(
             new ConfigModule(cConf),
+            new IOModule(),
+            new CoreSecurityRuntimeModule().getInMemoryModules(),
+            new HttpServerSecurityModule(
+                HttpServerSecurityModule.Profile.STRICT),
             new SystemDatasetRuntimeModule().getInMemoryModules(),
             new TransactionModules().getInMemoryModules(),
             new TransactionExecutorModule(),
@@ -333,7 +340,7 @@ public class TetheringServerHandlerTest {
   @Test
   public void testConnectControlChannelUnknownPeer() throws IOException {
     HttpRequest request =
-        HttpRequest.builder(HttpMethod.POST, config.resolveURL("/tethering/channels/bad_peer"))
+        HttpRequest.builder(HttpMethod.POST, config.resolveURL("tethering/channels/bad_peer"))
             .build();
     HttpResponse response = HttpRequests.execute(request);
     TetheringControlResponseV2 controlResponse =

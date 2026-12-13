@@ -20,14 +20,22 @@ import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Provider;
 import com.google.inject.Scopes;
+import com.google.inject.TypeLiteral;
+import com.google.inject.name.Named;
+import com.google.inject.name.Names;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
+import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
+import io.cdap.cdap.common.logging.LoggingContext;
 import io.cdap.cdap.logging.appender.CompositeLogAppender;
 import io.cdap.cdap.logging.appender.ExtensionLogAppender;
 import io.cdap.cdap.logging.appender.LogAppender;
 import io.cdap.cdap.logging.appender.remote.RemoteLogAppender;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
+import java.util.function.Predicate;
 
 /**
  * A Guice module to provide bindings for {@link LogAppender} implementations. Depending on the
@@ -36,11 +44,65 @@ import java.util.List;
  */
 public class RemoteLogAppenderModule extends AbstractModule {
 
+  private final Predicate<LoggingContext> loggingContextFilter;
+
+  /**
+   * Creates a {@link RemoteLogAppenderModule} forwarding all logging contexts.
+   */
+  public RemoteLogAppenderModule() {
+    this(context -> true);
+  }
+
+  /**
+   * Creates a {@link RemoteLogAppenderModule} forwarding only events whose {@link LoggingContext}
+   * satisfies {@code loggingContextFilter}.
+   *
+   * @param loggingContextFilter predicate selecting logging contexts to forward
+   */
+  public RemoteLogAppenderModule(Predicate<LoggingContext> loggingContextFilter) {
+    this.loggingContextFilter = Objects.requireNonNull(loggingContextFilter,
+        "loggingContextFilter");
+  }
+
   @Override
   protected void configure() {
-    bind(RemoteLogAppender.class).in(Scopes.SINGLETON);
+    bind(new TypeLiteral<Predicate<LoggingContext>>() { })
+        .annotatedWith(Names.named(RemoteLogAppender.LOGGING_CONTEXT_FILTER))
+        .toInstance(loggingContextFilter);
+    bind(RemoteLogAppender.class).toProvider(RemoteLogAppenderProvider.class).in(Scopes.SINGLETON);
     bind(ExtensionLogAppender.class).in(Scopes.SINGLETON);
     bind(LogAppender.class).toProvider(CompositeLogAppenderProvider.class).in(Scopes.SINGLETON);
+  }
+
+  /**
+   * Explicitly provides {@link RemoteLogAppender} with the module's configured
+   * {@link LoggingContext} filter and service-internal authenticator.
+   */
+  private static final class RemoteLogAppenderProvider implements Provider<RemoteLogAppender> {
+
+    private final CConfiguration cConf;
+    private final RemoteClientFactory remoteClientFactory;
+    private final InternalAuthenticator serviceInternalAuthenticator;
+    private final Predicate<LoggingContext> loggingContextFilter;
+
+    @Inject
+    RemoteLogAppenderProvider(CConfiguration cConf,
+        RemoteClientFactory remoteClientFactory,
+        @Named(Constants.Security.Authentication.SERVICE_INTERNAL_AUTHENTICATOR)
+        InternalAuthenticator serviceInternalAuthenticator,
+        @Named(RemoteLogAppender.LOGGING_CONTEXT_FILTER)
+        Predicate<LoggingContext> loggingContextFilter) {
+      this.cConf = cConf;
+      this.remoteClientFactory = remoteClientFactory;
+      this.serviceInternalAuthenticator = serviceInternalAuthenticator;
+      this.loggingContextFilter = loggingContextFilter;
+    }
+
+    @Override
+    public RemoteLogAppender get() {
+      return new RemoteLogAppender(cConf, remoteClientFactory, serviceInternalAuthenticator,
+          loggingContextFilter);
+    }
   }
 
   /**

@@ -34,16 +34,27 @@ import io.cdap.cdap.common.feature.DefaultFeatureFlagsProvider;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
 import io.cdap.cdap.common.security.AuditDetail;
 import io.cdap.cdap.common.security.AuditPolicy;
+import io.cdap.cdap.common.security.auth.CallerIdentityAccessor;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
+import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.features.Feature;
 import io.cdap.cdap.internal.app.services.ApplicationLifecycleService;
 import io.cdap.cdap.proto.ApplicationDetail;
 import io.cdap.cdap.proto.ApplicationRecord;
+import io.cdap.cdap.proto.app.AppVersion;
 import io.cdap.cdap.proto.app.MarkLatestAppsRequest;
 import io.cdap.cdap.proto.app.UpdateMultiSourceControlMetaReqeust;
+import io.cdap.cdap.proto.app.UpdateSourceControlMetaRequest;
 import io.cdap.cdap.proto.id.ApplicationId;
 import io.cdap.cdap.proto.id.ApplicationReference;
 import io.cdap.cdap.proto.id.EntityId;
 import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.proto.security.Principal;
+import io.cdap.cdap.proto.security.StandardPermission;
+import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
+import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
+import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.cdap.spi.data.SortOrder;
 import io.cdap.http.BodyConsumer;
 import io.cdap.http.HttpHandler;
@@ -52,8 +63,11 @@ import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.ws.rs.DefaultValue;
@@ -75,15 +89,29 @@ public class AppLifecycleHttpHandlerInternal extends AbstractAppLifecycleHttpHan
   private static final String APP_LIST_PAGINATED_KEY = "applications";
 
   private final FeatureFlagsProvider featureFlagsProvider;
+  private final AccessEnforcer accessEnforcer;
+  private final AuthenticationContext authenticationContext;
+  private final CallerIdentityAccessor callerIdentityAccessor;
 
+  /**
+   * Constructs an {@link AppLifecycleHttpHandlerInternal}.
+   */
   @Inject
   AppLifecycleHttpHandlerInternal(
       CConfiguration configuration,
       NamespaceQueryAdmin namespaceQueryAdmin,
       ProgramRuntimeService runtimeService,
-      ApplicationLifecycleService applicationLifecycleService) {
+      ApplicationLifecycleService applicationLifecycleService,
+      AccessEnforcer accessEnforcer,
+      AuthenticationContext authenticationContext,
+      CallerIdentityAccessor callerIdentityAccessor) {
     super(configuration, namespaceQueryAdmin, runtimeService, applicationLifecycleService);
     this.featureFlagsProvider = new DefaultFeatureFlagsProvider(configuration);
+    this.accessEnforcer = Objects.requireNonNull(accessEnforcer, "accessEnforcer");
+    this.authenticationContext = Objects.requireNonNull(authenticationContext,
+        "authenticationContext");
+    this.callerIdentityAccessor = Objects.requireNonNull(callerIdentityAccessor,
+        "callerIdentityAccessor");
   }
 
   /**
@@ -114,7 +142,7 @@ public class AppLifecycleHttpHandlerInternal extends AbstractAppLifecycleHttpHan
       @QueryParam("enableDefaultPagination") @DefaultValue("false") boolean enableDefaultPagination
   ) throws Exception {
 
-    NamespaceId namespaceId = new NamespaceId(namespace);
+    NamespaceId namespaceId = parseNamespaceId(namespace);
     if (!namespaceQueryAdmin.exists(namespaceId)) {
       throw new NamespaceNotFoundException(namespaceId);
     }
@@ -190,13 +218,18 @@ public class AppLifecycleHttpHandlerInternal extends AbstractAppLifecycleHttpHan
   public void getAppDetail(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespace,
       @PathParam("app-id") String application) throws Exception {
-    NamespaceId namespaceId = new NamespaceId(namespace);
+    NamespaceId namespaceId = parseNamespaceId(namespace);
+    ApplicationReference appRef;
+    try {
+      appRef = new ApplicationReference(namespaceId, application);
+    } catch (IllegalArgumentException e) {
+      throw new BadRequestException("Invalid application identifier: " + e.getMessage(), e);
+    }
     if (!namespaceQueryAdmin.exists(namespaceId)) {
       throw new NamespaceNotFoundException(namespaceId);
     }
     responder.sendJson(HttpResponseStatus.OK,
-        GSON.toJson(applicationLifecycleService.getLatestAppDetail(
-            new ApplicationReference(namespaceId, application))));
+        GSON.toJson(applicationLifecycleService.getLatestAppDetail(appRef)));
   }
 
   /**
@@ -215,11 +248,11 @@ public class AppLifecycleHttpHandlerInternal extends AbstractAppLifecycleHttpHan
       @PathParam("namespace-id") final String namespace,
       @PathParam("app-id") final String application,
       @PathParam("version-id") final String version) throws Exception {
-    NamespaceId namespaceId = new NamespaceId(namespace);
+    NamespaceId namespaceId = parseNamespaceId(namespace);
+    ApplicationId appId = buildApplicationId(namespaceId, application, version);
     if (!namespaceQueryAdmin.exists(namespaceId)) {
       throw new NamespaceNotFoundException(namespaceId);
     }
-    ApplicationId appId = new ApplicationId(namespace, application, version);
     ApplicationDetail appDetail = ApplicationId.DEFAULT_VERSION.equals(version)
         ? applicationLifecycleService.getLatestAppDetail(appId.getAppReference())
         : applicationLifecycleService.getAppDetail(appId);
@@ -274,13 +307,12 @@ public class AppLifecycleHttpHandlerInternal extends AbstractAppLifecycleHttpHan
    */
   @POST
   @Path("/apps/markLatest")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM},
+      workerExternal = {WorkerScope.TASK_WORKER})
   public void markApplicationsAsLatest(FullHttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") final String namespace) throws Exception {
-
-    NamespaceId namespaceId = new NamespaceId(namespace);
-    if (!namespaceQueryAdmin.exists(namespaceId)) {
-      throw new NamespaceNotFoundException(namespaceId);
-    }
+    NamespaceId namespaceId = validateNamespaceIdForWorkerMutation(namespace);
 
     MarkLatestAppsRequest appsMarkLatestRequest;
     try {
@@ -288,10 +320,18 @@ public class AppLifecycleHttpHandlerInternal extends AbstractAppLifecycleHttpHan
     } catch (JsonSyntaxException e) {
       throw new BadRequestException("Invalid request body", e);
     }
-
     if (appsMarkLatestRequest == null) {
       throw new BadRequestException("Invalid request body.");
     }
+
+    List<ApplicationId> appIds = new ArrayList<>();
+    for (AppVersion appVersion : appsMarkLatestRequest.getApps()) {
+      if (appVersion == null || appVersion.getName() == null || appVersion.getAppVersion() == null) {
+        throw new BadRequestException("Invalid application name or version in request body.");
+      }
+      appIds.add(buildApplicationId(namespaceId, appVersion.getName(), appVersion.getAppVersion()));
+    }
+    enforceUpdateAccessBeforeExistenceCheck(namespaceId, appIds);
 
     applicationLifecycleService.markAppsAsLatest(namespaceId, appsMarkLatestRequest);
     responder.sendString(HttpResponseStatus.OK, "");
@@ -307,13 +347,12 @@ public class AppLifecycleHttpHandlerInternal extends AbstractAppLifecycleHttpHan
    */
   @POST
   @Path("/apps/updateSourceControlMeta")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM},
+      workerExternal = {WorkerScope.TASK_WORKER})
   public void updateSourceControlMeta(FullHttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") final String namespace) throws Exception {
-    // TODO Add the feature flag check here, after the markLatest API PR is merged and this branch is synced.
-    NamespaceId namespaceId = new NamespaceId(namespace);
-    if (!namespaceQueryAdmin.exists(namespaceId)) {
-      throw new NamespaceNotFoundException(namespaceId);
-    }
+    NamespaceId namespaceId = validateNamespaceIdForWorkerMutation(namespace);
 
     UpdateMultiSourceControlMetaReqeust appsRequest;
     try {
@@ -321,12 +360,85 @@ public class AppLifecycleHttpHandlerInternal extends AbstractAppLifecycleHttpHan
     } catch (JsonSyntaxException e) {
       throw new BadRequestException("Invalid request body.", e);
     }
-
-    if (null == appsRequest) {
+    if (appsRequest == null) {
       throw new BadRequestException("Empty request body.");
     }
 
+    List<ApplicationId> appIds = new ArrayList<>();
+    if (appsRequest.getApps() != null) {
+      for (UpdateSourceControlMetaRequest appReq : appsRequest.getApps()) {
+        if (appReq == null || appReq.getName() == null || appReq.getAppVersion() == null) {
+          throw new BadRequestException("Invalid application name or version in request body.");
+        }
+        appIds.add(buildApplicationId(namespaceId, appReq.getName(), appReq.getAppVersion()));
+      }
+    }
+    enforceUpdateAccessBeforeExistenceCheck(namespaceId, appIds);
+
     applicationLifecycleService.updateSourceControlMeta(namespaceId, appsRequest);
     responder.sendString(HttpResponseStatus.OK, "");
+  }
+
+  /**
+   * Parses {@code namespace} into a {@link NamespaceId}, translating malformed identifiers into
+   * HTTP 400.
+   */
+  private NamespaceId parseNamespaceId(String namespace) throws BadRequestException {
+    try {
+      return new NamespaceId(namespace);
+    } catch (IllegalArgumentException e) {
+      throw new BadRequestException("Invalid namespace: " + namespace, e);
+    }
+  }
+
+  /**
+   * Validates {@code namespace} syntax and rejects worker-delegated mutations targeting the
+   * {@code system} namespace.
+   */
+  private NamespaceId validateNamespaceIdForWorkerMutation(String namespace)
+      throws BadRequestException, UnauthorizedException {
+    NamespaceId namespaceId = parseNamespaceId(namespace);
+    if (NamespaceId.SYSTEM.equals(namespaceId)
+        && callerIdentityAccessor.getVerifiedCaller()
+            .map(caller -> caller.isDelegatedViaWorker()
+                || caller.getTrustTier() == CallerTrustTier.TASK_DELEGATION)
+            .orElse(false)) {
+      throw new UnauthorizedException(
+          "Worker callers cannot mutate applications in the system namespace");
+    }
+    return namespaceId;
+  }
+
+  /**
+   * Builds an {@link ApplicationId} while converting malformed identifiers into
+   * {@link BadRequestException} ({@code 400}) instead of unchecked {@code 500} errors.
+   */
+  private ApplicationId buildApplicationId(NamespaceId namespaceId, String appName,
+      String appVersion) throws BadRequestException {
+    try {
+      return namespaceId.app(appName, appVersion);
+    } catch (IllegalArgumentException e) {
+      throw new BadRequestException("Invalid application name or version in request body.", e);
+    }
+  }
+
+  /**
+   * Enforces {@link StandardPermission#UPDATE} on each target application (or the namespace when
+   * the request list is empty) before probing namespace existence so unauthorized callers cannot
+   * distinguish missing namespaces from existing ones.
+   */
+  private void enforceUpdateAccessBeforeExistenceCheck(NamespaceId namespaceId,
+      List<ApplicationId> appIds) throws Exception {
+    Principal principal = authenticationContext.getPrincipal();
+    if (appIds.isEmpty()) {
+      accessEnforcer.enforce(namespaceId, principal, StandardPermission.UPDATE);
+    } else {
+      for (ApplicationId appId : appIds) {
+        accessEnforcer.enforce(appId, principal, StandardPermission.UPDATE);
+      }
+    }
+    if (!namespaceQueryAdmin.exists(namespaceId)) {
+      throw new NamespaceNotFoundException(namespaceId);
+    }
   }
 }
