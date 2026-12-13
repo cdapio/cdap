@@ -185,7 +185,7 @@ public class RuntimeHandlerMessageValidationTest {
             bind(RuntimeRequestValidator.class).toInstance((programRunId, request) -> {
               ProgramRunInfo info = new ProgramRunInfo(Long.MAX_VALUE);
               if (useLegacyToken.get()) {
-                return ValidatedRuntimeRequest.legacy(info);
+                return ValidatedRuntimeRequest.system(info);
               }
               return ValidatedRuntimeRequest.runtimeToken(info, wfRun, null);
             });

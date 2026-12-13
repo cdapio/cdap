@@ -21,58 +21,65 @@ import com.google.common.base.MoreObjects;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
-import com.google.gson.Gson;
 import com.google.gson.JsonParseException;
 import com.google.inject.Inject;
 import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.api.service.ServiceUnavailableException;
+import io.cdap.cdap.app.guice.ClusterMode;
 import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.GoneException;
 import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
-import io.cdap.cdap.common.io.Codec;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
+import io.cdap.cdap.common.security.auth.VerifiedCaller;
 import io.cdap.cdap.internal.app.runtime.ProgramOptionConstants;
+import io.cdap.cdap.internal.app.runtime.SystemArguments;
 import io.cdap.cdap.internal.app.store.AppMetadataStore;
 import io.cdap.cdap.internal.app.store.RunRecordDetail;
+import io.cdap.cdap.internal.tethering.runtime.spi.provisioner.TetheringProvisioner;
 import io.cdap.cdap.logging.gateway.handlers.ProgramRunRecordFetcher;
 import io.cdap.cdap.proto.ProgramRunCluster;
 import io.cdap.cdap.proto.ProgramRunClusterStatus;
 import io.cdap.cdap.proto.ProgramRunStatus;
 import io.cdap.cdap.proto.ProgramType;
 import io.cdap.cdap.proto.id.ApplicationId;
+import io.cdap.cdap.proto.id.ProfileId;
 import io.cdap.cdap.proto.id.ProgramRunId;
-import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.proto.security.StandardPermission;
-import io.cdap.cdap.security.auth.AccessToken;
-import io.cdap.cdap.security.auth.InvalidTokenException;
-import io.cdap.cdap.security.auth.TokenManager;
-import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.authorization.AuthorizationUtil;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authentication.UnauthenticatedException;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
+import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.cdap.spi.data.transaction.TransactionRunner;
 import io.cdap.cdap.spi.data.transaction.TransactionRunners;
 import io.netty.handler.codec.http.HttpRequest;
 import java.io.IOException;
-import java.util.Base64;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * A {@link RuntimeRequestValidator} implementation that reads from the runtime table directly.
+ * A {@link RuntimeRequestValidator} implementation that trusts verified caller trust tiers and run
+ * bindings enforced via {@link InternalCallAuthorizer} when internal auth is enabled, validates
+ * {@code RUNTIME} run ownership, execution mode, and {@link RuntimeScopes}, and checks run
+ * liveness against the runtime metadata table.
  */
 public final class DirectRuntimeRequestValidator implements RuntimeRequestValidator {
 
   private static final Logger LOG = LoggerFactory.getLogger(DirectRuntimeRequestValidator.class);
-  private static final Gson GSON = new Gson();
+  private static final Set<CallerTrustTier> ALLOWED_TIERS =
+      EnumSet.of(CallerTrustTier.SYSTEM, CallerTrustTier.RUNTIME);
 
   private final boolean internalAuthEnabled;
   private final TransactionRunner txRunner;
@@ -80,24 +87,34 @@ public final class DirectRuntimeRequestValidator implements RuntimeRequestValida
   private final LoadingCache<ProgramRunId, RunLookupResult> programRunsCache;
   private final AccessEnforcer accessEnforcer;
   private final AuthenticationContext authenticationContext;
-  private final TokenManager tokenManager;
-  private final Codec<AccessToken> accessTokenCodec;
   private final RuntimeValidationReporter validationReporter;
+  private final InternalCallAuthorizer internalCallAuthorizer;
 
+  /**
+   * Constructs a {@link DirectRuntimeRequestValidator}.
+   *
+   * @param cConf cluster configuration
+   * @param txRunner transaction runner for reading local runtime metadata
+   * @param runRecordFetcher fallback remote run-record fetcher
+   * @param accessEnforcer access enforcer used when internal auth is disabled
+   * @param authenticationContext authentication context used when internal auth is disabled
+   * @param validationReporter reporter tracking runtime token validation failures
+   * @param internalCallAuthorizer authorizer enforcing {@code SYSTEM} or {@code RUNTIME} callers
+   */
   @Inject
   DirectRuntimeRequestValidator(CConfiguration cConf, TransactionRunner txRunner,
       ProgramRunRecordFetcher runRecordFetcher,
       AccessEnforcer accessEnforcer, AuthenticationContext authenticationContext,
-      TokenManager tokenManager, Codec<AccessToken> accessTokenCodec,
-      RuntimeValidationReporter validationReporter) {
+      RuntimeValidationReporter validationReporter,
+      InternalCallAuthorizer internalCallAuthorizer) {
     this.internalAuthEnabled = SecurityUtil.isInternalAuthEnabled(cConf);
-    this.txRunner = txRunner;
-    this.runRecordFetcher = runRecordFetcher;
+    this.txRunner = Objects.requireNonNull(txRunner, "txRunner");
+    this.runRecordFetcher = Objects.requireNonNull(runRecordFetcher, "runRecordFetcher");
     this.accessEnforcer = accessEnforcer;
     this.authenticationContext = authenticationContext;
-    this.tokenManager = tokenManager;
-    this.accessTokenCodec = accessTokenCodec;
-    this.validationReporter = validationReporter;
+    this.validationReporter = Objects.requireNonNull(validationReporter, "validationReporter");
+    this.internalCallAuthorizer = Objects.requireNonNull(internalCallAuthorizer,
+        "internalCallAuthorizer");
 
     // Configure the cache with expiry the poll time.
     // This helps reduce the actual lookup for a burst of requests within one poll interval,
@@ -118,11 +135,26 @@ public final class DirectRuntimeRequestValidator implements RuntimeRequestValida
   @Override
   public ValidatedRuntimeRequest validate(ProgramRunId programRunId, HttpRequest request)
       throws BadRequestException, AccessException, GoneException {
-    AccessToken runtimeToken = internalAuthEnabled ? extractRuntimeToken(request) : null;
-    if (runtimeToken == null) {
-      return validateLegacyRequest(programRunId, request);
+    if (!internalAuthEnabled) {
+      accessEnforcer.enforce(programRunId, authenticationContext.getPrincipal(),
+          StandardPermission.GET);
+      RunLookupResult urlRunResult = lookupForRequest(programRunId);
+      ProgramRunInfo runInfo = requireActiveForRequest(programRunId, urlRunResult);
+      return ValidatedRuntimeRequest.system(runInfo);
     }
-    return validateRuntimeTokenRequest(programRunId, request, runtimeToken);
+
+    VerifiedCaller caller = internalCallAuthorizer.requireTier(ALLOWED_TIERS);
+    if (caller.getTrustTier() == CallerTrustTier.SYSTEM) {
+      RunLookupResult urlRunResult = lookupForRequest(programRunId);
+      ProgramRunInfo runInfo = requireActiveForRequest(programRunId, urlRunResult);
+      return ValidatedRuntimeRequest.system(runInfo);
+    }
+    ProgramRunId boundRunId = caller.getBoundRunId().orElse(null);
+    if (boundRunId == null) {
+      throw new UnauthenticatedException(
+          "Runtime caller is missing a verified bound program run id");
+    }
+    return validateVerifiedRuntimeRun(programRunId, request, boundRunId);
   }
 
   @Override
@@ -157,46 +189,20 @@ public final class DirectRuntimeRequestValidator implements RuntimeRequestValida
     return Optional.ofNullable(loaded.getTopLevelRun());
   }
 
-  private ValidatedRuntimeRequest validateLegacyRequest(ProgramRunId urlRunId, HttpRequest request)
+  /**
+   * Validates run liveness, execution mode, URL/inner-run ownership, and persisted
+   * {@link RuntimeScopes} for a cryptographically verified {@code RUNTIME} caller bound to
+   * {@code tokenRunId}.
+   */
+  private ValidatedRuntimeRequest validateVerifiedRuntimeRun(ProgramRunId urlRunId,
+      HttpRequest request, ProgramRunId tokenRunId)
       throws BadRequestException, AccessException, GoneException {
-    // Enforce access before any local or remote run-record lookup so unauthorized calls fail fast.
-    accessEnforcer.enforce(urlRunId, authenticationContext.getPrincipal(), StandardPermission.GET);
-    RunLookupResult urlRunResult = lookupForRequest(urlRunId);
-    ProgramRunInfo runInfo = requireActiveForRequest(urlRunId, urlRunResult);
-
-    if (!internalAuthEnabled) {
-      return ValidatedRuntimeRequest.legacy(runInfo);
-    }
-
-    ProgramRunId topRun = urlRunResult.getTopLevelRun();
-    boolean hasScopesArg = urlRunId.equals(topRun)
-        ? urlRunResult.hasScopesArg() : lookupForRequest(topRun).hasScopesArg();
-    if (hasScopesArg) {
-      if (validationReporter.reportFailure(RuntimeValidationFailure.LEGACY_TOKEN, urlRunId,
-          Constants.Service.RUNTIME, request.method().name(), stripQuery(request.uri()))) {
-        throw new RuntimeTokenRefusedException(RuntimeValidationFailure.LEGACY_TOKEN,
-            "Program run " + urlRunId + " requires a runtime token");
-      }
-    }
-    return ValidatedRuntimeRequest.legacy(runInfo);
-  }
-
-  private ValidatedRuntimeRequest validateRuntimeTokenRequest(ProgramRunId urlRunId,
-      HttpRequest request, AccessToken runtimeToken)
-      throws BadRequestException, AccessException, GoneException {
-    try {
-      tokenManager.validateSecret(runtimeToken);
-    } catch (InvalidTokenException e) {
-      throw new UnauthenticatedException("Invalid runtime token", e);
-    }
-
-    ProgramRunId tokenRunId = parseTokenRunId(runtimeToken.getIdentifier().getUsername());
-    if (tokenRunId == null) {
-      throw new UnauthenticatedException("Runtime token identity is not a valid program run id");
-    }
-
     RunLookupResult tokenRunResult = lookupForRequest(tokenRunId);
     ProgramRunInfo tokenRunInfo = requireActiveForRequest(tokenRunId, tokenRunResult);
+    if (tokenRunResult.isDisallowedExecutionMode()) {
+      throw new UnauthorizedException(
+          "Program run " + tokenRunId + " is not permitted to use the Runtime Server");
+    }
 
     if (!RuntimeMonitors.isWellFormed(urlRunId)) {
       throw new BadRequestException("Program run " + urlRunId + " is not valid");
@@ -238,58 +244,6 @@ public final class DirectRuntimeRequestValidator implements RuntimeRequestValida
         Constants.Service.RUNTIME, request.method().name(), stripQuery(request.uri()))) {
       throw new RuntimeTokenRefusedException(RuntimeValidationFailure.URL_MISMATCH,
           "Program run " + urlRunId + " does not belong to token run " + tokenRunId);
-    }
-  }
-
-  /**
-   * Decodes the {@link Constants.Security.Headers#RUNTIME_TOKEN} header in memory and returns the
-   * {@link AccessToken} if it is an {@link Credential.CredentialType#INTERNAL} credential carrying
-   * a {@link UserIdentity.IdentifierType#RUNTIME} identity; otherwise returns {@code null} (legacy).
-   */
-  @Nullable
-  private AccessToken extractRuntimeToken(HttpRequest request) {
-    String authHeader = request.headers().get(Constants.Security.Headers.RUNTIME_TOKEN);
-    if (authHeader == null) {
-      return null;
-    }
-    String trimmed = authHeader.trim();
-    int idx = trimmed.indexOf(' ');
-    if (idx < 0) {
-      return null;
-    }
-    Credential.CredentialType credentialType;
-    try {
-      credentialType = Credential.CredentialType.fromQualifiedName(trimmed.substring(0, idx));
-    } catch (IllegalArgumentException e) {
-      return null;
-    }
-    if (credentialType != Credential.CredentialType.INTERNAL) {
-      return null;
-    }
-    String credentialValue = trimmed.substring(idx + 1).trim();
-    AccessToken token;
-    try {
-      token = accessTokenCodec.decode(Base64.getDecoder().decode(credentialValue));
-    } catch (Exception e) {
-      return null;
-    }
-    if (token == null || token.getIdentifier() == null
-        || token.getIdentifier().getIdentifierType() != UserIdentity.IdentifierType.RUNTIME) {
-      return null;
-    }
-    return token;
-  }
-
-  @Nullable
-  private static ProgramRunId parseTokenRunId(@Nullable String username) {
-    if (username == null) {
-      return null;
-    }
-    try {
-      ProgramRunId runId = GSON.fromJson(username, ProgramRunId.class);
-      return RuntimeMonitors.isWellFormed(runId) ? runId : null;
-    } catch (Exception e) {
-      return null;
     }
   }
 
@@ -363,28 +317,47 @@ public final class DirectRuntimeRequestValidator implements RuntimeRequestValida
 
   private RunLookupResult classifyRunRecord(RunRecordDetail runRecord, boolean fetched) {
     ProgramRunId topLevelRun = extractTopLevelRun(runRecord);
-    String rawScopes = runRecord.getSystemArgs().get(ProgramOptionConstants.RUNTIME_SCOPES);
-    // Track key presence separately from parsed scopes so unparseable scopes still reject
-    // legacy tokens.
-    boolean hasScopesArg = rawScopes != null;
+    Map<String, String> systemArgs = runRecord.getSystemArgs();
+    boolean disallowedExecutionMode = isDisallowedRuntimeServerExecutionMode(systemArgs);
+    String rawScopes = systemArgs.get(ProgramOptionConstants.RUNTIME_SCOPES);
     RuntimeScopes runtimeScopes = parseRuntimeScopes(runRecord.getProgramRunId(), rawScopes);
 
     ProgramRunStatus status = runRecord.getStatus();
     if (status.isEndState()) {
       LookupState state = fetched ? LookupState.FINISHED_FETCHED : LookupState.FINISHED_LOCAL;
-      return new RunLookupResult(state, buildRunInfo(runRecord), topLevelRun, hasScopesArg,
-          runtimeScopes);
+      return new RunLookupResult(state, buildRunInfo(runRecord), topLevelRun,
+          disallowedExecutionMode, runtimeScopes);
     }
 
     ProgramRunCluster cluster = runRecord.getCluster();
     if (status == ProgramRunStatus.PENDING
         || (cluster != null && cluster.getStatus() == ProgramRunClusterStatus.PROVISIONING)) {
-      return new RunLookupResult(LookupState.NOT_LAUNCHED, null, topLevelRun, hasScopesArg,
-          runtimeScopes);
+      return new RunLookupResult(LookupState.NOT_LAUNCHED, null, topLevelRun,
+          disallowedExecutionMode, runtimeScopes);
     }
 
     return new RunLookupResult(LookupState.ACTIVE, buildRunInfo(runRecord), topLevelRun,
-        hasScopesArg, runtimeScopes);
+        disallowedExecutionMode, runtimeScopes);
+  }
+
+  /**
+   * Returns {@code true} if {@code systemArgs} indicates an {@code ON_PREMISE}, {@code NATIVE}, or
+   * {@code TETHERING} run that must never call the Runtime Server directly.
+   */
+  private static boolean isDisallowedRuntimeServerExecutionMode(Map<String, String> systemArgs) {
+    if (systemArgs == null || systemArgs.isEmpty()) {
+      return false;
+    }
+    String clusterMode = systemArgs.get(ProgramOptionConstants.CLUSTER_MODE);
+    if (ClusterMode.ON_PREMISE.name().equalsIgnoreCase(clusterMode)) {
+      return true;
+    }
+    String profileName = systemArgs.get(SystemArguments.PROFILE_NAME);
+    if (ProfileId.NATIVE.getScopedName().equals(profileName)) {
+      return true;
+    }
+    return TetheringProvisioner.TETHERING_NAME.equals(
+        SystemArguments.getProfileProvisioner(systemArgs));
   }
 
   private static ProgramRunId extractTopLevelRun(RunRecordDetail runRecord) {
@@ -506,17 +479,17 @@ public final class DirectRuntimeRequestValidator implements RuntimeRequestValida
     private final ProgramRunInfo programRunInfo;
     @Nullable
     private final ProgramRunId topLevelRun;
-    private final boolean hasScopesArg;
+    private final boolean disallowedExecutionMode;
     @Nullable
     private final RuntimeScopes runtimeScopes;
 
     private RunLookupResult(LookupState state, @Nullable ProgramRunInfo programRunInfo,
-        @Nullable ProgramRunId topLevelRun, boolean hasScopesArg,
+        @Nullable ProgramRunId topLevelRun, boolean disallowedExecutionMode,
         @Nullable RuntimeScopes runtimeScopes) {
       this.state = state;
       this.programRunInfo = programRunInfo;
       this.topLevelRun = topLevelRun;
-      this.hasScopesArg = hasScopesArg;
+      this.disallowedExecutionMode = disallowedExecutionMode;
       this.runtimeScopes = runtimeScopes;
     }
 
@@ -538,8 +511,8 @@ public final class DirectRuntimeRequestValidator implements RuntimeRequestValida
       return topLevelRun;
     }
 
-    boolean hasScopesArg() {
-      return hasScopesArg;
+    boolean isDisallowedExecutionMode() {
+      return disallowedExecutionMode;
     }
 
     @Nullable

@@ -198,7 +198,7 @@ public class RuntimeClientServiceTest {
                   if (runCompleted.get()) {
                     throw new GoneException();
                   }
-                  return ValidatedRuntimeRequest.legacy(
+                  return ValidatedRuntimeRequest.system(
                       new ProgramRunInfo(ProgramRunStatus.RUNNING));
                 });
           }
@@ -612,7 +612,7 @@ public class RuntimeClientServiceTest {
     customValidatorRef.set((runId, req) -> {
       attempts.incrementAndGet();
       throw new RuntimeTokenRefusedException(
-          RuntimeValidationFailure.LEGACY_TOKEN, "heartbeat refused");
+          RuntimeValidationFailure.URL_MISMATCH, "heartbeat refused");
     });
 
     CConfiguration longRetryConf = CConfiguration.copy(clientCConf);
@@ -631,7 +631,7 @@ public class RuntimeClientServiceTest {
     Throwable cause = runtimeClientService.getFailureCause();
     Assert.assertTrue("Expected RuntimeTokenRefusedException, got " + cause,
         cause instanceof RuntimeTokenRefusedException);
-    Assert.assertEquals(RuntimeValidationFailure.LEGACY_TOKEN.getReason(),
+    Assert.assertEquals(RuntimeValidationFailure.URL_MISMATCH.getReason(),
         ((RuntimeTokenRefusedException) cause).getReason());
     Assert.assertEquals(1, attempts.get());
   }
@@ -646,7 +646,7 @@ public class RuntimeClientServiceTest {
         rejectedAttempts.incrementAndGet();
         throw new UnauthorizedException("unmarked forbidden");
       }
-      return ValidatedRuntimeRequest.legacy(new ProgramRunInfo(ProgramRunStatus.RUNNING));
+      return ValidatedRuntimeRequest.system(new ProgramRunInfo(ProgramRunStatus.RUNNING));
     });
 
     CConfiguration shortRetryConf = CConfiguration.copy(clientCConf);
@@ -696,7 +696,7 @@ public class RuntimeClientServiceTest {
         throw new RuntimeTokenRefusedException(
             RuntimeValidationFailure.URL_MISMATCH, "token run mismatch");
       }
-      return ValidatedRuntimeRequest.legacy(new ProgramRunInfo(ProgramRunStatus.RUNNING));
+      return ValidatedRuntimeRequest.system(new ProgramRunInfo(ProgramRunStatus.RUNNING));
     });
 
     CConfiguration longRetryConf = CConfiguration.copy(clientCConf);
@@ -749,7 +749,7 @@ public class RuntimeClientServiceTest {
         throw new RuntimeTokenRefusedException(
             RuntimeValidationFailure.MISSING_SCOPES, "missing runtime scopes");
       }
-      return ValidatedRuntimeRequest.legacy(new ProgramRunInfo(ProgramRunStatus.RUNNING));
+      return ValidatedRuntimeRequest.system(new ProgramRunInfo(ProgramRunStatus.RUNNING));
     });
 
     CConfiguration longRetryConf = CConfiguration.copy(clientCConf);
@@ -800,7 +800,7 @@ public class RuntimeClientServiceTest {
       AtomicInteger attempts = new AtomicInteger();
       customValidatorRef.set((runId, req) -> {
         if (!subRunId.equals(runId)) {
-          return ValidatedRuntimeRequest.legacy(new ProgramRunInfo(ProgramRunStatus.RUNNING));
+          return ValidatedRuntimeRequest.system(new ProgramRunInfo(ProgramRunStatus.RUNNING));
         }
         attempts.incrementAndGet();
         if (failuresLeft.getAndDecrement() > 0) {
@@ -809,7 +809,7 @@ public class RuntimeClientServiceTest {
           }
           throw (AccessException) err;
         }
-        return ValidatedRuntimeRequest.legacy(new ProgramRunInfo(ProgramRunStatus.RUNNING));
+        return ValidatedRuntimeRequest.system(new ProgramRunInfo(ProgramRunStatus.RUNNING));
       });
 
       String payload = "recovered-" + i;
@@ -849,9 +849,9 @@ public class RuntimeClientServiceTest {
       legacyClientAttempts.incrementAndGet();
       if (markedFailuresLeft.getAndDecrement() > 0) {
         throw new RuntimeTokenRefusedException(
-            RuntimeValidationFailure.LEGACY_TOKEN, "legacy token refused");
+            RuntimeValidationFailure.URL_MISMATCH, "legacy token refused");
       }
-      return ValidatedRuntimeRequest.legacy(new ProgramRunInfo(ProgramRunStatus.RUNNING));
+      return ValidatedRuntimeRequest.system(new ProgramRunInfo(ProgramRunStatus.RUNNING));
     });
     RuntimeClient legacyClient = new RuntimeClient(
         fastRetryConf, clientInjector.getInstance(RemoteClientFactory.class)) {
@@ -895,7 +895,7 @@ public class RuntimeClientServiceTest {
       if (n == 2) {
         throw new RuntimeException("old server unmarked 500");
       }
-      return ValidatedRuntimeRequest.legacy(new ProgramRunInfo(ProgramRunStatus.RUNNING));
+      return ValidatedRuntimeRequest.system(new ProgramRunInfo(ProgramRunStatus.RUNNING));
     });
     clientMessaging.getDirectMessagePublisher().publish(
         NamespaceId.SYSTEM.getNamespace(), topic, "mixed-old-server");

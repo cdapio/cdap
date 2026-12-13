@@ -152,10 +152,16 @@ public class RuntimeCallbackAllowlistTest {
     Assert.assertTrue(m7.isAllowed());
     Assert.assertEquals("my+conn", m7.getCapture("connection"));
 
-    // 8. studio GET oauth credential
-    RuntimeCallbackAllowlist.MatchResult m8 = match(STUDIO_SERVICE, "GET",
-        "/v3/namespaces/system/apps/pipeline/services/studio/methods/v1/oauth/provider/github"
-            + "/credential/cred1");
+    // 8. studio GET oauth credential (requires non-null RuntimeScopes; null scopes are denied)
+    String oauthPath = "/v3/namespaces/system/apps/pipeline/services/studio/methods/v1/oauth"
+        + "/provider/github/credential/cred1";
+    RuntimeCallbackAllowlist.MatchResult m8NullScopes = match(STUDIO_SERVICE, "GET", oauthPath);
+    Assert.assertFalse("OAuth rule must fail closed when runtimeScopes is null",
+        m8NullScopes.isAllowed());
+    Assert.assertEquals(RuntimeValidationFailure.OAUTH, m8NullScopes.getFailure());
+
+    RuntimeCallbackAllowlist.MatchResult m8 = allowlist.match(oauthPath, STUDIO_SERVICE, "GET",
+        tokenRunId, RuntimeScopes.wildcardAll());
     Assert.assertTrue(m8.isAllowed());
     Assert.assertEquals("github", m8.getCapture("provider"));
     Assert.assertEquals("cred1", m8.getCapture("credential"));
@@ -608,8 +614,8 @@ public class RuntimeCallbackAllowlistTest {
       );
 
       for (ParityCase tc : cases) {
-        RuntimeCallbackAllowlist.MatchResult allowlistResult = match(
-            tc.service, tc.method, tc.servicePath);
+        RuntimeCallbackAllowlist.MatchResult allowlistResult = allowlist.match(
+            tc.servicePath, tc.service, tc.method, tokenRunId, RuntimeScopes.wildcardAll());
         Assert.assertTrue("Allowlist should accept " + tc.servicePath,
             allowlistResult.isAllowed());
         Assert.assertEquals(tc.expectedTemplate, allowlistResult.getLogPath());

@@ -446,7 +446,8 @@ final class RuntimeProgramStatusValidator {
 
     private Action validateInnerStarting(Notification notification, Map<String, String> properties,
         ProgramRunId runId) {
-      if (!isWorkflowInnerCandidate(runId)) {
+      if (!isWorkflowInnerCandidate(runId)
+          || properties.containsKey(ProgramOptionConstants.PROGRAM_DESCRIPTOR)) {
         return recordDrop();
       }
       String rawArtifactId = properties.get(ProgramOptionConstants.PROGRAM_ARTIFACT_ID);

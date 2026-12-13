@@ -350,23 +350,18 @@ public class RemoteExecutionTwillRunnerService implements TwillRunnerService,
   }
 
   /**
-   * Generates a runtime token to talk back from the execution cluster to CDAP instance.
+   * Generates a run-bound {@link UserIdentity.IdentifierType#RUNTIME} token so the remote
+   * execution cluster can authenticate callbacks to the CDAP Runtime Server.
    */
   @VisibleForTesting
   Location generateAndSaveRuntimeToken(CConfiguration cConf, ProgramRunId programRunId,
       ProgramOptions programOpts, Location keysDir) {
     try {
       long currentTimestamp = System.currentTimeMillis();
-      UserIdentity identity;
-      if (SystemArguments.usesRuntimeToken(cConf, programOpts)) {
-        identity = new UserIdentity(TOKEN_CLAIMS_CODEC.encodeRuntimeUsername(programRunId),
-            UserIdentity.IdentifierType.RUNTIME, Collections.emptyList(),
-            currentTimestamp, currentTimestamp + DEFAULT_EXPIRATION);
-      } else {
-        identity = new UserIdentity(Constants.Security.Authentication.RUNTIME_IDENTITY,
-            UserIdentity.IdentifierType.INTERNAL, Collections.emptyList(),
-            currentTimestamp, currentTimestamp + DEFAULT_EXPIRATION);
-      }
+      UserIdentity identity = new UserIdentity(
+          TOKEN_CLAIMS_CODEC.encodeRuntimeUsername(programRunId),
+          UserIdentity.IdentifierType.RUNTIME, Collections.emptyList(),
+          currentTimestamp, currentTimestamp + DEFAULT_EXPIRATION);
       AccessToken accessToken = tokenManager.signIdentifier(identity);
       byte[] encodedAccessToken = Base64.getEncoder().encode(accessTokenCodec.encode(accessToken));
       Location location = keysDir.append(Constants.Security.Authentication.RUNTIME_TOKEN_FILE);
