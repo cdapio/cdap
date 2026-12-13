@@ -189,6 +189,22 @@ public class DatasetServiceAuthorizationTest extends DatasetServiceTestBase {
     // should be successful since ALICE has DELETE on all datasets
     dsFramework.deleteAllInstances(NamespaceId.DEFAULT);
     Assert.assertTrue(dsFramework.getInstances(NamespaceId.DEFAULT).isEmpty());
+
+    // Unprivileged external users must not be able to create or wipe datasets in system namespace
+    // or bypass RBAC using legacy system.queue.* names in user namespaces.
+    SecurityRequestContext.setUserId(ALICE.getName());
+    DatasetId systemDsId = NamespaceId.SYSTEM.dataset("unauthorizedSystemDs");
+    assertAuthorizationFailure(
+        () -> dsFramework.addInstance(Table.class.getName(), systemDsId, DatasetProperties.EMPTY),
+        "Alice must not be able to create a dataset in system namespace");
+    assertAuthorizationFailure(
+        () -> dsFramework.deleteAllInstances(NamespaceId.SYSTEM),
+        "Alice must not be able to delete all datasets in system namespace");
+    DatasetId spoofedQueueDsId = NamespaceId.DEFAULT.dataset("system.queue.spoofed");
+    assertAuthorizationFailure(
+        () -> dsFramework.addInstance(Table.class.getName(), spoofedQueueDsId,
+            DatasetProperties.EMPTY),
+        "Alice must not bypass dataset CREATE RBAC via system.queue.* naming");
   }
 
   @Test

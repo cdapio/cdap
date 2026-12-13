@@ -23,17 +23,27 @@ import io.cdap.cdap.master.environment.k8s.PodInfo;
 import io.cdap.cdap.master.spi.MasterOptionConstants;
 import io.cdap.cdap.master.spi.environment.MasterEnvironmentContext;
 import io.cdap.cdap.master.spi.environment.MasterEnvironmentRunnable;
+import io.cdap.cdap.master.spi.twill.SecretDisk;
+import io.kubernetes.client.openapi.models.V1Container;
 import io.kubernetes.client.openapi.models.V1Deployment;
 import io.kubernetes.client.openapi.models.V1Job;
 import io.kubernetes.client.openapi.models.V1ObjectMeta;
 import io.kubernetes.client.openapi.models.V1OwnerReference;
 import io.kubernetes.client.openapi.models.V1PodSecurityContext;
 import io.kubernetes.client.openapi.models.V1PodSpec;
+import io.kubernetes.client.openapi.models.V1ProjectedVolumeSource;
 import io.kubernetes.client.openapi.models.V1ResourceRequirements;
+import io.kubernetes.client.openapi.models.V1SecretProjection;
+import io.kubernetes.client.openapi.models.V1SecretVolumeSource;
 import io.kubernetes.client.openapi.models.V1Volume;
+import io.kubernetes.client.openapi.models.V1VolumeMount;
+import io.kubernetes.client.openapi.models.V1VolumeProjection;
 import java.net.URI;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -554,6 +564,134 @@ public class KubeTwillPreparerTest {
     } catch (IllegalArgumentException expected) {
       // expected
     }
+  }
+
+  @Test
+  public void testHostSecretVolumesStrippedFromUntrustedContainersAndMountedOnTrustedSidecar()
+      throws Exception {
+    List<V1Volume> hostVolumes = Arrays.asList(
+        new V1Volume().name(KubeMasterEnvironment.SECURITY_CONFIG_NAME)
+            .secret(new V1SecretVolumeSource().secretName("cdap-security-secret")),
+        new V1Volume().name("cdap-se-vol-0")
+            .secret(new V1SecretVolumeSource().secretName("custom-host-secret")),
+        new V1Volume().name("projected-secret")
+            .projected(new V1ProjectedVolumeSource().addSourcesItem(
+                new V1VolumeProjection().secret(
+                    new V1SecretProjection().name("projected-host-secret")))),
+        new V1Volume().name("cdap-conf"));
+    List<V1VolumeMount> hostMounts = Arrays.asList(
+        new V1VolumeMount().name(KubeMasterEnvironment.SECURITY_CONFIG_NAME)
+            .mountPath("/etc/cdap/security"),
+        new V1VolumeMount().name("cdap-se-vol-0").mountPath("/etc/cdap/custom-secret"),
+        new V1VolumeMount().name("projected-secret").mountPath("/etc/cdap/projected"),
+        new V1VolumeMount().name("cdap-conf").mountPath("/etc/cdap/conf"));
+    PodInfo podInfoWithSecrets = new PodInfo(
+        "test-pod-name", "test-pod-dir", "test-label-file.txt", "test-name-file.txt",
+        "test-pod-uid", "test-uid-file.txt", "test-namespace-file.txt", "test-pod-namespace",
+        Collections.emptyMap(), Collections.emptyList(), "test-pod-service-account",
+        "test-pod-runtime-class", hostVolumes, "test-pod-container-label",
+        "test-pod-container-image", hostMounts, Collections.emptyList(),
+        new V1PodSecurityContext(), "test-pod-image-pull-policy");
+
+    // 1. Non-system pod: main container must NOT receive cdap-security or cdap-se-vol-0, while
+    //    the trusted file-localizer initContainer retains them.
+    KubeTwillPreparer userPreparer = new KubeTwillPreparer(createMasterEnvironmentContext(),
+        null, "default", podInfoWithSecrets, createTwillSpecification(), createRunId("user-1"),
+        null, null, null, null);
+    userPreparer.withConfiguration(
+        Collections.singletonMap(MasterOptionConstants.RUNTIME_NAMESPACE, "tenantA"));
+    RuntimeSpecification mainSpec = new DefaultRuntimeSpecification(
+        MainRunnable.class.getSimpleName(), null, createResourceSpecification(),
+        Collections.emptyList());
+    V1PodSpec userPodSpec = userPreparer.createPodSpec(new LocalLocationFactory().create("yes"),
+        Collections.singletonMap(MainRunnable.class.getSimpleName(), mainSpec));
+
+    Set<String> userInitMounts = userPodSpec.getInitContainers().get(0).getVolumeMounts().stream()
+        .map(V1VolumeMount::getName).collect(Collectors.toSet());
+    Assert.assertTrue(userInitMounts.contains(KubeMasterEnvironment.SECURITY_CONFIG_NAME));
+    Assert.assertTrue(userInitMounts.contains("cdap-se-vol-0"));
+
+    Set<String> userMainMounts = userPodSpec.getContainers().get(0).getVolumeMounts().stream()
+        .map(V1VolumeMount::getName).collect(Collectors.toSet());
+    Assert.assertFalse("User container must not mount cdap-security",
+        userMainMounts.contains(KubeMasterEnvironment.SECURITY_CONFIG_NAME));
+    Assert.assertFalse("User container must not mount cdap-se-vol-* host secrets",
+        userMainMounts.contains("cdap-se-vol-0"));
+    Assert.assertFalse("User container must not mount projected secret volumes",
+        userMainMounts.contains("projected-secret"));
+
+    // 1b. Non-system pod calling withSecretDisk for a non-master secret or even cdap-security must
+    //     never receive master security volumes (cdap-security or cdap-se-vol-*).
+    userPreparer.withSecretDisk(MainRunnable.class.getSimpleName(),
+        new SecretDisk("tenant-secret", "/etc/cdap/tenant-secret"),
+        new SecretDisk(KubeMasterEnvironment.SECURITY_CONFIG_NAME, "/etc/cdap/security"));
+    V1PodSpec userWithSecretDiskPodSpec = userPreparer.createPodSpec(
+        new LocalLocationFactory().create("yes"),
+        Collections.singletonMap(MainRunnable.class.getSimpleName(), mainSpec));
+    Set<String> userSecretDiskMounts = userWithSecretDiskPodSpec.getContainers().get(0)
+        .getVolumeMounts().stream().map(V1VolumeMount::getName).collect(Collectors.toSet());
+    Assert.assertTrue("Non-master tenant secret disk may still be mounted",
+        userSecretDiskMounts.contains("tenant-secret"));
+    Assert.assertFalse("Non-system pod must not mount cdap-security",
+        userSecretDiskMounts.contains(KubeMasterEnvironment.SECURITY_CONFIG_NAME));
+    Assert.assertFalse("Non-system pod must not mount cdap-se-vol-* host secrets",
+        userSecretDiskMounts.contains("cdap-se-vol-0"));
+
+    // 2. Worker pod (system namespace) with untrusted main runnable + trusted sidecar opting into
+    //    withSecretDisk: untrusted main container gets neither secret volume; trusted sidecar gets
+    //    both cdap-security and cdap-se-vol-0.
+    TwillSpecification workerTwillSpec = TwillSpecification.Builder.with()
+        .setName("WORKER")
+        .withRunnable()
+        .add(new MainRunnable(), createResourceSpecification())
+        .withLocalFiles().add("cConf.xml", new URI("")).apply()
+        .add(new SidecarRunnable(), createResourceSpecification())
+        .withLocalFiles().add("cConf.xml", new URI("")).apply()
+        .anyOrder()
+        .build();
+    KubeTwillPreparer workerPreparer = new KubeTwillPreparer(createMasterEnvironmentContext(),
+        null, "default", podInfoWithSecrets, workerTwillSpec, createRunId("worker-1"),
+        null, null, null, null);
+    workerPreparer.withConfiguration(
+        Collections.singletonMap(MasterOptionConstants.RUNTIME_NAMESPACE,
+            KubeMasterEnvironment.SYSTEM_NAMESPACE));
+    workerPreparer.dependentRunnableNames(MainRunnable.class.getSimpleName(),
+        SidecarRunnable.class.getSimpleName());
+    workerPreparer.withSecretDisk(MainRunnable.class.getSimpleName(),
+        new SecretDisk("cdap-worker-secret", "/etc/cdap/worker-secret"));
+    workerPreparer.withSecretDisk(SidecarRunnable.class.getSimpleName(),
+        new SecretDisk(KubeMasterEnvironment.SECURITY_CONFIG_NAME, "/etc/cdap/security"));
+
+    RuntimeSpecification sidecarSpec = new DefaultRuntimeSpecification(
+        SidecarRunnable.class.getSimpleName(), null, createResourceSpecification(),
+        Collections.emptyList());
+    Map<String, RuntimeSpecification> workerSpecs = new LinkedHashMap<>();
+    workerSpecs.put(MainRunnable.class.getSimpleName(), mainSpec);
+    workerSpecs.put(SidecarRunnable.class.getSimpleName(), sidecarSpec);
+
+    V1PodSpec workerPodSpec = workerPreparer.createPodSpec(
+        new LocalLocationFactory().create("yes"), workerSpecs);
+    Map<String, Set<String>> mountsByContainer = new HashMap<>();
+    for (V1Container container : workerPodSpec.getContainers()) {
+      mountsByContainer.put(container.getName(), container.getVolumeMounts().stream()
+          .map(V1VolumeMount::getName).collect(Collectors.toSet()));
+    }
+    Set<String> workerMainMounts = mountsByContainer.get(
+        KubeTwillPreparer.cleanse(MainRunnable.class.getSimpleName(), 254));
+    Set<String> workerSidecarMounts = mountsByContainer.get(
+        KubeTwillPreparer.cleanse(SidecarRunnable.class.getSimpleName(), 254));
+    Assert.assertTrue("Worker container with worker secret disk receives only its own secret",
+        workerMainMounts.contains("cdap-worker-secret"));
+    Assert.assertFalse("Untrusted worker container must not mount cdap-security",
+        workerMainMounts.contains(KubeMasterEnvironment.SECURITY_CONFIG_NAME));
+    Assert.assertFalse("Untrusted worker container must not mount cdap-se-vol-*",
+        workerMainMounts.contains("cdap-se-vol-0"));
+    Assert.assertFalse("Untrusted worker container must not mount projected host secrets",
+        workerMainMounts.contains("projected-secret"));
+    Assert.assertTrue("Trusted sidecar must mount cdap-security",
+        workerSidecarMounts.contains(KubeMasterEnvironment.SECURITY_CONFIG_NAME));
+    Assert.assertTrue("Trusted sidecar must mount cdap-se-vol-*",
+        workerSidecarMounts.contains("cdap-se-vol-0"));
   }
 
   private static Map<String, String> getTwillConfigs() {

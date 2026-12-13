@@ -20,9 +20,11 @@ package io.cdap.cdap.logging.appender.remote;
 import com.google.common.hash.Hashing;
 import com.google.common.net.HttpHeaders;
 import com.google.inject.Inject;
+import com.google.inject.name.Named;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
+import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.service.RetryStrategies;
@@ -47,6 +49,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.annotation.Nullable;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericDatumWriter;
 import org.apache.avro.io.DatumWriter;
@@ -63,18 +66,37 @@ public class RemoteLogAppender extends LogAppender {
   private final CConfiguration cConf;
   private final AtomicReference<RemoteLogPublisher> publisher;
   private final RemoteClientFactory remoteClientFactory;
+  @Nullable
+  private final InternalAuthenticator serviceInternalAuthenticator;
 
+  /**
+   * Creates a {@link RemoteLogAppender} authenticated with the host process's service-internal
+   * authenticator (system in master services, worker-role in workers, runtime in program
+   * containers).
+   */
   @Inject
-  public RemoteLogAppender(CConfiguration cConf, RemoteClientFactory remoteClientFactory) {
+  public RemoteLogAppender(CConfiguration cConf, RemoteClientFactory remoteClientFactory,
+      @Named(Constants.Security.Authentication.SERVICE_INTERNAL_AUTHENTICATOR)
+      InternalAuthenticator serviceInternalAuthenticator) {
     this.remoteClientFactory = remoteClientFactory;
+    this.serviceInternalAuthenticator = serviceInternalAuthenticator;
     setName(APPENDER_NAME);
     this.cConf = cConf;
     this.publisher = new AtomicReference<>();
   }
 
+  /**
+   * Creates a {@link RemoteLogAppender} using the default authenticator on
+   * {@code remoteClientFactory}.
+   */
+  public RemoteLogAppender(CConfiguration cConf, RemoteClientFactory remoteClientFactory) {
+    this(cConf, remoteClientFactory, null);
+  }
+
   @Override
   public void start() {
-    RemoteLogPublisher publisher = new RemoteLogPublisher(cConf, remoteClientFactory);
+    RemoteLogPublisher publisher = new RemoteLogPublisher(cConf, remoteClientFactory,
+        serviceInternalAuthenticator);
     Optional.ofNullable(this.publisher.getAndSet(publisher))
         .ifPresent(Services::stopAndWait);
     Services.startAndWait(publisher);
@@ -114,7 +136,8 @@ public class RemoteLogAppender extends LogAppender {
     private final DatumWriter<List<ByteBuffer>> datumWriter;
     private final RemoteClient remoteClient;
 
-    private RemoteLogPublisher(CConfiguration cConf, RemoteClientFactory remoteClientFactory) {
+    private RemoteLogPublisher(CConfiguration cConf, RemoteClientFactory remoteClientFactory,
+        @Nullable InternalAuthenticator serviceInternalAuthenticator) {
       super(cConf.getInt(Constants.Logging.APPENDER_QUEUE_SIZE, 512),
           RetryStrategies.fromConfiguration(cConf, "system.log.process."));
       this.numPartitions = cConf.getInt(Constants.Logging.NUM_PARTITIONS);
@@ -126,9 +149,11 @@ public class RemoteLogAppender extends LogAppender {
       // not using ThreadLocal for datumWriter
       this.datumWriter = new GenericDatumWriter<>(
           Schema.createArray(Schema.create(Schema.Type.BYTES)));
-      this.remoteClient = remoteClientFactory.createRemoteClient(Constants.Service.LOGSAVER,
-          new DefaultHttpRequestConfig(false),
-          "/v1/logs");
+      this.remoteClient = serviceInternalAuthenticator == null
+          ? remoteClientFactory.createRemoteClient(Constants.Service.LOGSAVER,
+              new DefaultHttpRequestConfig(false), "/v1/logs")
+          : remoteClientFactory.createRemoteClient(Constants.Service.LOGSAVER,
+              new DefaultHttpRequestConfig(false), "/v1/logs", serviceInternalAuthenticator);
     }
 
     @Override
