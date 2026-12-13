@@ -16,6 +16,7 @@
 
 package io.cdap.cdap.common.security.auth;
 
+import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.proto.ProgramType;
 import io.cdap.cdap.proto.id.ApplicationId;
@@ -178,7 +179,6 @@ public class EndpointAuthPolicyAndVerifiersTest {
         .setAllowedOAuthCredential("github/cred1")
         .setReadOnlyDelegation(true)
         .setUserIp("10.0.0.1")
-        .setLegacyRuntimeToken(true)
         .setCredentialDigest("sha256-digest")
         .build();
 
@@ -190,7 +190,6 @@ public class EndpointAuthPolicyAndVerifiersTest {
     Assert.assertEquals(original.getBoundRunId(), withNewCred.getBoundRunId());
     Assert.assertEquals(original.getTaskId(), withNewCred.getTaskId());
     Assert.assertTrue(withNewCred.isReadOnlyDelegation());
-    Assert.assertTrue(withNewCred.isLegacyRuntimeToken());
   }
 
   @Test
@@ -212,7 +211,7 @@ public class EndpointAuthPolicyAndVerifiersTest {
         .allowDirectTiers(EnumSet.of(CallerTrustTier.RUNTIME))
         .allowWorkerWrappedExternal(WorkerScope.TASK_WORKER)
         .allowWorkerWrappedTaskDelegation(WorkerScope.PREVIEW_RUNNER)
-        .enableRuntimeTokenIdentityDerivation(true)
+        .enableRuntimeTokenIdentityDerivation()
         .build();
 
     Assert.assertFalse(rule.isAllowAnonymous());
@@ -223,7 +222,6 @@ public class EndpointAuthPolicyAndVerifiersTest {
     Assert.assertEquals(EnumSet.of(WorkerScope.PREVIEW_RUNNER),
         rule.getAllowedWorkerTaskDelegationScopes());
     Assert.assertTrue(rule.isRuntimeTokenIdentityDerivation());
-    Assert.assertTrue(rule.isLegacyRuntimeTokenAllowed());
 
     Assert.assertFalse(rule.isAllowed(
         new VerifiedCaller.Builder(CallerTrustTier.ANONYMOUS, "").build()));
@@ -249,7 +247,7 @@ public class EndpointAuthPolicyAndVerifiersTest {
         .allowDirectTiers(CallerTrustTier.SYSTEM, CallerTrustTier.RUNTIME)
         .allowWorkerWrappedExternal(WorkerScope.TASK_WORKER)
         .allowWorkerWrappedTaskDelegation(WorkerScope.PREVIEW_RUNNER)
-        .enableRuntimeTokenIdentityDerivation(true)
+        .enableRuntimeTokenIdentityDerivation()
         .build();
     EndpointAuthRule diffRule = new EndpointAuthRule.Builder()
         .allowDirectTiers(CallerTrustTier.SYSTEM).build();
@@ -527,6 +525,9 @@ public class EndpointAuthPolicyAndVerifiersTest {
     // UntrustedWorkerDispatchVerifier
     EndpointAuthRule workerDispatchRule = new EndpointAuthRule.Builder()
         .allowWorkerWrappedExternal(WorkerScope.TASK_WORKER)
+        .allowWorkerWrappedExternal(WorkerScope.PREVIEW_RUNNER)
+        .allowWorkerWrappedTaskDelegation(WorkerScope.TASK_WORKER)
+        .allowWorkerWrappedTaskDelegation(WorkerScope.PREVIEW_RUNNER)
         .build();
     UntrustedWorkerDispatchVerifier workerVerifier =
         new UntrustedWorkerDispatchVerifier(new NoOpDispatchSignatureVerifier());
@@ -539,20 +540,46 @@ public class EndpointAuthPolicyAndVerifiersTest {
     VerifiedCaller dispatched = workerVerifier.verify(
         new AuthenticationRequest.Builder("POST", "/run", "/run")
             .setUserId("alice")
-            .setRuntimeTokenHeader("CDAP-External-Encrypted w1:abc")
+            .setRuntimeTokenHeader("CDAP-External-Encrypted w1:TW:abc")
+            .setHeaders(Collections.singletonMap(
+                Constants.Security.Headers.TASK_ID, Collections.singletonList("task-99")))
             .setUserIp("10.0.0.2")
             .build(), workerDispatchRule);
     Assert.assertEquals(CallerTrustTier.EXTERNAL_USER, dispatched.getTrustTier());
     Assert.assertEquals("alice", dispatched.getPrincipalName());
     Assert.assertEquals(WorkerScope.TASK_WORKER, dispatched.getDelegatedViaWorker().orElse(null));
+    Assert.assertEquals("task-99", dispatched.getTaskId().orElse(null));
     Assert.assertEquals(Credential.CredentialType.EXTERNAL_ENCRYPTED,
         dispatched.getCredential().orElse(null).getType());
+    VerifiedCaller previewDelegation = workerVerifier.verify(
+        new AuthenticationRequest.Builder("POST", "/run", "/run")
+            .setUserId("task-delegation")
+            .setRuntimeTokenHeader("CDAP-Internal w1:PR:delegation")
+            .build(), workerDispatchRule);
+    Assert.assertEquals(CallerTrustTier.TASK_DELEGATION, previewDelegation.getTrustTier());
+    Assert.assertEquals(WorkerScope.PREVIEW_RUNNER,
+        previewDelegation.getDelegatedViaWorker().orElse(null));
     assertUnauthorized(() -> workerVerifier.verify(
         new AuthenticationRequest.Builder("POST", "/run", "/run")
             .setUserId("alice")
-            .setRuntimeTokenHeader("CDAP-External-Encrypted w1:abc")
+            .setRuntimeTokenHeader("CDAP-External-Encrypted w1:TW:abc")
             .build(), sysRule));
 
+    // Unwrapped external or internal credentials (missing w1:TW: / w1:PR: prefix) MUST fail 401
+    assertUnauthenticated(() -> workerVerifier.verify(
+        new AuthenticationRequest.Builder("POST", "/run", "/run")
+            .setUserId("alice")
+            .setRuntimeTokenHeader("CDAP-External-Encrypted w1:abc")
+            .build(), workerDispatchRule));
+    assertUnauthenticated(() -> workerVerifier.verify(
+        new AuthenticationRequest.Builder("POST", "/run", "/run")
+            .setUserId("alice")
+            .setRuntimeTokenHeader("CDAP-External-Encrypted raw-cipher")
+            .build(), workerDispatchRule));
+    assertUnauthenticated(() -> workerVerifier.verify(
+        new AuthenticationRequest.Builder("POST", "/run", "/run")
+            .setUserId("cdap")
+            .setRuntimeTokenHeader("CDAP-Internal tok").build(), workerDispatchRule));
     assertUnauthenticated(() -> workerVerifier.verify(
         new AuthenticationRequest.Builder("POST", "/run", "/run")
             .setRuntimeTokenHeader("CDAP-Internal tok").build(), workerDispatchRule));
@@ -563,7 +590,7 @@ public class EndpointAuthPolicyAndVerifiersTest {
     assertUnauthenticated(() -> workerVerifier.verify(
         new AuthenticationRequest.Builder("POST", "/run", "/run")
             .setUserId("alice")
-            .setRuntimeTokenHeader("CDAP-External-Encrypted w1:bad space").build(),
+            .setRuntimeTokenHeader("CDAP-External-Encrypted w1:TW:bad space").build(),
         workerDispatchRule));
     assertUnauthenticated(() -> workerVerifier.verify(
         new AuthenticationRequest.Builder("POST", "/run", "/run")

@@ -17,8 +17,6 @@ package io.cdap.cdap.datapipeline;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import io.cdap.cdap.api.security.store.SecureStoreInfo;
-import io.cdap.cdap.common.conf.Constants;
-import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
 import io.cdap.cdap.datapipeline.oauth.AuthType;
 import io.cdap.cdap.datapipeline.oauth.OAuthAccessToken;
 import io.cdap.cdap.datapipeline.oauth.OAuthProvider;
@@ -30,7 +28,6 @@ import io.cdap.cdap.security.store.SecureStoreService;
 import io.cdap.cdap.test.TestConfiguration;
 import io.cdap.common.http.HttpMethod;
 import io.cdap.common.http.HttpRequest;
-import io.cdap.common.http.HttpRequests;
 import io.cdap.common.http.HttpResponse;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HttpResponder;
@@ -431,11 +428,7 @@ public class OAuthServiceTest extends DataPipelineServiceTest {
     URL url = serviceURI
         .resolve(String.format("v1/oauth/%s", endpoint))
         .toURL();
-    HttpRequest.Builder builder = HttpRequest.builder(HttpMethod.DELETE, url);
-    if (user != null) {
-      builder.addHeader(Constants.Security.Headers.USER_ID, user);
-    }
-    return HttpRequests.execute(builder.build(), new DefaultHttpRequestConfig(false));
+    return executeAuthenticatedHttp(HttpRequest.builder(HttpMethod.DELETE, url), user);
   }
 
   @Test
@@ -558,11 +551,7 @@ public class OAuthServiceTest extends DataPipelineServiceTest {
     URL url = serviceURI
         .resolve(String.format("v1/oauth/%s", endpoint))
         .toURL();
-    HttpRequest.Builder builder = HttpRequest.builder(HttpMethod.GET, url);
-    if (user != null) {
-      builder.addHeader(Constants.Security.Headers.USER_ID, user);
-    }
-    return HttpRequests.execute(builder.build(), new DefaultHttpRequestConfig(false));
+    return executeAuthenticatedHttp(HttpRequest.builder(HttpMethod.GET, url), user);
   }
 
   private <T> T makeGetCall(String endpoint, Class<T> clazz) throws IOException {
@@ -577,10 +566,7 @@ public class OAuthServiceTest extends DataPipelineServiceTest {
         .toURL();
     HttpRequest.Builder builder = HttpRequest.builder(HttpMethod.PUT, url)
         .withBody(GSON.toJson(body));
-    if (user != null) {
-      builder.addHeader(Constants.Security.Headers.USER_ID, user);
-    }
-    return HttpRequests.execute(builder.build(), new DefaultHttpRequestConfig(false));
+    return executeAuthenticatedHttp(builder, user);
   }
 
   @Test
