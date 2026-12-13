@@ -621,9 +621,9 @@ public abstract class DistributedProgramRunner implements ProgramRunner, Program
       // Disable transaction support
       result.setBoolean(Constants.Transaction.TX_ENABLED, false);
 
-      // Disable remote authorization enforcement in the container when using a run-scoped
-      // runtime token.
-      if (SystemArguments.usesRuntimeToken(cConf, programOptions)) {
+      // Disable remote authorization enforcement in the isolated container when internal auth is
+      // enabled; callbacks are enforced server-side using the run-bound RUNTIME token.
+      if (SecurityUtil.isInternalAuthEnabled(cConf)) {
         result.setBoolean(Constants.Security.Authorization.ENABLED, false);
       }
 

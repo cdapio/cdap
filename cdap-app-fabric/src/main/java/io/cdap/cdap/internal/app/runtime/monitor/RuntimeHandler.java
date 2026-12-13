@@ -92,6 +92,10 @@ public class RuntimeHandler extends AbstractHttpHandler {
   private final Location eventLogsBaseLocation;
   private final Set<String> allowedTopics;
 
+  /**
+   * Constructs a {@link RuntimeHandler} with HTTP audit-log topics unconditionally excluded from
+   * the allowed runtime relay topic set and per-message payload validation enabled.
+   */
   @Inject
   RuntimeHandler(CConfiguration cConf, MessagingService messagingService,
       RemoteExecutionLogProcessor logProcessor, RuntimeRequestValidator requestValidator,
@@ -108,7 +112,41 @@ public class RuntimeHandler extends AbstractHttpHandler {
     this.eventLogsEnabled = cConf.getBoolean(Constants.AppFabric.SPARK_EVENT_LOGS_ENABLED);
     this.eventLogsBaseLocation = locationFactory.create(
         cConf.get(Constants.AppFabric.SPARK_EVENT_LOGS_DIR));
-    this.allowedTopics = new HashSet<>(RuntimeMonitors.createTopicNameList(cConf));
+    this.allowedTopics = buildAllowedTopics(cConf);
+  }
+
+  /**
+   * Builds the allowed runtime relay topics while unconditionally removing HTTP audit-log topics
+   * (exact match or numeric partition suffixes {@code <topic><digits>}). Dataset access audit
+   * messages on {@link Constants.Audit#TOPIC} remain gated by {@link RuntimeMessageValidator}.
+   */
+  private Set<String> buildAllowedTopics(CConfiguration cConf) {
+    Set<String> topics = new HashSet<>(RuntimeMonitors.createTopicNameList(cConf));
+    String auditLogEventTopic = cConf.getTrimmed(Constants.AuditLogging.AUDIT_LOG_EVENT_TOPIC);
+    if (auditLogEventTopic != null && !auditLogEventTopic.isEmpty()) {
+      topics.removeIf(t -> isAuditLogTopic(t, auditLogEventTopic));
+    }
+    return topics;
+  }
+
+  /**
+   * Returns {@code true} if {@code topic} equals {@code baseTopic} or is a numeric partition
+   * ({@code <baseTopic><digits>}) of {@code baseTopic}.
+   */
+  private static boolean isAuditLogTopic(String topic, String baseTopic) {
+    if (!topic.startsWith(baseTopic)) {
+      return false;
+    }
+    if (topic.length() == baseTopic.length()) {
+      return true;
+    }
+    for (int i = baseTopic.length(); i < topic.length(); i++) {
+      char c = topic.charAt(i);
+      if (c < '0' || c > '9') {
+        return false;
+      }
+    }
+    return true;
   }
 
   @Override
