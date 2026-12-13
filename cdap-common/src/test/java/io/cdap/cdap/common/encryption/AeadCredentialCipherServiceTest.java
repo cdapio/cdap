@@ -38,9 +38,9 @@ import org.junit.Before;
 import org.junit.Test;
 
 /**
- * Unit tests for {@link AeadCredentialCipherService} covering Layer-1 verbatim UTF-8 user binding,
- * delimiter-injection resistance, Layer-2 {@code w1:} worker envelope binding/expiry, fail-closed
- * behavior when disabled, and eager startup self-testing.
+ * Unit tests for {@link AeadCredentialCipherService} covering user-bound encrypted external
+ * credentials with authenticated TTL, delimiter-injection resistance, {@code w1:} worker envelope
+ * binding/expiry, fail-closed behavior when disabled, and eager startup self-testing.
  */
 public class AeadCredentialCipherServiceTest {
 
@@ -57,12 +57,13 @@ public class AeadCredentialCipherServiceTest {
   }
 
   /**
-   * Verifies that Layer-1 wrapping round-trips for the same user and rejects cross-user replay,
-   * case changes, whitespace mutations, and delimiter injection attempts.
+   * Verifies that user-bound external credential wrapping round-trips for the same user, enforces
+   * its authenticated TTL, and rejects cross-user replay, case changes, whitespace mutations, and
+   * non-positive TTLs.
    */
   @Test
-  public void testLayer1VerbatimUserBindingAndCrossUserReplayRejection() throws Exception {
-    Credential encrypted = service.wrapExternalCredential("alice", "oauth-token-123");
+  public void testExternalCredentialUserBindingTtlAndCrossUserReplayRejection() throws Exception {
+    Credential encrypted = service.wrapExternalCredential("alice", "oauth-token-123", 30_000L);
     Assert.assertEquals(Credential.CredentialType.EXTERNAL_ENCRYPTED, encrypted.getType());
     Assert.assertFalse(service.isWorkerWrappedValue(encrypted.getValue()));
 
@@ -74,6 +75,12 @@ public class AeadCredentialCipherServiceTest {
     assertCipherFailure(() -> service.unwrapExternalCredential("Alice", encrypted));
     assertCipherFailure(() -> service.unwrapExternalCredential("alice ", encrypted));
     assertCipherFailure(() -> service.unwrapExternalCredential(" alice", encrypted));
+    assertCipherFailure(() -> service.wrapExternalCredential("alice", "oauth-token-123", 0L));
+    assertCipherFailure(() -> service.wrapExternalCredential("alice", "oauth-token-123", -1L));
+
+    // Advancing clock past TTL must fail closed.
+    clock.set(Instant.ofEpochMilli(clock.millis() + 30_001L));
+    assertCipherFailure(() -> service.unwrapExternalCredential("alice", encrypted));
   }
 
   /**
@@ -98,21 +105,22 @@ public class AeadCredentialCipherServiceTest {
   }
 
   /**
-   * Verifies that Layer-2 {@code w1:} worker envelopes bind role scope, verbatim userId, namespace,
-   * taskId, and expiry, and reject tampering, cross-user replay, and double-wrapping.
+   * Verifies that {@code w1:} worker envelopes bind role scope, verbatim userId, namespace,
+   * taskId, and expiry, re-wrap inner encrypted external credentials to match the worker envelope
+   * expiry, and reject tampering, cross-user replay, and double-wrapping.
    */
   @Test
   public void testWorkerEnvelopeWrapUnwrapAndExpiry() throws Exception {
-    Credential layer1 = service.wrapExternalCredential("alice", "secret-bearer");
+    Credential encryptedUser = service.wrapExternalCredential("alice", "secret-bearer", 10_000L);
     WorkerWrapContext ctx = new WorkerWrapContext("ns1", "task-42", clock.millis() + 60_000L);
 
     WrappedWorkerCredential wrapped = service.wrapForWorker(
-        WorkerScope.TASK_WORKER, "alice", layer1, ctx);
+        WorkerScope.TASK_WORKER, "alice", encryptedUser, ctx);
     Assert.assertEquals(Credential.CredentialType.EXTERNAL_ENCRYPTED, wrapped.getWireType());
     Assert.assertTrue(wrapped.getWireValue().startsWith("w1:TW:"));
     Assert.assertTrue(service.isWorkerWrappedValue(wrapped.getWireValue()));
 
-    // Layer-1 unwrap must refuse w1: worker envelopes.
+    // Direct external credential unwrap must refuse w1: worker envelopes.
     assertCipherFailure(() -> service.unwrapExternalCredential(
         "alice", new Credential(wrapped.getWireValue(), Credential.CredentialType.EXTERNAL_ENCRYPTED)));
 
@@ -121,12 +129,17 @@ public class AeadCredentialCipherServiceTest {
         WorkerScope.PREVIEW_RUNNER, "alice",
         new Credential(wrapped.getWireValue(), Credential.CredentialType.EXTERNAL_ENCRYPTED), ctx));
 
+    // Advance past the original 10s edge TTL (still within 60s worker envelope TTL): both outer
+    // w1: envelope and re-wrapped inner EXTERNAL_ENCRYPTED credential remain valid.
+    clock.set(Instant.ofEpochMilli(clock.millis() + 30_000L));
     UnwrappedWorkerCredential unwrapped = service.unwrapForWorker("alice", wrapped.getWireValue());
     Assert.assertEquals(WorkerScope.TASK_WORKER, unwrapped.getWorkerScope());
     Assert.assertEquals("ns1", unwrapped.getNamespace());
     Assert.assertEquals("task-42", unwrapped.getTaskId());
-    Assert.assertEquals(layer1.getType(), unwrapped.getInnerCredential().getType());
-    Assert.assertEquals(layer1.getValue(), unwrapped.getInnerCredential().getValue());
+    Assert.assertEquals(Credential.CredentialType.EXTERNAL_ENCRYPTED,
+        unwrapped.getInnerCredential().getType());
+    Assert.assertEquals("secret-bearer",
+        service.unwrapExternalCredential("alice", unwrapped.getInnerCredential()).getValue());
 
     // Role code tamper from w1:TW: to w1:PR: must fail AEAD AD verification.
     String tamperedRole = "w1:PR:" + wrapped.getWireValue().substring("w1:TW:".length());
@@ -135,9 +148,11 @@ public class AeadCredentialCipherServiceTest {
     // Cross-user replay must fail AEAD AD verification.
     assertCipherFailure(() -> service.unwrapForWorker("bob", wrapped.getWireValue()));
 
-    // Advancing clock past expiry must fail closed.
-    clock.set(Instant.ofEpochMilli(clock.millis() + 60_001L));
+    // Advancing clock past the 60s expiry must fail closed for both outer and inner credentials.
+    clock.set(Instant.ofEpochMilli(clock.millis() + 30_001L));
     assertCipherFailure(() -> service.unwrapForWorker("alice", wrapped.getWireValue()));
+    assertCipherFailure(() -> service.unwrapExternalCredential("alice",
+        unwrapped.getInnerCredential()));
   }
 
   /**
@@ -212,7 +227,7 @@ public class AeadCredentialCipherServiceTest {
 
   /**
    * Verifies real AES-256-GCM AEAD interoperability (real GCM tag + associated data) for self-test,
-   * Layer-1 wrap/unwrap, and Layer-2 {@code w1:} worker envelopes.
+   * encrypted external credential wrap/unwrap, and {@code w1:} worker envelopes.
    */
   @Test
   public void testRealAesGcmAeadInteroperability() throws Exception {
@@ -260,17 +275,21 @@ public class AeadCredentialCipherServiceTest {
     AeadCredentialCipherService gcmService = new AeadCredentialCipherService(aesGcm, true, clock);
     gcmService.verifySelfTest();
 
-    Credential l1 = gcmService.wrapExternalCredential("alice", "real-gcm-token");
+    Credential encryptedUser = gcmService.wrapExternalCredential("alice", "real-gcm-token");
     Assert.assertEquals("real-gcm-token",
-        gcmService.unwrapExternalCredential("alice", l1).getValue());
-    assertCipherFailure(() -> gcmService.unwrapExternalCredential("bob", l1));
+        gcmService.unwrapExternalCredential("alice", encryptedUser).getValue());
+    assertCipherFailure(() -> gcmService.unwrapExternalCredential("bob", encryptedUser));
 
-    WrappedWorkerCredential l2 = gcmService.wrapForWorker(WorkerScope.PREVIEW_RUNNER, "alice", l1,
+    WrappedWorkerCredential workerEnvelope = gcmService.wrapForWorker(
+        WorkerScope.PREVIEW_RUNNER, "alice", encryptedUser,
         new WorkerWrapContext("default", "prev-1", clock.millis() + 30_000L));
-    UnwrappedWorkerCredential unwrapped = gcmService.unwrapForWorker("alice", l2.getWireValue());
+    UnwrappedWorkerCredential unwrapped = gcmService.unwrapForWorker(
+        "alice", workerEnvelope.getWireValue());
     Assert.assertEquals(WorkerScope.PREVIEW_RUNNER, unwrapped.getWorkerScope());
-    Assert.assertEquals(l1.getType(), unwrapped.getInnerCredential().getType());
-    Assert.assertEquals(l1.getValue(), unwrapped.getInnerCredential().getValue());
+    Assert.assertEquals(Credential.CredentialType.EXTERNAL_ENCRYPTED,
+        unwrapped.getInnerCredential().getType());
+    Assert.assertEquals("real-gcm-token",
+        gcmService.unwrapExternalCredential("alice", unwrapped.getInnerCredential()).getValue());
   }
 
   private void assertCipherFailure(ThrowingRunnable action) {

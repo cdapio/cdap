@@ -35,7 +35,7 @@ import java.util.Objects;
 public final class DefaultInternalSystemContextRunner implements InternalSystemContextRunner {
 
   @Override
-  public <T, E extends Exception> T runAsSystem(ScopedAction<T, E> action) throws E {
+  public <T, E extends Throwable> T runAsSystem(ScopedAction<T, E> action) throws E {
     Objects.requireNonNull(action, "action");
     VerifiedCaller priorCaller = VerifiedCallerContext.get().orElse(null);
     String priorUserId = SecurityRequestContext.getUserId();

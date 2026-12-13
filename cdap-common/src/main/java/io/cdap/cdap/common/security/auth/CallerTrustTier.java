@@ -27,8 +27,8 @@ public enum CallerTrustTier {
   SYSTEM,
 
   /**
-   * Authenticated end user carrying either a direct Layer-1 credential or a verified worker-wrapped
-   * Layer-2 credential.
+   * Authenticated end user carrying either a direct credential or a verified worker-wrapped
+   * credential envelope.
    */
   EXTERNAL_USER,
 
