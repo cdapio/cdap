@@ -20,20 +20,16 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.inject.Inject;
 import com.google.inject.assistedinject.Assisted;
-import com.google.inject.name.Named;
 import io.cdap.cdap.api.artifact.ApplicationClass;
 import io.cdap.cdap.api.data.schema.Schema;
-import io.cdap.cdap.api.metrics.MetricsCollectionService;
 import io.cdap.cdap.api.plugin.Requirements;
 import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
 import io.cdap.cdap.app.deploy.ConfigResponse;
 import io.cdap.cdap.app.deploy.Configurator;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
-import io.cdap.cdap.common.encryption.AeadCipher;
-import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
-import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.internal.remote.RemoteTaskExecutor;
+import io.cdap.cdap.common.internal.remote.RemoteTaskExecutorFactory;
 import io.cdap.cdap.internal.app.ApplicationSpecificationAdapter;
 import io.cdap.cdap.internal.app.deploy.pipeline.AppDeploymentInfo;
 import io.cdap.cdap.internal.app.runtime.artifact.ApplicationClassCodec;
@@ -58,19 +54,20 @@ public class RemoteConfigurator implements Configurator {
   private final AppDeploymentInfo deploymentInfo;
   private final RemoteTaskExecutor remoteTaskExecutor;
 
+  /**
+   * Creates a {@link RemoteConfigurator} backed by an injected {@link RemoteTaskExecutorFactory}.
+   */
   @Inject
-  public RemoteConfigurator(CConfiguration cConf, MetricsCollectionService metricsCollectionService,
+  public RemoteConfigurator(CConfiguration cConf,
       @Assisted AppDeploymentInfo deploymentInfo,
-      RemoteClientFactory remoteClientFactory,
-      @Named(UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION) AeadCipher userEncryptionAeadCipher) {
+      RemoteTaskExecutorFactory remoteTaskExecutorFactory) {
     this.deploymentInfo = deploymentInfo;
     int connectTimeout = cConf.getInt(
         Constants.TaskWorker.CONFIGURATOR_HTTP_CLIENT_CONNECTION_TIMEOUT_MS);
     int readTimeout = cConf.getInt(Constants.TaskWorker.CONFIGURATOR_HTTP_CLIENT_READ_TIMEOUT_MS);
     HttpRequestConfig httpRequestConfig = new HttpRequestConfig(connectTimeout, readTimeout, false);
-    this.remoteTaskExecutor = new RemoteTaskExecutor(cConf, metricsCollectionService,
-        remoteClientFactory,
-        RemoteTaskExecutor.Type.TASK_WORKER, httpRequestConfig, userEncryptionAeadCipher);
+    this.remoteTaskExecutor = remoteTaskExecutorFactory.create(
+        RemoteTaskExecutor.Type.TASK_WORKER, httpRequestConfig);
   }
 
   @Override

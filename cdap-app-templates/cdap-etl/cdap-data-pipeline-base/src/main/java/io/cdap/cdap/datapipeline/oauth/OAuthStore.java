@@ -39,6 +39,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 
@@ -339,19 +340,22 @@ public class OAuthStore {
   }
 
   public static String getClientCredsKey(String oauthProvider) {
-    return String.format("%s-%s", CLIENT_CREDS_KEY_PREFIX, oauthProvider.toLowerCase());
+    return String.format("%s-%s", CLIENT_CREDS_KEY_PREFIX, oauthProvider.toLowerCase(Locale.ROOT));
   }
 
   public static String getRefreshTokenKey(String oauthProvider, String credentialId) {
-    return String.format("%s-%s-%s", REFRESH_TOKEN_KEY_PREFIX, oauthProvider.toLowerCase(), credentialId.toLowerCase());
+    return String.format("%s-%s-%s", REFRESH_TOKEN_KEY_PREFIX,
+        oauthProvider.toLowerCase(Locale.ROOT), credentialId.toLowerCase(Locale.ROOT));
   }
 
   private static String getAccessTokenKey(String oauthProvider, String credentialId) {
-    return String.format("%s-%s-%s", ACCESS_TOKEN_KEY_PREFIX, oauthProvider.toLowerCase(), credentialId.toLowerCase());
+    return String.format("%s-%s-%s", ACCESS_TOKEN_KEY_PREFIX,
+        oauthProvider.toLowerCase(Locale.ROOT), credentialId.toLowerCase(Locale.ROOT));
   }
 
   private static String getPKCEKey(String oauthProvider, String state) {
-    return String.format("%s-%s-%s", PKCE_KEY_PREFIX, oauthProvider.toLowerCase(), state.toLowerCase());
+    return String.format("%s-%s-%s", PKCE_KEY_PREFIX,
+        oauthProvider.toLowerCase(Locale.ROOT), state.toLowerCase(Locale.ROOT));
   }
 
   private static List<Field<?>> getKey(String name) {

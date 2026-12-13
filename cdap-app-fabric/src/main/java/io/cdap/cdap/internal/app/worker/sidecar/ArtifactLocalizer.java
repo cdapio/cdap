@@ -23,6 +23,7 @@ import io.cdap.cdap.api.retry.RetryableException;
 import io.cdap.cdap.common.ArtifactNotFoundException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.lang.jar.BundleJarUtil;
@@ -33,6 +34,8 @@ import io.cdap.cdap.common.utils.DirUtils;
 import io.cdap.cdap.internal.app.runtime.artifact.ArtifactManagerFactory;
 import io.cdap.cdap.proto.id.ArtifactId;
 import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.security.impersonation.SecurityUtil;
+import io.cdap.cdap.security.spi.authentication.UnauthenticatedException;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -44,6 +47,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.locks.Lock;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -90,7 +94,10 @@ public class ArtifactLocalizer extends AbstractArtifactLocalizer {
 
   private final CConfiguration cConf;
   private final ArtifactManagerFactory artifactManagerFactory;
+  private final RemoteClientFactory remoteClientFactory;
   private final RemoteClient remoteClient;
+  private final boolean workerSidecarMode;
+  private final boolean internalAuthEnabled;
 
   /**
    * Constructor for ArtifactLocalizer.
@@ -102,6 +109,9 @@ public class ArtifactLocalizer extends AbstractArtifactLocalizer {
         RetryStrategies.fromConfiguration(cConf, Constants.Service.TASK_WORKER + "."));
     this.cConf = cConf;
     this.artifactManagerFactory = artifactManagerFactory;
+    this.remoteClientFactory = remoteClientFactory;
+    this.workerSidecarMode = WorkerTokenIssuer.resolveWorkerSidecarRole(cConf) != null;
+    this.internalAuthEnabled = SecurityUtil.isInternalAuthEnabled(cConf);
     // TODO (CDAP-18047) verify SSL cert should be enabled.
     this.remoteClient = remoteClientFactory.createRemoteClient(Constants.Service.APP_FABRIC_HTTP,
         RemoteClientFactory.NO_VERIFY_HTTP_REQUEST_CONFIG,
@@ -118,7 +128,23 @@ public class ArtifactLocalizer extends AbstractArtifactLocalizer {
    * @throws Exception if there was an unexpected error
    */
   public File getArtifact(ArtifactId artifactId) throws Exception {
-    return Retries.callWithRetries(() -> fetchArtifact(artifactId), retryStrategy);
+    return getArtifact(artifactId, CallerAuthHeaders.EMPTY);
+  }
+
+  /**
+   * Gets the local cached jar for the given artifact using caller-scoped authentication when
+   * running in worker-sidecar mode.
+   *
+   * @param artifactId artifact identifier to localize
+   * @param callerHeaders inbound caller authentication headers from the loopback request
+   * @return local path to the cached artifact jar
+   * @throws Exception if fetching, authenticating, or caching fails
+   */
+  File getArtifact(ArtifactId artifactId, CallerAuthHeaders callerHeaders) throws Exception {
+    RemoteClient clientForFetch = resolveRemoteClient(artifactId, callerHeaders);
+    File artifactDir = getArtifactDirLocation(artifactId);
+    return Retries.callWithRetries(() -> fetchArtifact(artifactId, clientForFetch, artifactDir),
+        retryStrategy);
   }
 
   /**
@@ -133,7 +159,21 @@ public class ArtifactLocalizer extends AbstractArtifactLocalizer {
    * @throws Exception if there was an unexpected error
    */
   public File getAndUnpackArtifact(ArtifactId artifactId) throws Exception {
-    File jarLocation = getArtifact(artifactId);
+    return getAndUnpackArtifact(artifactId, CallerAuthHeaders.EMPTY);
+  }
+
+  /**
+   * Gets and unpacks the given artifact using caller-scoped authentication when running in
+   * worker-sidecar mode.
+   *
+   * @param artifactId artifact identifier to localize and unpack
+   * @param callerHeaders inbound caller authentication headers from the loopback request
+   * @return local directory containing the unpacked artifact files
+   * @throws Exception if fetching, authenticating, or unpacking fails
+   */
+  File getAndUnpackArtifact(ArtifactId artifactId, CallerAuthHeaders callerHeaders)
+      throws Exception {
+    File jarLocation = getArtifact(artifactId, callerHeaders);
     File unpackDir = getUnpackLocalPath(artifactId,
         Long.parseLong(jarLocation.getName().split("\\.")[0]));
     if (unpackDir.exists()) {
@@ -187,6 +227,47 @@ public class ArtifactLocalizer extends AbstractArtifactLocalizer {
     return fetchArtifact(artifactId, remoteClient, artifactDir);
   }
 
+  /**
+   * Resolves the {@link RemoteClient} to fetch the target artifact for an inbound loopback request.
+   * Whenever the loopback caller provides credentials, those headers are forwarded directly to
+   * AppFabric (preserving caller identity/RBAC and avoiding {@code SystemAuthenticationContext}
+   * calls on a {@code LOOPBACK_LOCAL} request thread). In worker-sidecar mode with internal auth
+   * enabled, missing caller credentials fail closed and NEVER escalate to the sidecar's
+   * {@code SYSTEM} credential. Off-request-thread startup preloading uses
+   * {@link #fetchArtifact(ArtifactId)} directly.
+   *
+   * @param artifactId target artifact identifier
+   * @param callerHeaders inbound caller authentication headers from the loopback request
+   * @return {@link RemoteClient} configured with the caller's forwarded credentials
+   * @throws UnauthenticatedException if internal auth is enabled in worker-sidecar mode and caller
+   *     credentials are missing
+   */
+  private RemoteClient resolveRemoteClient(ArtifactId artifactId, CallerAuthHeaders callerHeaders)
+      throws UnauthenticatedException {
+    if (callerHeaders.hasUserCredential()) {
+      InternalAuthenticator callerForwarder = headerSetter -> {
+        headerSetter.accept(Constants.Security.Headers.USER_ID, callerHeaders.userId);
+        headerSetter.accept(Constants.Security.Headers.RUNTIME_TOKEN, callerHeaders.runtimeToken);
+        if (callerHeaders.userIp != null && !callerHeaders.userIp.isEmpty()) {
+          headerSetter.accept(Constants.Security.Headers.USER_IP, callerHeaders.userIp);
+        }
+      };
+      return remoteClientFactory.createRemoteClient(Constants.Service.APP_FABRIC_HTTP,
+          RemoteClientFactory.NO_VERIFY_HTTP_REQUEST_CONFIG,
+          Constants.Gateway.INTERNAL_API_VERSION_3,
+          callerForwarder);
+    }
+    if (!workerSidecarMode) {
+      return remoteClient;
+    }
+    if (internalAuthEnabled) {
+      throw new UnauthenticatedException(String.format(
+          "Artifact localization for %s requires a verified caller credential.",
+          artifactId));
+    }
+    return remoteClient;
+  }
+
   private Path getLocalPath(String dirName, ArtifactId artifactId) {
     return Paths.get(dataDir, dirName, artifactId.getNamespace(), artifactId.getArtifact(),
         artifactId.getVersion());
@@ -206,8 +287,43 @@ public class ArtifactLocalizer extends AbstractArtifactLocalizer {
    * {@code /DATA_DIRECTORY/unpacked/<namespace>/<artifact-name>/<artifact-version>/<last-modified-timestamp>}
    */
   private File getUnpackLocalPath(ArtifactId artifactId, long lastModifiedTimestamp) {
-    return getLocalPath("unpacked", artifactId).resolve(String.valueOf(lastModifiedTimestamp))
+    return getLocalPath("unpacked", artifactId)
+        .resolve(String.valueOf(lastModifiedTimestamp))
         .toFile();
+  }
+
+  /**
+   * Immutable snapshot of caller authentication headers received by the loopback
+   * {@link ArtifactLocalizerHttpHandlerInternal}.
+   */
+  static final class CallerAuthHeaders {
+    static final CallerAuthHeaders EMPTY = new CallerAuthHeaders(null, null, null);
+
+    @Nullable
+    final String userId;
+    @Nullable
+    final String runtimeToken;
+    @Nullable
+    final String userIp;
+
+    CallerAuthHeaders(@Nullable String userId, @Nullable String runtimeToken,
+        @Nullable String userIp) {
+      this.userId = userId;
+      this.runtimeToken = runtimeToken;
+      this.userIp = userIp;
+    }
+
+    boolean hasUserCredential() {
+      return userId != null && !userId.trim().isEmpty()
+          && runtimeToken != null && !runtimeToken.trim().isEmpty();
+    }
+
+    /**
+     * Returns {@code true} when no caller authentication headers were provided.
+     */
+    boolean isEmpty() {
+      return userId == null && runtimeToken == null && userIp == null;
+    }
   }
 
   /**

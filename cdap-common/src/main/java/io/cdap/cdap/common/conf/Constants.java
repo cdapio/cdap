@@ -1887,6 +1887,24 @@ public final class Constants {
        * Default TTL (60 seconds) for short-lived {@code TASK_DISPATCH} caller-attestation tokens.
        */
       public static final long DEFAULT_TASK_DISPATCH_TOKEN_TTL_MS = 60L * 1000L;
+      /**
+       * TTL in milliseconds for sidecar-minted worker role tokens.
+       */
+      public static final String WORKER_ROLE_TOKEN_TTL_MS =
+          "security.authentication.worker.role.token.ttl.ms";
+      /**
+       * Default TTL (5 minutes) for sidecar-minted worker role tokens.
+       */
+      public static final long DEFAULT_WORKER_ROLE_TOKEN_TTL_MS = 5L * 60L * 1000L;
+      /**
+       * TTL in milliseconds for short-lived read-only {@code TASK_DELEGATION} tokens.
+       */
+      public static final String TASK_DELEGATION_TOKEN_TTL_MS =
+          "security.authentication.task.delegation.token.ttl.ms";
+      /**
+       * Default TTL (5 minutes) for short-lived read-only {@code TASK_DELEGATION} tokens.
+       */
+      public static final long DEFAULT_TASK_DELEGATION_TOKEN_TTL_MS = 5L * 60L * 1000L;
     }
 
     /**

@@ -20,8 +20,9 @@ import com.google.common.io.CharStreams;
 import com.google.common.net.HttpHeaders;
 import io.cdap.cdap.api.artifact.ArtifactScope;
 import io.cdap.cdap.api.retry.RetryableException;
-import io.cdap.cdap.common.ArtifactNotFoundException;
 import io.cdap.cdap.api.service.ServiceUnavailableException;
+import io.cdap.cdap.common.ArtifactNotFoundException;
+import io.cdap.cdap.common.ServiceException;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.service.RetryStrategy;
@@ -30,6 +31,7 @@ import io.cdap.cdap.common.utils.FileUtils;
 import io.cdap.cdap.proto.id.ArtifactId;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.common.http.HttpMethod;
+import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -152,13 +154,9 @@ public abstract class AbstractArtifactLocalizer {
   private HttpURLConnection openConnection(ArtifactId artifactId, RemoteClient remoteClient)
       throws IOException {
     String namespaceId = artifactId.getNamespace();
-    ArtifactScope scope = ArtifactScope.USER;
-    // Cant use 'system' as the namespace in the request because that generates an error, the namespace doesnt matter
-    // as long as it exists. Using default because it will always be there
-    if (ArtifactScope.SYSTEM.toString().equalsIgnoreCase(namespaceId)) {
-      namespaceId = NamespaceId.DEFAULT.getEntityName();
-      scope = ArtifactScope.SYSTEM;
-    }
+    ArtifactScope scope = NamespaceId.SYSTEM.getEntityName().equals(namespaceId)
+        ? ArtifactScope.SYSTEM
+        : ArtifactScope.USER;
     String url = String.format("namespaces/%s/artifacts/%s/versions/%s/download?scope=%s",
         namespaceId,
         artifactId.getArtifact(),
@@ -245,17 +243,34 @@ public abstract class AbstractArtifactLocalizer {
       return;
     }
 
-    try (Reader reader = new InputStreamReader(urlConn.getErrorStream(), StandardCharsets.UTF_8)) {
-      String errMsg = CharStreams.toString(reader);
-      switch (responseCode) {
-        case HttpURLConnection.HTTP_NOT_FOUND:
-          throw new ArtifactNotFoundException(artifactId);
-        case HttpURLConnection.HTTP_UNAVAILABLE:
-          throw new ServiceUnavailableException(Constants.Service.APP_FABRIC_HTTP, errMsg);
-      }
-      throw new IOException(
-          String.format("Failed to fetch artifact %s from app-fabric due to %s", artifactId,
-              errMsg));
+    String errMsg = readErrorBody(urlConn, responseCode);
+    switch (responseCode) {
+      case HttpURLConnection.HTTP_NOT_FOUND:
+        throw new ArtifactNotFoundException(artifactId);
+      case HttpURLConnection.HTTP_UNAVAILABLE:
+        throw new ServiceUnavailableException(Constants.Service.APP_FABRIC_HTTP, errMsg);
+      case HttpURLConnection.HTTP_UNAUTHORIZED:
+        throw new ServiceException(errMsg, null, HttpResponseStatus.UNAUTHORIZED);
+      case HttpURLConnection.HTTP_FORBIDDEN:
+        throw new ServiceException(errMsg, null, HttpResponseStatus.FORBIDDEN);
+      default:
+        throw new IOException(
+            String.format("Failed to fetch artifact %s from app-fabric due to %s", artifactId,
+                errMsg));
+    }
+  }
+
+  /**
+   * Reads the error stream safely when present, falling back to an HTTP status message when the
+   * server returned an empty error body.
+   */
+  private String readErrorBody(HttpURLConnection urlConn, int responseCode) throws IOException {
+    InputStream errorStream = urlConn.getErrorStream();
+    if (errorStream == null) {
+      return "HTTP " + responseCode;
+    }
+    try (Reader reader = new InputStreamReader(errorStream, StandardCharsets.UTF_8)) {
+      return CharStreams.toString(reader);
     }
   }
 }

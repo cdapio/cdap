@@ -58,6 +58,9 @@ public class PreviewRunnerManagerModule extends RuntimeModule {
 
         bind(PreviewRequestFetcher.class).to(DirectPreviewRequestFetcher.class)
             .in(Scopes.SINGLETON);
+        bind(Boolean.class)
+            .annotatedWith(Names.named(DefaultPreviewRunnerManager.DISTRIBUTED_RUNNER))
+            .toInstance(false);
 
         bind(DefaultPreviewRunnerManager.class).in(Scopes.SINGLETON);
         bind(PreviewRunStopper.class).to(DefaultPreviewRunnerManager.class);
@@ -86,6 +89,9 @@ public class PreviewRunnerManagerModule extends RuntimeModule {
 
         bind(PreviewRequestFetcher.class).to(RemotePreviewRequestFetcher.class)
             .in(Scopes.SINGLETON);
+        bind(Boolean.class)
+            .annotatedWith(Names.named(DefaultPreviewRunnerManager.DISTRIBUTED_RUNNER))
+            .toInstance(true);
 
         bind(DefaultPreviewRunnerManager.class).in(Scopes.SINGLETON);
         bind(PreviewRunnerManager.class).to(DefaultPreviewRunnerManager.class);
