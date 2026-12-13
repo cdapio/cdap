@@ -123,6 +123,18 @@ public final class SecurityStartupValidator {
    */
   public void validateRouterStartup() {
     validateMasterServiceStartup(false);
+    validateProxyUserIdHeader();
+  }
+
+  /**
+   * Validates that {@code security.authentication.proxy.user.identity.header} is explicitly
+   * configured and does not collide with any reserved internal CDAP security header whenever
+   * {@code security.enabled=true} and {@code security.authentication.mode=PROXY}.
+   *
+   * @throws IllegalStateException if the proxy identity header configuration is missing or collides
+   *     with a reserved internal header
+   */
+  public void validateProxyUserIdHeader() {
     if (!cConf.getBoolean(Constants.Security.ENABLED)) {
       return;
     }

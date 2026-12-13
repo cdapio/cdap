@@ -22,6 +22,8 @@ import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.service.Services;
 import java.io.IOException;
 import java.util.Base64;
+import java.util.Objects;
+import javax.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -36,42 +38,88 @@ public class AccessTokenValidator extends AbstractIdleService implements TokenVa
 
   @Inject
   public AccessTokenValidator(TokenManager tokenManager, Codec<AccessToken> accessTokenCodec) {
-    this.tokenManager = tokenManager;
-    this.accessTokenCodec = accessTokenCodec;
+    this.tokenManager = Objects.requireNonNull(tokenManager, "tokenManager");
+    this.accessTokenCodec = Objects.requireNonNull(accessTokenCodec, "accessTokenCodec");
   }
 
   @Override
   protected void startUp() throws Exception {
     LOG.info("Starting up AccessTokenValidator service");
+    // Unconditionally start or await the shared TokenManager so concurrent startups never observe
+    // an uninitialized key manager before this validator enters RUNNING.
     Services.startAndWait(tokenManager);
   }
 
   @Override
   protected void shutDown() throws Exception {
     LOG.info("Shutting down AccessTokenValidator service");
-    Services.stopAndWait(tokenManager);
+    // Do not stop the shared singleton TokenManager here; its service owner controls shutdown.
   }
 
   @Override
   public TokenState validate(String token) {
-    AccessToken accessToken;
-    TokenState state = TokenState.VALID;
-    if (token == null) {
+    return validateAndDecode(token).getState();
+  }
+
+  /**
+   * Decodes and cryptographically validates {@code token} in a single pass so extractors do not
+   * Base64- and Avro-decode the same access token twice.
+   *
+   * @param token Base64-encoded {@link AccessToken}
+   * @return validation state together with the decoded {@link AccessToken} when valid
+   */
+  ValidatedToken validateAndDecode(@Nullable String token) {
+    if (token == null || token.isEmpty()) {
       LOG.debug("Token is missing");
-      return TokenState.MISSING;
+      return new ValidatedToken(TokenState.MISSING, null);
     }
-    byte[] decodedToken = Base64.getDecoder().decode(token);
 
     try {
-      accessToken = accessTokenCodec.decode(decodedToken);
+      byte[] decodedToken = Base64.getDecoder().decode(token);
+      AccessToken accessToken = accessTokenCodec.decode(decodedToken);
+      if (accessToken == null || accessToken.getIdentifier() == null) {
+        LOG.debug("Decoded access token or identifier is null");
+        return new ValidatedToken(TokenState.INVALID, null);
+      }
       tokenManager.validateSecret(accessToken);
+      return new ValidatedToken(TokenState.VALID, accessToken);
+    } catch (IllegalArgumentException e) {
+      LOG.debug("Malformed Base64 access token: {}", e.getMessage());
+      return new ValidatedToken(TokenState.INVALID, null);
     } catch (IOException ioe) {
-      state = TokenState.INVALID;
-      LOG.debug("Unknown Schema version for Access Token. {}", ioe);
+      LOG.debug("Unknown Schema version for Access Token: {}", ioe.getMessage());
+      return new ValidatedToken(TokenState.INVALID, null);
     } catch (InvalidTokenException ite) {
-      state = ite.getReason();
-      LOG.debug("{} {}", state, ite);
+      LOG.debug("Access token validation failed with state {}: {}",
+          ite.getReason(), ite.getMessage());
+      return new ValidatedToken(ite.getReason(), null);
+    } catch (RuntimeException e) {
+      LOG.debug("Unexpected error validating access token: {}", e.getMessage());
+      return new ValidatedToken(TokenState.INVALID, null);
     }
-    return state;
+  }
+
+  /**
+   * Result of a single-pass access token validation and decode operation.
+   */
+  static final class ValidatedToken {
+
+    private final TokenState state;
+    @Nullable
+    private final AccessToken accessToken;
+
+    ValidatedToken(TokenState state, @Nullable AccessToken accessToken) {
+      this.state = Objects.requireNonNull(state, "state");
+      this.accessToken = accessToken;
+    }
+
+    TokenState getState() {
+      return state;
+    }
+
+    @Nullable
+    AccessToken getAccessToken() {
+      return accessToken;
+    }
   }
 }
