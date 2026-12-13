@@ -263,15 +263,8 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   @POST
   @Path("/run")
   public void run(FullHttpRequest request, HttpResponder responder) {
-    HttpResponseStatus clientStatus = clientValidator.checkClient(request);
-    if (!HttpResponseStatus.OK.equals(clientStatus)) {
-      if (HttpResponseStatus.SERVICE_UNAVAILABLE.equals(clientStatus)) {
-        responder.sendString(HttpResponseStatus.SERVICE_UNAVAILABLE,
-            "Task worker client validation is unavailable");
-      } else {
-        responder.sendString(HttpResponseStatus.FORBIDDEN,
-            "Only CDAP system services can run tasks on task workers");
-      }
+    if (!validateClient(request, responder,
+        "Only CDAP system services can run tasks on task workers")) {
       return;
     }
     if (leaseManager == null) {
@@ -573,6 +566,10 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
   @Path("/token")
   public void token(io.netty.handler.codec.http.HttpRequest request,
       HttpResponder responder) {
+    if (!validateClient(request, responder,
+        "Only CDAP system services can request tokens from task workers")) {
+      return;
+    }
     if (metadataServiceEndpoint == null) {
       responder.sendString(HttpResponseStatus.NOT_IMPLEMENTED,
           String.format("%s has not been set",
@@ -592,6 +589,25 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       responder.sendJson(HttpResponseStatus.INTERNAL_SERVER_ERROR,
           exceptionToJson(ex));
     }
+  }
+
+  /**
+   * Validates inbound client credentials via {@link ClientValidator}, writing HTTP 503 or 403 and
+   * returning {@code false} if the request is not admitted.
+   */
+  private boolean validateClient(io.netty.handler.codec.http.HttpRequest request,
+      HttpResponder responder, String forbiddenMessage) {
+    HttpResponseStatus clientStatus = clientValidator.checkClient(request);
+    if (HttpResponseStatus.OK.equals(clientStatus)) {
+      return true;
+    }
+    if (HttpResponseStatus.SERVICE_UNAVAILABLE.equals(clientStatus)) {
+      responder.sendString(HttpResponseStatus.SERVICE_UNAVAILABLE,
+          "Task worker client validation is unavailable");
+    } else {
+      responder.sendString(HttpResponseStatus.FORBIDDEN, forbiddenMessage);
+    }
+    return false;
   }
 
 
