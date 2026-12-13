@@ -33,6 +33,7 @@ public final class EndpointAuthRule {
   private final Set<WorkerScope> allowedWorkerTaskDelegationScopes;
   private final boolean runtimeTokenIdentityDerivation;
   private final boolean allowSystemNamespace;
+  private final boolean requireBoundApplication;
 
   private EndpointAuthRule(Builder builder) {
     this.allowAnonymous = builder.allowAnonymous;
@@ -47,6 +48,7 @@ public final class EndpointAuthRule {
         : Collections.unmodifiableSet(EnumSet.copyOf(builder.allowedWorkerTaskDelegationScopes));
     this.runtimeTokenIdentityDerivation = builder.runtimeTokenIdentityDerivation;
     this.allowSystemNamespace = builder.allowSystemNamespace;
+    this.requireBoundApplication = builder.requireBoundApplication;
   }
 
   /**
@@ -110,6 +112,17 @@ public final class EndpointAuthRule {
   }
 
   /**
+   * Returns {@code true} when {@link CallerTrustTier#RUNTIME} callers must also match their bound
+   * {@link io.cdap.cdap.proto.id.ProgramRunId#getApplication()} against the {@code /apps/<app>}
+   * segment of the request path.
+   *
+   * @return {@code true} if bound-application path matching is required for runtime callers
+   */
+  public boolean isRequireBoundApplication() {
+    return requireBoundApplication;
+  }
+
+  /**
    * Evaluates whether the given verified caller is permitted by this rule. When
    * {@link #isAllowAnonymous()} is {@code true}, both unauthenticated callers and any validly
    * verified caller are permitted (invalid or forged credentials are rejected earlier during
@@ -152,6 +165,7 @@ public final class EndpointAuthRule {
     return allowAnonymous == that.allowAnonymous
         && runtimeTokenIdentityDerivation == that.runtimeTokenIdentityDerivation
         && allowSystemNamespace == that.allowSystemNamespace
+        && requireBoundApplication == that.requireBoundApplication
         && allowedDirectTiers.equals(that.allowedDirectTiers)
         && allowedWorkerExternalScopes.equals(that.allowedWorkerExternalScopes)
         && allowedWorkerTaskDelegationScopes.equals(that.allowedWorkerTaskDelegationScopes);
@@ -161,7 +175,7 @@ public final class EndpointAuthRule {
   public int hashCode() {
     return Objects.hash(allowAnonymous, allowedDirectTiers, allowedWorkerExternalScopes,
         allowedWorkerTaskDelegationScopes, runtimeTokenIdentityDerivation,
-        allowSystemNamespace);
+        allowSystemNamespace, requireBoundApplication);
   }
 
   @Override
@@ -173,6 +187,7 @@ public final class EndpointAuthRule {
         + ", allowedWorkerTaskDelegationScopes=" + allowedWorkerTaskDelegationScopes
         + ", runtimeTokenIdentityDerivation=" + runtimeTokenIdentityDerivation
         + ", allowSystemNamespace=" + allowSystemNamespace
+        + ", requireBoundApplication=" + requireBoundApplication
         + '}';
   }
 
@@ -190,6 +205,7 @@ public final class EndpointAuthRule {
         EnumSet.noneOf(WorkerScope.class);
     private boolean runtimeTokenIdentityDerivation;
     private boolean allowSystemNamespace;
+    private boolean requireBoundApplication;
 
     /**
      * Marks this endpoint as permitting unauthenticated access ({@link CallerTrustTier#ANONYMOUS}).
@@ -280,6 +296,17 @@ public final class EndpointAuthRule {
      */
     public Builder allowSystemNamespace() {
       this.allowSystemNamespace = true;
+      return this;
+    }
+
+    /**
+     * Requires {@link CallerTrustTier#RUNTIME} callers to match their bound application name on
+     * {@code /apps/<app>} path segments.
+     *
+     * @return this builder
+     */
+    public Builder requireBoundApplication() {
+      this.requireBoundApplication = true;
       return this;
     }
 

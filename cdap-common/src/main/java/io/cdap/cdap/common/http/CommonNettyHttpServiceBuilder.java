@@ -117,7 +117,7 @@ public class CommonNettyHttpServiceBuilder extends NettyHttpService.Builder {
 
     FeatureFlagsProvider featureFlagsProvider = new DefaultFeatureFlagsProvider(cConf);
     this.auditLoggingEnabled = Feature.DATAPLANE_AUDIT_LOGGING.isEnabled(featureFlagsProvider);
-    this.resolvedHandlerAuthEnabled = false;
+    this.resolvedHandlerAuthEnabled = true;
 
     this.setExceptionHandler(new HttpExceptionHandler());
     this.configuredHooks = Collections.unmodifiableList(Arrays.asList(
@@ -223,17 +223,18 @@ public class CommonNettyHttpServiceBuilder extends NettyHttpService.Builder {
   public NettyHttpService build() {
     boolean securityEnabled = cConf.getBoolean(Constants.Security.ENABLED);
     boolean internalAuthEnabled = cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED);
-    if ((securityEnabled || internalAuthEnabled) && credentialVerifier != null) {
+    boolean authActive = securityEnabled || internalAuthEnabled;
+    if (authActive && credentialVerifier != null) {
       credentialVerifier.validateBindAddress(configuredHost);
     }
 
-    boolean useResolvedAuth = resolvedHandlerAuthEnabled && securityEnabled
+    boolean useResolvedAuth = resolvedHandlerAuthEnabled && authActive
         && credentialVerifier != null;
 
     // Install mandatory pre-router RequestGuardChannelHandler and executor security handler.
     ChannelPipelineModifier securityModifier = pipelineModifier != null
         ? pipelineModifier
-        : buildSecurityPipelineModifier(securityEnabled, useResolvedAuth);
+        : buildSecurityPipelineModifier(authActive, useResolvedAuth);
 
     super.setChannelPipelineModifier(combine(securityModifier, additionalModifier));
 

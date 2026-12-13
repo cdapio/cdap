@@ -26,16 +26,23 @@ import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
+import io.cdap.cdap.common.http.DefaultCallerIdentityAccessor;
 import io.cdap.cdap.common.id.Id;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.namespace.NamespaceAdmin;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.VerifiedCaller;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.gateway.handlers.AppStateHandler;
 import io.cdap.cdap.internal.app.services.ApplicationLifecycleService;
 import io.cdap.cdap.internal.app.services.http.AppFabricTestBase;
 import io.cdap.cdap.proto.NamespaceMeta;
+import io.cdap.cdap.proto.ProgramType;
 import io.cdap.cdap.proto.artifact.AppRequest;
 import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.proto.id.ProgramRunId;
+import io.cdap.cdap.security.auth.context.AuthenticationTestContext;
+import io.cdap.cdap.security.spi.authorization.NoOpAccessController;
 import io.cdap.common.http.HttpMethod;
 import io.cdap.common.http.HttpRequest;
 import io.cdap.common.http.HttpRequests;
@@ -44,6 +51,7 @@ import io.cdap.http.NettyHttpService;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.Optional;
 import org.apache.tephra.TransactionManager;
 import org.junit.After;
 import org.junit.AfterClass;
@@ -114,7 +122,10 @@ public class AppStateHandlerTest extends AppFabricTestBase {
     NettyHttpService service = new CommonNettyHttpServiceBuilder(CConfiguration.create(), getClass().getSimpleName(),
                                                                  new NoOpMetricsCollectionService(), true,
                                                                  auditLogContexts -> {}, new NoOpAeadCipher())
-      .setHttpHandlers(new AppStateHandler(applicationLifecycleService, namespaceAdmin))
+      .setHttpHandlers(new AppStateHandler(applicationLifecycleService, namespaceAdmin,
+          new NoOpAccessController(),
+          new AuthenticationTestContext(),
+          new DefaultCallerIdentityAccessor()))
       .build();
     service.start();
     config = ClientConfig.builder()
@@ -200,6 +211,61 @@ public class AppStateHandlerTest extends AppFabricTestBase {
     HttpResponse response = executeHttpRequest(HttpMethod.GET, endpoint, null);
     Assert.assertEquals(HttpResponseStatus.OK.code(), response.getResponseCode());
     Assert.assertArrayEquals(new byte[]{}, response.getResponseBody());
+  }
+
+  @Test
+  public void testRuntimeCallerScopedToBoundAppAndNoNamespaceOracle() throws Exception {
+    ProgramRunId boundRun = new NamespaceId(NAMESPACE_1).app(APP_NAME)
+        .program(ProgramType.WORKFLOW, "wf1").run("run1");
+    VerifiedCaller runtimeCaller = new VerifiedCaller.Builder(CallerTrustTier.RUNTIME, "runtime")
+        .setBoundRunId(boundRun)
+        .setBoundNamespace(NAMESPACE_1)
+        .build();
+    NettyHttpService runtimeService = new CommonNettyHttpServiceBuilder(
+        CConfiguration.create(), "AppStateRuntimeTest",
+        new NoOpMetricsCollectionService(), true,
+        auditLogContexts -> {}, new NoOpAeadCipher())
+        .setHttpHandlers(new AppStateHandler(applicationLifecycleService, namespaceAdmin,
+            new NoOpAccessController(),
+            new AuthenticationTestContext(),
+            () -> Optional.of(runtimeCaller)))
+        .build();
+    runtimeService.start();
+    try {
+      ClientConfig runtimeConfig = ClientConfig.builder()
+          .setApiVersion(Constants.Gateway.INTERNAL_API_VERSION_3_TOKEN)
+          .setConnectionConfig(ConnectionConfig.builder()
+              .setHostname(runtimeService.getBindAddress().getHostName())
+              .setPort(runtimeService.getBindAddress().getPort())
+              .setSSLEnabled(false)
+              .build())
+          .build();
+
+      // Bound app state read/write succeeds.
+      HttpResponse saveResp = HttpRequests.execute(
+          HttpRequest.builder(HttpMethod.PUT, runtimeConfig.resolveURL(endpoint))
+              .withBody(STATE_VALUE).build());
+      Assert.assertEquals(HttpResponseStatus.OK.code(), saveResp.getResponseCode());
+      HttpResponse getResp = HttpRequests.execute(
+          HttpRequest.builder(HttpMethod.GET, runtimeConfig.resolveURL(endpoint)).build());
+      Assert.assertEquals(HttpResponseStatus.OK.code(), getResp.getResponseCode());
+
+      // Cross-app access in the same namespace is rejected with 403.
+      String otherAppEndpoint = "namespaces/" + NAMESPACE_1 + "/apps/" + APP_NAME_2
+          + "/states/" + STATE_KEY;
+      HttpResponse otherAppResp = HttpRequests.execute(
+          HttpRequest.builder(HttpMethod.GET, runtimeConfig.resolveURL(otherAppEndpoint)).build());
+      Assert.assertEquals(HttpResponseStatus.FORBIDDEN.code(), otherAppResp.getResponseCode());
+
+      // Cross-namespace access to a nonexistent namespace returns 403 (never 404 oracle).
+      String otherNsEndpoint = "namespaces/" + NAMESPACE_2 + "/apps/" + APP_NAME
+          + "/states/" + STATE_KEY;
+      HttpResponse otherNsResp = HttpRequests.execute(
+          HttpRequest.builder(HttpMethod.GET, runtimeConfig.resolveURL(otherNsEndpoint)).build());
+      Assert.assertEquals(HttpResponseStatus.FORBIDDEN.code(), otherNsResp.getResponseCode());
+    } finally {
+      runtimeService.stop();
+    }
   }
 
   private HttpResponse executeHttpRequest(HttpMethod method, String endpoint, String body)

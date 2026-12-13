@@ -31,15 +31,19 @@ import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.common.http.HttpMethod;
 import io.cdap.common.http.HttpRequest;
 import io.cdap.common.http.HttpResponse;
+import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Optional;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Fetch preview requests from remote server.
  */
 public class RemotePreviewRequestFetcher implements PreviewRequestFetcher {
 
+  private static final Logger LOG = LoggerFactory.getLogger(RemotePreviewRequestFetcher.class);
   private static final Gson GSON = new Gson();
 
   private final RemoteClient remoteClientInternal;
@@ -70,7 +74,7 @@ public class RemotePreviewRequestFetcher implements PreviewRequestFetcher {
         .build();
 
     HttpResponse httpResponse = remoteClientInternal.execute(request);
-    if (httpResponse.getResponseCode() == 200) {
+    if (httpResponse.getResponseCode() == HttpResponseStatus.OK.code()) {
       PreviewRequest previewRequest = GSON.fromJson(httpResponse.getResponseBodyAsString(),
           PreviewRequest.class);
       return Optional.ofNullable(previewRequest)
@@ -82,6 +86,10 @@ public class RemotePreviewRequestFetcher implements PreviewRequestFetcher {
             req.setRunnerInfo(runnerInfo);
             return req;
           });
+    }
+    if (httpResponse.getResponseCode() == HttpResponseStatus.TOO_MANY_REQUESTS.code()) {
+      LOG.debug("Preview runner pod reached active preview cap; backing off before polling again");
+      return Optional.empty();
     }
     throw new IOException(
         String.format("Received status code:%s and body: %s", httpResponse.getResponseCode(),

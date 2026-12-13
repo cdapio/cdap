@@ -681,6 +681,51 @@ public class StrictCredentialVerifierTest {
     }
   }
 
+  @Test
+  public void testRequireBoundApplicationOnSystemServiceCallbacks() throws Exception {
+    ProgramRunId boundRun = new NamespaceId("ns1").app("appA").spark("sp1")
+        .run(RunIds.generate().getId());
+    String runtimeTok = signAndEncode(claimsCodec.encodeRuntimeUsername(boundRun),
+        UserIdentity.IdentifierType.RUNTIME, Collections.emptyList());
+    EndpointAuthRule deltaRule = new EndpointAuthRule.Builder()
+        .allowDirectTiers(CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER,
+            CallerTrustTier.RUNTIME)
+        .allowSystemNamespace()
+        .requireBoundApplication()
+        .build();
+
+    // Same namespace + same bound application (hosting /namespaces/system/apps/delta exempted) -> OK
+    String sameAppPath = "/v3/namespaces/system/apps/delta/services/assessor/methods/v1/contexts"
+        + "/ns1/apps/appA/generations/1/instances/0/offset";
+    VerifiedCaller verified = verifier.verify(
+        buildReqForPath(sameAppPath, "runtime", "CDAP-Internal " + runtimeTok), deltaRule);
+    Assert.assertEquals(CallerTrustTier.RUNTIME, verified.getTrustTier());
+
+    // Different application in same namespace -> 403
+    String otherAppPath = "/v3/namespaces/system/apps/delta/services/assessor/methods/v1/contexts"
+        + "/ns1/apps/appB/generations/1/instances/0/offset";
+    assertUnauthorized(() -> verifier.verify(
+        buildReqForPath(otherAppPath, "runtime", "CDAP-Internal " + runtimeTok), deltaRule));
+
+    // Encoded slash smuggling in application segment -> 403
+    String smuggledAppPath = "/v3/namespaces/system/apps/delta/services/assessor/methods/v1/contexts"
+        + "/ns1/apps/appA%2FappB/generations/1/instances/0/offset";
+    assertUnauthorized(() -> verifier.verify(
+        new AuthenticationRequest.Builder("GET", smuggledAppPath,
+            smuggledAppPath.replace("%2F", "/"))
+            .setRawPath(smuggledAppPath)
+            .setUserId("runtime")
+            .setRuntimeTokenHeader("CDAP-Internal " + runtimeTok)
+            .build(),
+        deltaRule));
+
+    // Missing target /apps/ segment after /methods/ -> 403 (fail closed)
+    String noTargetAppPath = "/v3/namespaces/system/apps/delta/services/assessor/methods/v1/contexts"
+        + "/ns1/offset";
+    assertUnauthorized(() -> verifier.verify(
+        buildReqForPath(noTargetAppPath, "runtime", "CDAP-Internal " + runtimeTok), deltaRule));
+  }
+
   private AuthenticationRequest buildReq(String userId, String runtimeTokenHeader) {
     return buildReqForPath("/v3/test", userId, runtimeTokenHeader);
   }

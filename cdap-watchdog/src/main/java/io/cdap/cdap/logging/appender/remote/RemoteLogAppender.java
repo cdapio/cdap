@@ -27,6 +27,7 @@ import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
 import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
+import io.cdap.cdap.common.logging.LoggingContext;
 import io.cdap.cdap.common.service.RetryStrategies;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.logging.appender.AbstractLogPublisher;
@@ -34,6 +35,7 @@ import io.cdap.cdap.logging.appender.LogAppender;
 import io.cdap.cdap.logging.appender.LogMessage;
 import io.cdap.cdap.logging.appender.kafka.LogPartitionType;
 import io.cdap.cdap.logging.serialize.LoggingEventSerializer;
+import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.common.http.HttpMethod;
 import io.cdap.common.http.HttpRequest;
 import io.cdap.common.http.HttpResponse;
@@ -47,8 +49,11 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import javax.annotation.Nullable;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericDatumWriter;
@@ -61,13 +66,17 @@ import org.apache.avro.io.EncoderFactory;
  */
 public class RemoteLogAppender extends LogAppender {
 
+  public static final String LOGGING_CONTEXT_FILTER = "remote.log.appender.context.filter";
+
   private static final String APPENDER_NAME = "RemoteLogAppender";
+  private static final long REJECTED_LOG_INTERVAL_MILLIS = TimeUnit.SECONDS.toMillis(30L);
 
   private final CConfiguration cConf;
   private final AtomicReference<RemoteLogPublisher> publisher;
   private final RemoteClientFactory remoteClientFactory;
   @Nullable
   private final InternalAuthenticator serviceInternalAuthenticator;
+  private final Predicate<LoggingContext> loggingContextFilter;
 
   /**
    * Creates a {@link RemoteLogAppender} authenticated with the host process's service-internal
@@ -78,11 +87,7 @@ public class RemoteLogAppender extends LogAppender {
   public RemoteLogAppender(CConfiguration cConf, RemoteClientFactory remoteClientFactory,
       @Named(Constants.Security.Authentication.SERVICE_INTERNAL_AUTHENTICATOR)
       InternalAuthenticator serviceInternalAuthenticator) {
-    this.remoteClientFactory = remoteClientFactory;
-    this.serviceInternalAuthenticator = serviceInternalAuthenticator;
-    setName(APPENDER_NAME);
-    this.cConf = cConf;
-    this.publisher = new AtomicReference<>();
+    this(cConf, remoteClientFactory, serviceInternalAuthenticator, context -> true);
   }
 
   /**
@@ -90,7 +95,29 @@ public class RemoteLogAppender extends LogAppender {
    * {@code remoteClientFactory}.
    */
   public RemoteLogAppender(CConfiguration cConf, RemoteClientFactory remoteClientFactory) {
-    this(cConf, remoteClientFactory, null);
+    this(cConf, remoteClientFactory, null, context -> true);
+  }
+
+  /**
+   * Creates a {@link RemoteLogAppender} with an explicit {@link LoggingContext} predicate so
+   * multi-tenant worker JVMs (such as preview runners and task workers) only forward their own
+   * permitted service logs to the log saver.
+   *
+   * @param cConf cluster configuration
+   * @param remoteClientFactory remote client factory
+   * @param serviceInternalAuthenticator optional service-internal authenticator
+   * @param loggingContextFilter predicate selecting which logging contexts this appender publishes
+   */
+  public RemoteLogAppender(CConfiguration cConf, RemoteClientFactory remoteClientFactory,
+      @Nullable InternalAuthenticator serviceInternalAuthenticator,
+      Predicate<LoggingContext> loggingContextFilter) {
+    this.remoteClientFactory = remoteClientFactory;
+    this.serviceInternalAuthenticator = serviceInternalAuthenticator;
+    this.loggingContextFilter = Objects.requireNonNull(loggingContextFilter,
+        "loggingContextFilter");
+    setName(APPENDER_NAME);
+    this.cConf = cConf;
+    this.publisher = new AtomicReference<>();
   }
 
   @Override
@@ -113,11 +140,18 @@ public class RemoteLogAppender extends LogAppender {
 
   @Override
   protected void appendEvent(LogMessage logMessage) {
+    if (!loggingContextFilter.test(logMessage.getLoggingContext())) {
+      return;
+    }
     logMessage.prepareForDeferredProcessing();
     logMessage.getCallerData();
 
+    RemoteLogPublisher activePublisher = publisher.get();
+    if (activePublisher == null) {
+      return;
+    }
     try {
-      publisher.get().addMessage(logMessage);
+      activePublisher.addMessage(logMessage);
     } catch (InterruptedException e) {
       addInfo("Interrupted when adding log message to queue: " + logMessage.getFormattedMessage());
     }
@@ -135,6 +169,7 @@ public class RemoteLogAppender extends LogAppender {
     private final LogPartitionType logPartitionType;
     private final DatumWriter<List<ByteBuffer>> datumWriter;
     private final RemoteClient remoteClient;
+    private long lastRejectedLogTimeMillis;
 
     private RemoteLogPublisher(CConfiguration cConf, RemoteClientFactory remoteClientFactory,
         @Nullable InternalAuthenticator serviceInternalAuthenticator) {
@@ -181,14 +216,43 @@ public class RemoteLogAppender extends LogAppender {
                   "/partitions/" + partition.getKey() + "/publish")
               .addHeader(HttpHeaders.CONTENT_TYPE, "avro/binary")
               .withBody(ByteBuffer.wrap(os.toByteArray())).build();
-          HttpResponse response = remoteClient.execute(request);
-          // if something went wrong, throw exception to retry
-          if (response.getResponseCode() != HttpURLConnection.HTTP_OK) {
-            throw new IOException(
-                String.format("Could not append logs for partition %s", partition));
+          try {
+            HttpResponse response = remoteClient.execute(request);
+            int responseCode = response.getResponseCode();
+            if (responseCode == HttpURLConnection.HTTP_BAD_REQUEST
+                || responseCode == HttpURLConnection.HTTP_FORBIDDEN) {
+              logRejectedBatch(partition.getKey(), responseCode,
+                  response.getResponseBodyAsString());
+              os.reset();
+              continue;
+            }
+            // if something went wrong, throw exception to retry
+            if (responseCode != HttpURLConnection.HTTP_OK) {
+              throw new IOException(
+                  String.format("Could not append logs for partition %s (status %d)",
+                      partition.getKey(), responseCode));
+            }
+          } catch (UnauthorizedException e) {
+            // HTTP 403 from LogBufferHandler is non-retryable for this batch; drop it so valid
+            // service logs continue publishing and the buffer does not wedge.
+            logRejectedBatch(partition.getKey(), HttpURLConnection.HTTP_FORBIDDEN, e.getMessage());
           }
           os.reset();
         }
+      }
+    }
+
+    /**
+     * Records a rate-limited status manager error when the log buffer rejects a batch with a
+     * non-retryable client or authorization status code.
+     */
+    private void logRejectedBatch(int partition, int statusCode, @Nullable String detail) {
+      long now = System.currentTimeMillis();
+      if (now - lastRejectedLogTimeMillis >= REJECTED_LOG_INTERVAL_MILLIS) {
+        lastRejectedLogTimeMillis = now;
+        addError(String.format(
+            "Dropping rejected log batch for partition %d (HTTP %d): %s",
+            partition, statusCode, detail));
       }
     }
 
