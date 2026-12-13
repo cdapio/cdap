@@ -30,6 +30,8 @@ import io.cdap.cdap.app.runtime.ProgramStateWriter;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.encryption.AeadCipher;
+import io.cdap.cdap.common.encryption.CredentialCipherService;
+import io.cdap.cdap.common.encryption.DisabledCredentialCipherService;
 import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
@@ -42,6 +44,7 @@ import io.cdap.cdap.common.guice.ZkClientModule;
 import io.cdap.cdap.common.guice.ZkDiscoveryModule;
 import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
+import io.cdap.cdap.common.internal.remote.RemoteTaskExecutorModule;
 import io.cdap.cdap.common.namespace.guice.NamespaceQueryAdminModule;
 import io.cdap.cdap.data.runtime.ConstantTransactionSystemClient;
 import io.cdap.cdap.data.runtime.DataFabricModules;
@@ -309,6 +312,7 @@ public class DistributedProgramContainerModule extends AbstractModule {
    * else return NoOp Modules
    */
   private void addServiceProgramModules(List<Module> modules, ClusterMode clusterMode) {
+    modules.add(new RemoteTaskExecutorModule());
     if (programRunId.getNamespaceId().equals(NamespaceId.SYSTEM)
         && programRunId.getType().equals(ProgramType.SERVICE)) {
       modules.add(new AuditLogWriterModule(cConf).getDistributedModules());
@@ -323,6 +327,8 @@ public class DistributedProgramContainerModule extends AbstractModule {
           bind(AeadCipher.class)
               .annotatedWith(Names.named(UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION))
               .to(NoOpAeadCipher.class);
+          bind(CredentialCipherService.class)
+              .to(DisabledCredentialCipherService.class);
         }
       });
     }

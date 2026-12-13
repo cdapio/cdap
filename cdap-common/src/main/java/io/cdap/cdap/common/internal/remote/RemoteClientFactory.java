@@ -155,7 +155,7 @@ public class RemoteClientFactory {
         Constants.Gateway.INTERNAL_API_VERSION_3, destinationServiceName,
         basePath);
     return new RemoteClient(internalAuthenticator, discoveryClient,
-        Service.INTERNAL_ROUTER, httpRequestConfig, internalRouterPath,
+        Service.INTERNAL_ROUTER, destinationServiceName, httpRequestConfig, internalRouterPath,
         remoteAuthenticator);
   }
 }

@@ -23,6 +23,7 @@ import com.google.inject.Key;
 import com.google.inject.Module;
 import com.google.inject.PrivateModule;
 import com.google.inject.Provider;
+import com.google.inject.Scopes;
 import com.google.inject.TypeLiteral;
 import com.google.inject.name.Names;
 import io.cdap.cdap.common.conf.CConfiguration;
@@ -30,6 +31,9 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.internal.remote.DefaultInternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.NoOpInternalAuthenticator;
+import io.cdap.cdap.common.internal.remote.WorkerRoleInternalAuthenticator;
+import io.cdap.cdap.common.security.auth.SidecarWorkerRoleTokenSupplier;
+import io.cdap.cdap.common.security.auth.WorkerRoleTokenSupplier;
 import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.proto.security.Principal;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
@@ -41,6 +45,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Objects;
+import javax.annotation.Nullable;
 import org.apache.hadoop.security.UserGroupInformation;
 
 /**
@@ -88,24 +94,48 @@ public class AuthenticationContextModules {
   }
 
   /**
-   * Returns a Guice module that provides {@link AuthenticationContext} for workers such as preview
-   * and task workers. The authentication details in this context are derived from the
-   * {@link WorkerAuthenticationContext}.
+   * Returns a Guice module that provides {@link AuthenticationContext},
+   * {@link WorkerRoleTokenSupplier}, and {@code @Named("worker-role") InternalAuthenticator} for
+   * untrusted worker pods ({@code TaskWorker} and {@code PreviewRunner}).
    *
    * @return worker authentication context module
    * @see WorkerAuthenticationContext
    */
   public Module getMasterWorkerModule() {
+    return getMasterWorkerModule(null);
+  }
+
+  /**
+   * Returns a Guice module for untrusted worker pods or child task injectors sharing an existing
+   * pod-level singleton {@link WorkerRoleTokenSupplier}.
+   *
+   * @param sharedRoleTokenSupplier optional parent-pod singleton supplier, or {@code null} to bind
+   *     a fresh singleton {@link SidecarWorkerRoleTokenSupplier}
+   * @return worker authentication context module
+   */
+  public Module getMasterWorkerModule(@Nullable WorkerRoleTokenSupplier sharedRoleTokenSupplier) {
     return new PrivateModule() {
       @Override
       protected void configure() {
+        if (sharedRoleTokenSupplier != null) {
+          bind(WorkerRoleTokenSupplier.class).toInstance(sharedRoleTokenSupplier);
+        } else {
+          bind(WorkerRoleTokenSupplier.class)
+              .to(SidecarWorkerRoleTokenSupplier.class)
+              .in(Scopes.SINGLETON);
+        }
         bind(new TypeLiteral<Class<? extends AuthenticationContext>>() {
         }).toInstance(WorkerAuthenticationContext.class);
         bind(AuthenticationContext.class).toProvider(MasterAuthenticationContextProvider.class);
         bind(InternalAuthenticator.class).toProvider(InternalAuthenticatorProvider.class);
-        bind(SERVICE_INTERNAL_AUTHENTICATOR_KEY).toProvider(InternalAuthenticatorProvider.class);
+        bind(WORKER_ROLE_AUTHENTICATOR_KEY)
+            .toProvider(WorkerRoleInternalAuthenticatorProvider.class);
+        bind(SERVICE_INTERNAL_AUTHENTICATOR_KEY)
+            .toProvider(WorkerRoleInternalAuthenticatorProvider.class);
+        expose(WorkerRoleTokenSupplier.class);
         expose(AuthenticationContext.class);
         expose(InternalAuthenticator.class);
+        expose(WORKER_ROLE_AUTHENTICATOR_KEY);
         expose(SERVICE_INTERNAL_AUTHENTICATOR_KEY);
       }
     };
@@ -255,6 +285,31 @@ public class AuthenticationContextModules {
     public InternalAuthenticator get() {
       if (SecurityUtil.isInternalAuthEnabled(cConf)) {
         return injector.getInstance(SystemInternalAuthenticator.class);
+      }
+      return new NoOpInternalAuthenticator();
+    }
+  }
+
+  /**
+   * {@link Provider} for worker-pod {@code @Named("worker-role")} {@link InternalAuthenticator}.
+   */
+  private static final class WorkerRoleInternalAuthenticatorProvider implements
+      Provider<InternalAuthenticator> {
+
+    private final CConfiguration cConf;
+    private final WorkerRoleTokenSupplier roleTokenSupplier;
+
+    @Inject
+    WorkerRoleInternalAuthenticatorProvider(CConfiguration cConf,
+        WorkerRoleTokenSupplier roleTokenSupplier) {
+      this.cConf = Objects.requireNonNull(cConf, "cConf");
+      this.roleTokenSupplier = Objects.requireNonNull(roleTokenSupplier, "roleTokenSupplier");
+    }
+
+    @Override
+    public InternalAuthenticator get() {
+      if (SecurityUtil.isInternalAuthEnabled(cConf)) {
+        return new WorkerRoleInternalAuthenticator(cConf, roleTokenSupplier);
       }
       return new NoOpInternalAuthenticator();
     }

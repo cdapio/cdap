@@ -1,5 +1,5 @@
 /*
- * Copyright © 2021-2023 Cask Data, Inc.
+ * Copyright © 2021-2026 Cask Data, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you may not
  * use this file except in compliance with the License. You may obtain a copy of
@@ -16,7 +16,6 @@
 
 package io.cdap.cdap.common.internal.remote;
 
-import com.google.common.io.ByteStreams;
 import com.google.common.net.HttpHeaders;
 import com.google.gson.Gson;
 import com.google.gson.JsonSyntaxException;
@@ -28,10 +27,16 @@ import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
 import io.cdap.cdap.common.ServiceException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
-import io.cdap.cdap.common.conf.Constants.Security.Encryption;
-import io.cdap.cdap.common.encryption.AeadCipher;
-import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
+import io.cdap.cdap.common.encryption.CredentialCipherService;
+import io.cdap.cdap.common.encryption.WorkerWrapContext;
+import io.cdap.cdap.common.encryption.WrappedWorkerCredential;
+import io.cdap.cdap.common.http.DefaultCallerIdentityAccessor;
 import io.cdap.cdap.common.http.HttpCodes;
+import io.cdap.cdap.common.security.auth.CallerIdentityAccessor;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.TaskDelegationTokenIssuer;
+import io.cdap.cdap.common.security.auth.VerifiedCaller;
+import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.common.service.Retries;
 import io.cdap.cdap.common.service.RetryStrategies;
 import io.cdap.cdap.common.service.RetryStrategy;
@@ -39,14 +44,13 @@ import io.cdap.cdap.internal.io.ExposedByteArrayOutputStream;
 import io.cdap.cdap.proto.BasicThrowable;
 import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
+import io.cdap.cdap.security.spi.encryption.CipherException;
 import io.cdap.common.http.HttpMethod;
 import io.cdap.common.http.HttpRequest;
 import io.cdap.common.http.HttpRequestConfig;
 import io.cdap.common.http.HttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.net.HttpURLConnection;
@@ -56,19 +60,25 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
-import java.util.zip.DeflaterInputStream;
-import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
+import javax.annotation.Nullable;
 
 /**
- * Helper class for executing a {@link RunnableTaskRequest} on a remote worker.
+ * Dispatches {@link RunnableTaskRequest} instances to untrusted {@code TaskWorker} pods or trusted
+ * {@code SystemWorker} pods without ever mutating thread-local {@link SecurityRequestContext} or
+ * leaking raw {@code SYSTEM} tokens to untrusted task workers.
  */
 public class RemoteTaskExecutor {
 
   private static final Gson GSON = new Gson();
-  private static final String TASK_WORKER_URL = "/worker/run";
-  private static final String SYSTEM_WORKER_URL = "/system/run";
+  private static final String TASK_WORKER_URL = "worker/run";
+  private static final String SYSTEM_WORKER_URL = "system/run";
+  private static final long MAX_TASK_DELEGATION_TTL_MS = TimeUnit.HOURS.toMillis(24);
+  private static final long MAX_TASK_DISPATCH_TTL_MS = TimeUnit.MINUTES.toMillis(15);
   private static final Predicate<Throwable> RETRYABLE_PREDICATE_SYSTEM_WORKER = throwable ->
       (throwable instanceof RetryableException)
           || (throwable instanceof ServiceException
@@ -76,99 +86,181 @@ public class RemoteTaskExecutor {
           || (throwable instanceof SocketTimeoutException);
   private static final Predicate<Throwable> RETRYABLE_PREDICATE_TASK_WORKER = throwable ->
       (throwable instanceof RetryableException);
+
   private final boolean compression;
+  private final boolean securityEnabled;
+  private final boolean internalAuthEnabled;
+  private final long taskDelegationTtlMs;
+  private final long taskDispatchTtlMs;
   private final RemoteClient remoteClient;
   private final RetryStrategy retryStrategy;
   private final Predicate<Throwable> retryablePredicate;
   private final MetricsCollectionService metricsCollectionService;
-  private final AeadCipher userEncryptionAeadCipher;
+  private final CredentialCipherService cipherService;
+  @Nullable
+  private final TaskDelegationTokenIssuer taskDelegationTokenIssuer;
+  @Nullable
+  private final InternalAuthenticator systemAuthenticator;
+  private final CallerIdentityAccessor callerIdentityAccessor;
   private final String workerUrl;
-  private final boolean isWorkerEncryptionRequired;
+  private final Type workerType;
   private final boolean taskWorkerManagerEnabled;
-  private final boolean sendClientToken;
 
-  public RemoteTaskExecutor(CConfiguration cConf, MetricsCollectionService metricsCollectionService,
-      RemoteClientFactory remoteClientFactory, Type workerType, AeadCipher aeadCipher) {
-    this(cConf, metricsCollectionService, remoteClientFactory, workerType,
-        new DefaultHttpRequestConfig(false), aeadCipher);
+  /**
+   * Package-private constructor invoked by {@link DefaultRemoteTaskExecutorFactory}.
+   *
+   * @param cConf cluster configuration
+   * @param metricsCollectionService metrics service
+   * @param remoteClientFactory remote client factory
+   * @param workerType target worker pool type
+   * @param httpRequestConfig HTTP timeout settings
+   * @param cipherService unified AEAD credential cipher service
+   * @param taskDelegationTokenIssuer optional issuer for read-only {@code TASK_DELEGATION} tokens
+   * @param systemAuthenticator optional {@code SYSTEM} authenticator for {@code SYSTEM_WORKER}
+   */
+  RemoteTaskExecutor(CConfiguration cConf, MetricsCollectionService metricsCollectionService,
+      RemoteClientFactory remoteClientFactory, Type workerType,
+      HttpRequestConfig httpRequestConfig, CredentialCipherService cipherService,
+      @Nullable TaskDelegationTokenIssuer taskDelegationTokenIssuer,
+      @Nullable InternalAuthenticator systemAuthenticator) {
+    this(cConf, metricsCollectionService, remoteClientFactory, workerType, httpRequestConfig,
+        cipherService, taskDelegationTokenIssuer, systemAuthenticator,
+        new DefaultCallerIdentityAccessor());
   }
 
   /**
-   * Creates a {@link RemoteTaskExecutor} using {@code httpRequestConfig} for worker HTTP calls.
+   * Package-private constructor accepting an explicit {@link CallerIdentityAccessor}.
    */
-  public RemoteTaskExecutor(CConfiguration cConf, MetricsCollectionService metricsCollectionService,
+  RemoteTaskExecutor(CConfiguration cConf, MetricsCollectionService metricsCollectionService,
       RemoteClientFactory remoteClientFactory, Type workerType,
-      HttpRequestConfig httpRequestConfig, AeadCipher aeadCipher) {
+      HttpRequestConfig httpRequestConfig, CredentialCipherService cipherService,
+      @Nullable TaskDelegationTokenIssuer taskDelegationTokenIssuer,
+      @Nullable InternalAuthenticator systemAuthenticator,
+      CallerIdentityAccessor callerIdentityAccessor) {
     this.compression = cConf.getBoolean(Constants.TaskWorker.COMPRESSION_ENABLED);
-    this.metricsCollectionService = metricsCollectionService;
-    this.userEncryptionAeadCipher = aeadCipher;
+    this.securityEnabled = cConf.getBoolean(Constants.Security.ENABLED);
+    this.internalAuthEnabled = cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED);
+    this.taskDelegationTtlMs = cConf.getLong(
+        Constants.Security.Authentication.TASK_DELEGATION_TOKEN_TTL_MS,
+        Constants.Security.Authentication.DEFAULT_TASK_DELEGATION_TOKEN_TTL_MS);
+    if (taskDelegationTtlMs <= 0L || taskDelegationTtlMs > MAX_TASK_DELEGATION_TTL_MS) {
+      throw new IllegalArgumentException(
+          Constants.Security.Authentication.TASK_DELEGATION_TOKEN_TTL_MS
+              + " must be in (0, " + MAX_TASK_DELEGATION_TTL_MS + "] ms: " + taskDelegationTtlMs);
+    }
+    this.taskDispatchTtlMs = cConf.getLong(
+        Constants.Security.Authentication.TASK_DISPATCH_TOKEN_TTL_MS,
+        Constants.Security.Authentication.DEFAULT_TASK_DISPATCH_TOKEN_TTL_MS);
+    if (taskDispatchTtlMs <= 0L || taskDispatchTtlMs > MAX_TASK_DISPATCH_TTL_MS) {
+      throw new IllegalArgumentException(
+          Constants.Security.Authentication.TASK_DISPATCH_TOKEN_TTL_MS
+              + " must be in (0, " + MAX_TASK_DISPATCH_TTL_MS + "] ms: " + taskDispatchTtlMs);
+    }
+    this.workerType = Objects.requireNonNull(workerType, "workerType");
     this.taskWorkerManagerEnabled =
         workerType == Type.TASK_WORKER && TaskWorkerManagerUtil.isEnabled(cConf);
-    String serviceName;
+    this.metricsCollectionService = Objects.requireNonNull(metricsCollectionService,
+        "metricsCollectionService");
+    this.cipherService = Objects.requireNonNull(cipherService, "cipherService");
+    this.taskDelegationTokenIssuer = taskDelegationTokenIssuer;
+    this.systemAuthenticator = systemAuthenticator;
+    this.callerIdentityAccessor = Objects.requireNonNull(callerIdentityAccessor,
+        "callerIdentityAccessor");
+
     if (workerType == Type.TASK_WORKER) {
-      serviceName = taskWorkerManagerEnabled
+      String serviceName = taskWorkerManagerEnabled
           ? Constants.Service.TASK_WORKER_MANAGER : Constants.Service.TASK_WORKER;
+      // Threshold 0 streams every request body, so HttpURLConnection can't silently resend a POST
+      // (and run a task twice) if the connection breaks after the request was sent.
+      HttpRequestConfig clientConfig = taskWorkerManagerEnabled
+          ? new HttpRequestConfig(httpRequestConfig.getConnectTimeout(),
+              httpRequestConfig.getReadTimeout(), httpRequestConfig.isVerifySSLCert(), 0)
+          : httpRequestConfig;
+      // TaskWorker calls NEVER use default/SystemAuthenticationContext fallback on RemoteClient.
+      this.remoteClient = remoteClientFactory.createRemoteClient(serviceName,
+          clientConfig, Constants.Gateway.INTERNAL_API_VERSION_3,
+          new NoOpInternalAuthenticator());
       this.workerUrl = TASK_WORKER_URL;
       this.retryStrategy = RetryStrategies.fromConfiguration(cConf,
           Constants.Service.TASK_WORKER + ".");
       this.retryablePredicate = RETRYABLE_PREDICATE_TASK_WORKER;
-      this.isWorkerEncryptionRequired = true;
-      this.sendClientToken = cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED);
     } else {
-      serviceName = Constants.Service.SYSTEM_WORKER;
+      if (internalAuthEnabled && systemAuthenticator == null) {
+        throw new IllegalStateException(
+            "SYSTEM InternalAuthenticator is required for SYSTEM_WORKER dispatch when internal "
+                + "authentication is enabled");
+      }
+      String serviceName = Constants.Service.SYSTEM_WORKER;
+      this.remoteClient = systemAuthenticator != null
+          ? remoteClientFactory.createRemoteClient(serviceName, httpRequestConfig,
+              Constants.Gateway.INTERNAL_API_VERSION_3, systemAuthenticator)
+          : remoteClientFactory.createRemoteClient(serviceName, httpRequestConfig,
+              Constants.Gateway.INTERNAL_API_VERSION_3);
       this.workerUrl = SYSTEM_WORKER_URL;
       this.retryStrategy = RetryStrategies.fromConfiguration(cConf,
           Constants.Service.SYSTEM_WORKER + ".");
       this.retryablePredicate = RETRYABLE_PREDICATE_SYSTEM_WORKER;
-      this.isWorkerEncryptionRequired = false;
-      this.sendClientToken = false;
     }
-
-    // Threshold 0 streams every request body, so HttpURLConnection can't silently resend a POST
-    // (and run a task twice) if the connection breaks after the request was sent.
-    HttpRequestConfig clientConfig = taskWorkerManagerEnabled
-        ? new HttpRequestConfig(httpRequestConfig.getConnectTimeout(),
-            httpRequestConfig.getReadTimeout(), httpRequestConfig.isVerifySSLCert(), 0)
-        : httpRequestConfig;
-    this.remoteClient = remoteClientFactory.createRemoteClient(serviceName, clientConfig,
-        Constants.Gateway.INTERNAL_API_VERSION_3);
   }
 
   /**
-   * Sends the {@link RunnableTaskRequest} to a remote worker and returns the result. Retries
-   * sending the request if the workers are busy.
+   * Sends the {@link RunnableTaskRequest} to a remote worker and returns the result.
    *
    * @param runnableTaskRequest {@link RunnableTaskRequest} with details of task
    * @return byte[] response from remote task
    * @throws Exception returned by remote task if any
    */
   public byte[] runTask(RunnableTaskRequest runnableTaskRequest) throws Exception {
-    //initialize start time for collecting latency metric
+    return runTask(runnableTaskRequest, TaskDelegationSpec.empty());
+  }
+
+  /**
+   * Sends the {@link RunnableTaskRequest} to a remote worker with task-delegation metadata (such as
+   * a single exact Git PAT secure key name).
+   *
+   * @param runnableTaskRequest task payload
+   * @param delegationSpec delegation overrides (use {@link TaskDelegationSpec#empty()} for none)
+   * @return byte[] response from remote task
+   * @throws Exception returned by remote task if any
+   */
+  public byte[] runTask(RunnableTaskRequest runnableTaskRequest,
+      TaskDelegationSpec delegationSpec) throws Exception {
+    Objects.requireNonNull(runnableTaskRequest, "runnableTaskRequest");
+    Objects.requireNonNull(delegationSpec, "delegationSpec");
     long startTime = System.currentTimeMillis();
     ByteBuffer requestBody = encodeTaskRequest(runnableTaskRequest);
+    String resolvedTaskNamespace = workerType == Type.TASK_WORKER
+        ? resolveOptionalTargetNamespace(runnableTaskRequest, delegationSpec)
+        : null;
 
     try {
       return Retries.callWithRetries((retryContext) -> {
         try {
-          HttpRequest httpRequest = buildHttpRequest(requestBody, runnableTaskRequest);
-
-          // Encrypting user credentials for task worker calls
-          Credential currentCredential = SecurityRequestContext.getUserCredential();
-          if (isWorkerEncryptionRequired && currentCredential != null) {
-            String encryptedValue = userEncryptionAeadCipher.encryptToBase64(currentCredential.getValue(),
-                Encryption.TASK_WORKER_ENCRYPTION_ASSOCIATED_DATA.getBytes());
-            Credential encryptedCredential = new Credential(encryptedValue, currentCredential.getType());
-            SecurityRequestContext.setUserCredential(encryptedCredential);
+          String taskId = UUID.randomUUID().toString();
+          HttpRequest.Builder requestBuilder = remoteClient
+              .requestBuilder(HttpMethod.POST, workerUrl)
+              .withBody(requestBody.duplicate())
+              .addHeader(Constants.Security.Headers.TASK_ID, taskId);
+          // Emit X-CDAP-Namespace on every TaskWorker dispatch (both direct and via TWM) so
+          // TaskDispatchClientValidator and TaskWorkerHttpHandlerInternal bind the header to both
+          // the TASK_DISPATCH ns: claim and the JSON body namespace.
+          if (workerType == Type.TASK_WORKER && resolvedTaskNamespace != null) {
+            requestBuilder.addHeader(
+                Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, resolvedTaskNamespace);
+          }
+          if (compression) {
+            requestBuilder.addHeader(HttpHeaders.CONTENT_ENCODING, "gzip");
+            requestBuilder.addHeader(HttpHeaders.ACCEPT_ENCODING, "gzip, deflate");
           }
 
+          HttpRequest httpRequest = requestBuilder.build();
           HttpResponse httpResponse;
-          try {
+          if (workerType == Type.TASK_WORKER) {
+            InternalAuthenticator perTaskAuth = buildTaskWorkerAuthenticator(
+                taskId, runnableTaskRequest, delegationSpec, resolvedTaskNamespace);
+            httpResponse = remoteClient.executeWithAuthenticator(httpRequest, perTaskAuth);
+          } else {
             httpResponse = remoteClient.execute(httpRequest);
-          } finally {
-            // Resetting user credentials for further execution of current request
-            if (isWorkerEncryptionRequired) {
-              SecurityRequestContext.setUserCredential(currentCredential);
-            }
           }
 
           if (httpResponse.getResponseCode() == HttpResponseStatus.TOO_MANY_REQUESTS.code()) {
@@ -195,7 +287,6 @@ public class RemoteTaskExecutor {
             throw RemoteExecutionException.fromBasicThrowable(basicThrowable);
           }
           byte[] result = httpResponse.getUncompressedResponseBody();
-          //emit metrics with successful result
           emitMetrics(startTime, true, runnableTaskRequest, retryContext.getRetryAttempt());
           return result;
         } catch (NoRouteToHostException e) {
@@ -206,40 +297,195 @@ public class RemoteTaskExecutor {
       }, retryStrategy, retryablePredicate);
     } catch (ServiceException se) {
       Exception ex = getTaskException(se);
-      //emit metrics with failed result
       emitMetrics(startTime, false, runnableTaskRequest, getAttempts(ex));
       throw ex;
     } catch (Exception e) {
-      //emit metrics with failed result
       emitMetrics(startTime, false, runnableTaskRequest, getAttempts(e));
       throw e;
     }
   }
 
-  private HttpRequest buildHttpRequest(ByteBuffer requestBody,
-      RunnableTaskRequest runnableTaskRequest) {
-    HttpRequest.Builder requestBuilder = remoteClient
-        .requestBuilder(HttpMethod.POST, workerUrl)
-        .withBody(requestBody.duplicate());
-    // Tells the task worker manager which namespace's leased worker the request belongs to.
-    String namespace = getTaskNamespace(runnableTaskRequest);
-    if (taskWorkerManagerEnabled && namespace != null) {
-      requestBuilder.addHeader(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, namespace);
+  /**
+   * Builds a per-request {@link InternalAuthenticator} for an untrusted {@code TaskWorker} call
+   * without mutating {@link SecurityRequestContext}.
+   *
+   * <p>External user credentials are wrapped in a {@code w1:TW:} worker envelope bound to the
+   * user ID, namespace, task ID, and expiry. Background or {@code SYSTEM}-originated tasks receive
+   * a short-lived read-only {@code TASK_DELEGATION} token wrapped in {@code w1:TW:} and NEVER an
+   * unwrapped or wrapped {@code SYSTEM} token. When internal auth is enabled, a short-lived
+   * {@code op:run} {@code TASK_DISPATCH} caller-attestation token bound to the task ID and target
+   * namespace (rejected on all control-plane endpoints) is also emitted in
+   * {@code X-CDAP-Worker-Client-Token}.
+   */
+  private InternalAuthenticator buildTaskWorkerAuthenticator(String taskId,
+      RunnableTaskRequest request, TaskDelegationSpec delegationSpec,
+      @Nullable String resolvedTargetNamespace)
+      throws CipherException, IOException {
+    String userId = SecurityRequestContext.getUserId();
+    Credential currentCredential = SecurityRequestContext.getUserCredential();
+    String userIp = SecurityRequestContext.getUserIp();
+
+    if (currentCredential != null
+        && currentCredential.getType() != Credential.CredentialType.INTERNAL) {
+      if (userId == null || userId.trim().isEmpty()) {
+        throw new IllegalStateException(
+            "User ID is required when dispatching an external user credential to TaskWorker");
+      }
+      if (!cipherService.isEncryptionEnabled()) {
+        if (securityEnabled || internalAuthEnabled) {
+          throw new IllegalStateException(
+              "Credential AEAD encryption is required before dispatching user credentials to "
+                  + "TaskWorker");
+        }
+        String headerVal = currentCredential.getType().getQualifiedName() + " "
+            + currentCredential.getValue();
+        return staticAuthenticator(userId, headerVal, userIp, null);
+      }
+      String targetNamespace = requireResolvedTargetNamespace(request, resolvedTargetNamespace);
+      String workerClientTokenHeader =
+          mintWorkerClientTokenHeaderIfEnabled(taskId, targetNamespace);
+      long expiryMs = System.currentTimeMillis() + taskDelegationTtlMs;
+      WrappedWorkerCredential wrapped = cipherService.wrapForWorker(
+          WorkerScope.TASK_WORKER, userId, currentCredential,
+          new WorkerWrapContext(targetNamespace, taskId, expiryMs));
+      return staticAuthenticator(userId, wrapped.toHeaderValue(), userIp,
+          workerClientTokenHeader);
     }
-    if (compression) {
-      requestBuilder.addHeader(HttpHeaders.CONTENT_ENCODING, "gzip");
-      requestBuilder.addHeader(HttpHeaders.ACCEPT_ENCODING, "gzip, deflate");
+
+    // No external user credential on thread (background or SYSTEM caller):
+    // Mint a short-lived read-only TASK_DELEGATION token wrapped in w1:TW: when internal auth is on.
+    if (!internalAuthEnabled) {
+      return new NoOpInternalAuthenticator();
     }
-    if (sendClientToken) {
-      remoteClient.setSystemCredentialHeader(requestBuilder::addHeader,
-          Constants.Security.Headers.WORKER_CLIENT_TOKEN);
+    if (callerIdentityAccessor.isRequestThread()) {
+      VerifiedCaller activeCaller = callerIdentityAccessor.getVerifiedCaller().orElse(null);
+      if (activeCaller == null || activeCaller.getTrustTier() != CallerTrustTier.SYSTEM) {
+        throw new IllegalStateException(
+            "Only verified SYSTEM callers may mint TASK_DELEGATION credentials on HTTP request "
+                + "threads");
+      }
     }
-    return requestBuilder.build();
+    if (!cipherService.isEncryptionEnabled()) {
+      throw new IllegalStateException(
+          "Credential AEAD encryption is required to wrap TASK_DELEGATION credentials for "
+              + "TaskWorker");
+    }
+    if (taskDelegationTokenIssuer == null) {
+      throw new IllegalStateException(
+          "TaskDelegationTokenIssuer is required to dispatch background tasks to TaskWorker "
+              + "when internal authentication is enabled");
+    }
+    String targetNamespace = requireResolvedTargetNamespace(request, resolvedTargetNamespace);
+    String workerClientTokenHeader =
+        mintWorkerClientTokenHeaderIfEnabled(taskId, targetNamespace);
+    String oboUser = delegationSpec.getOnBehalfOfUser()
+        .orElse(userId != null && !userId.trim().isEmpty() ? userId : null);
+    String allowedKey = delegationSpec.getAllowedSecureKey().orElse(null);
+    Credential delegationCred = taskDelegationTokenIssuer.mintTaskDelegationToken(
+        taskId, targetNamespace, oboUser, allowedKey, taskDelegationTtlMs);
+    String delegationUser = Constants.Security.Authentication.TASK_DELEGATION_IDENTITY;
+    long expiryMs = System.currentTimeMillis() + taskDelegationTtlMs;
+    WrappedWorkerCredential wrapped = cipherService.wrapForWorker(
+        WorkerScope.TASK_WORKER, delegationUser, delegationCred,
+        new WorkerWrapContext(targetNamespace, taskId, expiryMs));
+    return staticAuthenticator(delegationUser, wrapped.toHeaderValue(), userIp,
+        workerClientTokenHeader);
   }
 
+  /**
+   * Mints the {@code X-CDAP-Worker-Client-Token} header value carrying a short-lived
+   * {@code op:run} {@code TASK_DISPATCH} token bound to {@code taskId} and {@code targetNamespace}
+   * when internal auth is enabled, or returns {@code null} when disabled.
+   */
+  @Nullable
+  private String mintWorkerClientTokenHeaderIfEnabled(String taskId, String targetNamespace)
+      throws IOException {
+    if (!internalAuthEnabled) {
+      return null;
+    }
+    if (taskDelegationTokenIssuer == null) {
+      throw new IllegalStateException(
+          "TaskDelegationTokenIssuer is required to dispatch tasks to TaskWorker "
+              + "when internal authentication is enabled");
+    }
+    Credential dispatchCred = taskDelegationTokenIssuer.mintTaskDispatchToken(
+        taskId, targetNamespace, taskDispatchTtlMs);
+    return dispatchCred.getType().getQualifiedName() + " " + dispatchCred.getValue();
+  }
+
+  /**
+   * Creates an immutable single-request {@link InternalAuthenticator} emitting the supplied
+   * identity and optional worker client attestation headers.
+   */
+  private InternalAuthenticator staticAuthenticator(String userId, String runtimeTokenHeader,
+      @Nullable String userIp, @Nullable String workerClientTokenHeader) {
+    return headerSetter -> {
+      headerSetter.accept(Constants.Security.Headers.USER_ID, userId);
+      headerSetter.accept(Constants.Security.Headers.RUNTIME_TOKEN, runtimeTokenHeader);
+      if (userIp != null && !userIp.isEmpty()) {
+        headerSetter.accept(Constants.Security.Headers.USER_IP, userIp);
+      }
+      if (workerClientTokenHeader != null && !workerClientTokenHeader.isEmpty()) {
+        headerSetter.accept(Constants.Security.Headers.WORKER_CLIENT_TOKEN,
+            workerClientTokenHeader);
+      }
+    };
+  }
+
+  /**
+   * Resolves and validates the target namespace across {@code delegationSpec} and {@code request},
+   * rejecting blank/whitespace-padded namespaces and conflicting values between the two sources.
+   */
+  @Nullable
+  private String resolveOptionalTargetNamespace(RunnableTaskRequest request,
+      TaskDelegationSpec delegationSpec) {
+    String specNamespace = normalizeAndValidateNamespace(
+        delegationSpec.getNamespace().orElse(null), "delegationSpec.namespace");
+    String taskNamespace = normalizeAndValidateNamespace(
+        getTaskNamespace(request), "runnableTaskRequest.namespace");
+    if (specNamespace != null && taskNamespace != null && !specNamespace.equals(taskNamespace)) {
+      throw new IllegalArgumentException(
+          "Conflicting target namespaces between delegationSpec ('" + specNamespace
+              + "') and RunnableTaskRequest ('" + taskNamespace + "')");
+    }
+    return specNamespace != null ? specNamespace : taskNamespace;
+  }
+
+  /**
+   * Validates that a non-null namespace string is neither blank nor padded with whitespace.
+   */
+  @Nullable
+  private String normalizeAndValidateNamespace(@Nullable String rawNamespace, String source) {
+    if (rawNamespace == null) {
+      return null;
+    }
+    String trimmed = rawNamespace.trim();
+    if (trimmed.isEmpty() || !trimmed.equals(rawNamespace)) {
+      throw new IllegalArgumentException(
+          "Invalid blank or whitespace-padded target namespace from " + source);
+    }
+    return trimmed;
+  }
+
+  /**
+   * Ensures a validated target namespace was resolved before minting an authenticated
+   * {@code TaskWorker} {@code w1:TW:} envelope or {@code TASK_DELEGATION} token.
+   */
+  private String requireResolvedTargetNamespace(RunnableTaskRequest request,
+      @Nullable String resolvedTargetNamespace) {
+    if (resolvedTargetNamespace == null || resolvedTargetNamespace.isEmpty()) {
+      throw new IllegalArgumentException(
+          "Target namespace is required for authenticated TaskWorker dispatch of "
+              + request.getClassName());
+    }
+    return resolvedTargetNamespace;
+  }
+
+  /**
+   * Unwraps a remote task exception embedded in {@link ServiceException#getJsonDetails()}, if any.
+   */
   private Exception getTaskException(ServiceException e) {
     if (e.getJsonDetails() == null) {
-      // This is not an application-level exception, might be a timeout or similar failure
       return e;
     }
     try {
@@ -252,10 +498,8 @@ public class RemoteTaskExecutor {
   }
 
   /**
-   * Find if attempt count is included in the suppressed throwable.
-   *
-   * @param e Exception to analyze
-   * @return attempt count
+   * Extracts the retry attempt count attached to {@code e} as a suppressed
+   * {@link RetryCountProvider}.
    */
   private int getAttempts(Exception e) {
     Throwable[] suppressed = e.getSuppressed();
@@ -289,12 +533,14 @@ public class RemoteTaskExecutor {
     return runnableTaskRequest.getParam().getEmbeddedTaskRequest().getClassName();
   }
 
+  @Nullable
   private String getTaskNamespace(RunnableTaskRequest runnableTaskRequest) {
     if (runnableTaskRequest.getParam() == null
         || runnableTaskRequest.getParam().getEmbeddedTaskRequest() == null) {
       return runnableTaskRequest.getNamespace();
     }
-    // System app tasks carry the real namespace on the embedded request.
+    // System app tasks carry the real namespace on the embedded request; never fall back to the
+    // outer wrapper's "system" namespace if the embedded task omits a namespace.
     return runnableTaskRequest.getParam().getEmbeddedTaskRequest().getNamespace();
   }
 
@@ -308,39 +554,7 @@ public class RemoteTaskExecutor {
   }
 
   /**
-   * Decodes and return the response body based on the content encoding.
-   */
-  private byte[] getResponseBody(HttpResponse response) throws IOException {
-    String encoding = response.getHeaders().entries().stream()
-        .filter(e -> HttpHeaders.CONTENT_ENCODING.equalsIgnoreCase(e.getKey()))
-        .map(Map.Entry::getValue)
-        .findFirst()
-        .orElse(null);
-
-    if (encoding == null) {
-      return response.getResponseBody();
-    }
-
-    if ("gzip".equalsIgnoreCase(encoding)) {
-      try (InputStream is = new GZIPInputStream(
-          new ByteArrayInputStream(response.getResponseBody()))) {
-        return ByteStreams.toByteArray(is);
-      }
-    }
-    if ("deflate".equalsIgnoreCase(encoding)) {
-      try (InputStream is = new DeflaterInputStream(
-          new ByteArrayInputStream(response.getResponseBody()))) {
-        return ByteStreams.toByteArray(is);
-      }
-    }
-
-    throw new IllegalArgumentException("Unsupported content encoding " + encoding);
-  }
-
-  /*
-   Use task worker for executing an unsecured logic (e.g., deploying a pipeline which contains user code) remotely on
-   a task worker pod.
-   Use system worker pod for executing secure logic remotely on a system worker pod.
+   * Worker pool target type for remote task execution.
    */
   public enum Type {
     SYSTEM_WORKER,
