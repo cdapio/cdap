@@ -52,7 +52,7 @@ public class DistributedLogFrameworkModule extends PrivateModule {
     // Bind the status service
     Multibinder<HttpHandler> handlerBinder = Multibinder.newSetBinder
         (binder(), HttpHandler.class, Names.named(Constants.LogSaver.LOG_SAVER_HANDLER));
-    CommonHandlers.add(handlerBinder);
+    CommonHandlers.add(handlerBinder, Constants.Service.LOGSAVER);
     bind(LogSaverStatusService.class).in(Scopes.SINGLETON);
     expose(LogSaverStatusService.class);
 

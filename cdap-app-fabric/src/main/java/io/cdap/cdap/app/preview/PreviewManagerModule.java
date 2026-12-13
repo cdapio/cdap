@@ -22,6 +22,7 @@ import com.google.inject.multibindings.Multibinder;
 import com.google.inject.name.Names;
 import io.cdap.cdap.app.store.preview.PreviewStore;
 import io.cdap.cdap.common.conf.CConfiguration;
+import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.Constants.MessagingSystem;
 import io.cdap.cdap.data.runtime.DataSetsModules;
 import io.cdap.cdap.data2.datafabric.dataset.RemoteDatasetFramework;
@@ -95,7 +96,7 @@ public class PreviewManagerModule extends PrivateModule {
       handlerBinder.addBinding().to(FetchHandler.class);
     }
 
-    CommonHandlers.add(handlerBinder);
+    CommonHandlers.add(handlerBinder, Constants.Service.PREVIEW_HTTP);
 
     bind(PreviewHttpServer.class);
     expose(PreviewHttpServer.class);
