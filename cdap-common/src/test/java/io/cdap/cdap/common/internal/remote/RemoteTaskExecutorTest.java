@@ -39,6 +39,8 @@ import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
 import io.cdap.cdap.common.security.auth.TaskDelegationTokenIssuer;
 import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.proto.security.Credential;
@@ -99,8 +101,9 @@ public class RemoteTaskExecutorTest {
         .getInstance(CredentialCipherService.class);
     remoteClientFactory = new RemoteClientFactory(discoveryService, new NoOpInternalAuthenticator());
     InMemoryDiscoveryService discoveryService = new InMemoryDiscoveryService();
-    httpService = new CommonNettyHttpServiceBuilder(cConf, "test", new NoOpMetricsCollectionService(), false,
-                                                    auditLogContexts -> {}, mockAeadCipher)
+    httpService = new CommonNettyHttpServiceBuilder(cConf, "test",
+        new NoOpMetricsCollectionService(), ChannelAuthenticationMode.LOOPBACK_LOCAL,
+        new ServiceEndpointAuthPolicy(), null, auditLogContexts -> {})
       .setHttpHandlers(
         new TaskWorkerHttpHandlerInternal(cConf, discoveryService, discoveryService, className -> {
         }, new NoOpMetricsCollectionService(), request -> {
@@ -357,7 +360,8 @@ public class RemoteTaskExecutorTest {
         HttpResponseStatus.FORBIDDEN));
     List<HttpHeaders> capturedHeaders = Collections.synchronizedList(new ArrayList<>());
     NettyHttpService retryService = new CommonNettyHttpServiceBuilder(cConf, "retry-test",
-        new NoOpMetricsCollectionService(), false, auditLogContexts -> { }, mockAeadCipher)
+        new NoOpMetricsCollectionService(), ChannelAuthenticationMode.LOOPBACK_LOCAL,
+        new ServiceEndpointAuthPolicy(), null, auditLogContexts -> { })
         .setHttpHandlers(new TaskWorkerHttpHandlerInternal(cConf, retryDiscovery, retryDiscovery,
             className -> { }, new NoOpMetricsCollectionService(), request -> {
               capturedHeaders.add(request.headers().copy());

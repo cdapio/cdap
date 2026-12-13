@@ -22,7 +22,6 @@ import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.discovery.URIScheme;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
 import io.cdap.cdap.common.http.DefaultCallerIdentityAccessor;
 import io.cdap.cdap.common.internal.remote.DefaultInternalAuthenticator;
@@ -30,6 +29,8 @@ import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.namespace.InMemoryNamespaceAdmin;
 import io.cdap.cdap.common.namespace.NamespaceAdmin;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
 import io.cdap.cdap.gateway.handlers.AppStateHandler;
 import io.cdap.cdap.internal.app.services.ApplicationLifecycleService;
 import io.cdap.cdap.internal.app.store.state.AppStateKey;
@@ -94,8 +95,9 @@ public class RemoteAppStateStoreTest {
     namespaceAdmin.create(testNameSpace);
     remoteClientFactory = new RemoteClientFactory(discoveryService,
                                                   new DefaultInternalAuthenticator(new AuthenticationTestContext()));
-    httpService = new CommonNettyHttpServiceBuilder(cConf, "appfabric", new NoOpMetricsCollectionService(), true,
-                                                    auditLogContexts -> {}, new NoOpAeadCipher())
+    httpService = new CommonNettyHttpServiceBuilder(cConf, "appfabric",
+        new NoOpMetricsCollectionService(), ChannelAuthenticationMode.STRICT,
+        new ServiceEndpointAuthPolicy(), null, auditLogContexts -> {})
       .setHttpHandlers(new AppStateHandler(applicationLifecycleService, namespaceAdmin,
           new NoOpAccessController(),
           new AuthenticationTestContext(),

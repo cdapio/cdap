@@ -74,12 +74,17 @@ import org.apache.avro.io.Decoder;
 import org.apache.avro.io.DecoderFactory;
 import org.apache.avro.io.Encoder;
 import org.apache.avro.io.EncoderFactory;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * A netty http handler for handling message storage REST API for the messaging system.
  */
 @Path("/v1/namespaces/{namespace}/topics/{topic}")
 public final class StoreHandler extends AbstractHttpHandler {
+
+  private static final Logger LOG = LoggerFactory.getLogger(StoreHandler.class);
+  private static final String REMOVED_WORKER_TOPICS_KEY = "system.worker.messaging.topics";
 
   private final java.nio.file.Path tempDir;
   private final int bufferSize;
@@ -103,6 +108,12 @@ public final class StoreHandler extends AbstractHttpHandler {
     this.messagingService = messagingService;
     this.internalCallAuthorizer = Objects.requireNonNull(internalCallAuthorizer,
         "internalCallAuthorizer");
+    if (cConf.get(REMOVED_WORKER_TOPICS_KEY) != null) {
+      LOG.warn("Configuration property '{}' has been removed and is ignored; configure '{}' and "
+              + "'{}' instead.", REMOVED_WORKER_TOPICS_KEY,
+          Constants.SystemWorker.TASK_MESSAGING_TOPICS,
+          Constants.SystemWorker.PREVIEW_MESSAGING_TOPICS);
+    }
     Set<String> excludedAuditTopics = resolveExcludedAuditTopics(cConf);
     this.taskWorkerPublishTopics = resolveWorkerTopics(
         cConf, Constants.SystemWorker.TASK_MESSAGING_TOPICS,

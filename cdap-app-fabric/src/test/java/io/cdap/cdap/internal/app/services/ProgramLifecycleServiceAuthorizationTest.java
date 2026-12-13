@@ -67,6 +67,7 @@ public class ProgramLifecycleServiceAuthorizationTest {
   public static final TemporaryFolder TEMPORARY_FOLDER = new TemporaryFolder();
   private static final Principal ALICE = new Principal("alice", Principal.PrincipalType.USER);
 
+  private static Injector injector;
   private static CConfiguration cConf;
   private static PermissionManager permissionManager;
   private static AppFabricServer appFabricServer;
@@ -76,7 +77,7 @@ public class ProgramLifecycleServiceAuthorizationTest {
   @BeforeClass
   public static void setup() throws Exception {
     cConf = createCconf();
-    final Injector injector = AppFabricTestHelper.getInjector(cConf);
+    injector = AppFabricTestHelper.getInjector(cConf);
     permissionManager = injector.getInstance(PermissionManager.class);
     appFabricServer = injector.getInstance(AppFabricServer.class);
     Services.startAndWait(appFabricServer);
@@ -103,7 +104,7 @@ public class ProgramLifecycleServiceAuthorizationTest {
 
   @Test
   public void testProgramList() throws Exception {
-    SecurityRequestContext.setUserId(ALICE.getName());
+    AppFabricTestHelper.actAsExternalUser(injector, ALICE.getName());
     ApplicationId applicationId = NamespaceId.DEFAULT.app(AllProgramsApp.NAME);
     Map<EntityId, Set<? extends Permission>> neededPrivileges =
       ImmutableMap.<EntityId, Set<? extends Permission>>builder()
@@ -153,15 +154,16 @@ public class ProgramLifecycleServiceAuthorizationTest {
       // Skip flow (until flow is completely removed from ProgramType)
       if (!ProgramType.CUSTOM_ACTION.equals(type)) {
         Assert.assertFalse(programLifecycleService.list(NamespaceId.DEFAULT, type).isEmpty());
-        SecurityRequestContext.setUserId("bob");
+        AppFabricTestHelper.actAsExternalUser(injector, "bob");
         Assert.assertTrue(programLifecycleService.list(NamespaceId.DEFAULT, type).isEmpty());
-        SecurityRequestContext.setUserId("alice");
+        AppFabricTestHelper.actAsExternalUser(injector, "alice");
       }
     }
   }
 
   @AfterClass
   public static void tearDown() {
+    SecurityRequestContext.reset();
     Services.stopAndWait(appFabricServer);
     Services.stopAndWait(appFabricProcessor);
     AppFabricTestHelper.shutdown();

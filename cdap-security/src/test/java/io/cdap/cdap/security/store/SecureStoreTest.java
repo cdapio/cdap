@@ -41,6 +41,7 @@ import io.cdap.cdap.common.namespace.InMemoryNamespaceAdmin;
 import io.cdap.cdap.common.namespace.NamespaceAdmin;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
 import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.security.auth.EndpointAuthAnnotationScanner;
 import io.cdap.cdap.common.security.auth.EndpointAuthRule;
 import io.cdap.cdap.common.security.auth.HandlerKey;
@@ -144,9 +145,9 @@ public class SecureStoreTest {
     Mockito.doReturn(true).when(mockService).releaseLease(Mockito.anyString(), Mockito.anyString(),
         Mockito.anyString());
 
-    httpServer = new CommonNettyHttpServiceBuilder(injector.getInstance(CConfiguration.class), "SecureStore",
-                                                   new NoOpMetricsCollectionService(), true, auditLogContexts -> {},
-                                                    injector.getInstance(AeadCipher.class))
+    httpServer = new CommonNettyHttpServiceBuilder(injector.getInstance(CConfiguration.class),
+        "SecureStore", new NoOpMetricsCollectionService(), ChannelAuthenticationMode.STRICT,
+        new ServiceEndpointAuthPolicy(), null, auditLogContexts -> {})
       .setHttpHandlers(Arrays.asList(
           new SecureStoreHandler(mockService, mockService, new DefaultCallerIdentityAccessor()),
           new SecureStoreInternalHandler(mockService, mockService,
