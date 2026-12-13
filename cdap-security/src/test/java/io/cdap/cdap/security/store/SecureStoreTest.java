@@ -41,6 +41,7 @@ import io.cdap.cdap.internal.guava.reflect.TypeToken;
 import io.cdap.cdap.proto.NamespaceMeta;
 import io.cdap.cdap.proto.security.SecureKeyCreateRequest;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
+import io.cdap.cdap.security.auth.verifier.VerifiedPrincipalResolverModule;
 import io.cdap.cdap.security.authorization.AuthorizationTestModule;
 import io.cdap.cdap.security.guice.SecureStoreServerModule;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
@@ -98,6 +99,7 @@ public class SecureStoreTest {
       new ConfigModule(cConf, new Configuration(), sConf),
       new SecureStoreServerModule(),
       new AuthorizationTestModule(),
+      new VerifiedPrincipalResolverModule(),
       new AuthenticationContextModules().getNoOpModule(),
       new AbstractModule() {
         @Override

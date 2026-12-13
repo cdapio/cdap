@@ -68,4 +68,17 @@ public @interface EndpointAuth {
    * @return permitted worker scopes for task delegation credentials
    */
   WorkerScope[] workerDelegation() default {};
+
+  /**
+   * Whether namespace-bound callers (such as {@link CallerTrustTier#RUNTIME},
+   * {@link CallerTrustTier#TASK_DELEGATION}, worker-wrapped {@link CallerTrustTier#EXTERNAL_USER},
+   * or namespace-scoped workers) are allowed to target {@code /namespaces/system/...} on this
+   * endpoint in addition to their own bound namespace.
+   *
+   * <p>Defaults to {@code false} (fail closed) and should only be enabled on read-only endpoints
+   * serving shared system artifacts or system services. Never exempts {@code /contexts/system/...}.
+   *
+   * @return {@code true} to allow {@code /namespaces/system/...} access for namespace-bound callers
+   */
+  boolean allowSystemNamespace() default false;
 }

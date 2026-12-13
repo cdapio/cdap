@@ -177,6 +177,31 @@ public final class HttpRequestTargetValidator {
   }
 
   /**
+   * Validates {@code rawUri} and returns its undecoded raw path component (query string stripped
+   * and consecutive literal slashes collapsed, without percent-decoding {@code %2F} into
+   * {@code '/'}), matching {@code netty-http} segment routing. Returns {@code null} if
+   * {@code rawUri} fails validation.
+   *
+   * @param rawUri raw HTTP request target
+   * @return validated undecoded path or {@code null} when malformed/unsafe
+   */
+  @Nullable
+  public String extractRawPath(@Nullable String rawUri) {
+    if (validate(rawUri) != null) {
+      return null;
+    }
+    int queryIdx = rawUri.indexOf('?');
+    String path = queryIdx >= 0 ? rawUri.substring(0, queryIdx) : rawUri;
+    if (!path.startsWith("/") || path.startsWith("//")) {
+      return null;
+    }
+    if (rejectDoubleSlash && path.contains("//")) {
+      return null;
+    }
+    return collapseDuplicateSlashes(path);
+  }
+
+  /**
    * Collapses consecutive {@code '/'} characters inside a validated origin-form path so downstream
    * bypass and containment checks observe the exact same single-slash path as {@code netty-http}.
    */

@@ -16,12 +16,12 @@
 
 package io.cdap.cdap.common.security.auth;
 
+import io.cdap.cdap.common.encryption.CredentialCipherService;
 import java.util.Objects;
 import java.util.Optional;
 
 /**
- * Identifies the untrusted worker role for which a Layer-2 {@code w1:} credential envelope was
- * wrapped.
+ * Identifies the untrusted worker role for which a {@code w1:} credential envelope was wrapped.
  */
 public enum WorkerScope {
   /**
@@ -48,6 +48,16 @@ public enum WorkerScope {
    */
   public String getWireCode() {
     return wireCode;
+  }
+
+  /**
+   * Returns the versioned wire envelope prefix for this scope ({@code "w1:TW:"} or
+   * {@code "w1:PR:"}).
+   *
+   * @return wire envelope prefix
+   */
+  public String getWireEnvelopePrefix() {
+    return CredentialCipherService.WORKER_ENVELOPE_PREFIX + wireCode + ":";
   }
 
   /**

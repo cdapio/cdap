@@ -19,7 +19,7 @@ package io.cdap.cdap.common.encryption;
 import java.util.Objects;
 
 /**
- * Immutable context metadata bound inside a Layer-2 {@code w1:} worker credential envelope.
+ * Immutable context metadata bound inside a {@code w1:} worker credential envelope.
  */
 public final class WorkerWrapContext {
 

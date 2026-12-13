@@ -49,6 +49,7 @@ import io.cdap.cdap.metadata.MetadataReaderWriterModules;
 import io.cdap.cdap.metadata.MetadataServiceModule;
 import io.cdap.cdap.metrics.guice.MetricsStoreModule;
 import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.security.auth.verifier.VerifiedPrincipalResolverModule;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
 import io.cdap.cdap.security.authorization.InternalAccessEnforcer;
@@ -115,6 +116,7 @@ public class PreviewServiceMain extends AbstractServiceMain<EnvironmentOptions> 
         new MetadataServiceModule(),
         new AuthorizationModule(),
         new AuthorizationEnforcementModule().getDistributedModules(),
+        new VerifiedPrincipalResolverModule(),
         new AbstractModule() {
           @Override
           protected void configure() {

@@ -30,6 +30,7 @@ import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.TokenValidator;
 import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.auth.UserIdentityCodec;
+import io.cdap.cdap.security.auth.context.SystemInternalTokenIssuer;
 
 /**
  * Guice bindings for core security related functionality including token and key management. This
@@ -53,9 +54,11 @@ public abstract class CoreSecurityModule extends PrivateModule {
     bindKeyManager(binder());
     bind(TokenManager.class).in(Scopes.SINGLETON);
     bind(TokenValidator.class).to(AccessTokenValidator.class);
+    bind(SystemInternalTokenIssuer.class).in(Scopes.SINGLETON);
 
     expose(TokenValidator.class);
     expose(TokenManager.class);
+    expose(SystemInternalTokenIssuer.class);
     expose(new TypeLiteral<Codec<AccessToken>>() {
     });
     expose(new TypeLiteral<Codec<KeyIdentifier>>() {

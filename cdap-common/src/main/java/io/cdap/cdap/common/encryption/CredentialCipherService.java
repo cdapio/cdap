@@ -22,10 +22,15 @@ import io.cdap.cdap.security.spi.encryption.CipherException;
 
 /**
  * Unified AEAD credential wrapping and unwrapping service enforcing verbatim UTF-8 user-bound
- * associated data for Layer-1 external credentials and expiry/namespace/task-bound {@code w1:}
- * envelopes for Layer-2 worker-wrapped credentials.
+ * associated data for encrypted external user credentials and expiry/namespace/task-bound
+ * {@code w1:} envelopes for worker-wrapped credentials.
  */
 public interface CredentialCipherService {
+
+  /**
+   * Wire prefix identifying a version-1 worker-wrapped credential envelope.
+   */
+  String WORKER_ENVELOPE_PREFIX = "w1:";
 
   /**
    * Returns {@code true} when user credential AEAD encryption is configured and active according to
@@ -44,32 +49,56 @@ public interface CredentialCipherService {
   void verifySelfTest() throws CipherException;
 
   /**
-   * Encrypts a plaintext external bearer token into a Layer-1 {@code EXTERNAL_ENCRYPTED}
-   * {@link Credential} bound to the verbatim UTF-8 bytes of {@code userId}.
+   * Default TTL for user-bound encrypted external credentials when a caller does not specify an
+   * explicit TTL (5 minutes).
+   */
+  long DEFAULT_EXTERNAL_CREDENTIAL_TTL_MS = 5L * 60L * 1000L;
+
+  /**
+   * Encrypts a plaintext external bearer token into a user-bound, expiry-bound
+   * {@code EXTERNAL_ENCRYPTED} {@link Credential} using {@link #DEFAULT_EXTERNAL_CREDENTIAL_TTL_MS}
+   * and the verbatim UTF-8 bytes of {@code userId} as associated data.
    *
    * @param userId verbatim authenticated user ID
    * @param rawToken plaintext external bearer token
-   * @return encrypted Layer-1 {@link Credential}
+   * @return user-bound encrypted {@link Credential}
    * @throws CipherException if encryption is disabled, inputs are invalid, or encryption fails
    */
-  Credential wrapExternalCredential(String userId, String rawToken) throws CipherException;
+  default Credential wrapExternalCredential(String userId, String rawToken)
+      throws CipherException {
+    return wrapExternalCredential(userId, rawToken, DEFAULT_EXTERNAL_CREDENTIAL_TTL_MS);
+  }
 
   /**
-   * Decrypts a Layer-1 {@code EXTERNAL_ENCRYPTED} {@link Credential}, verifying that its AEAD
-   * associated data matches the verbatim UTF-8 bytes of {@code userId}. Rejects {@code w1:}
-   * worker-wrapped values.
+   * Encrypts a plaintext external bearer token into a user-bound, expiry-bound
+   * {@code EXTERNAL_ENCRYPTED} {@link Credential} bound to the verbatim UTF-8 bytes of
+   * {@code userId} and valid for {@code ttlMs} milliseconds.
    *
    * @param userId verbatim authenticated user ID
-   * @param encrypted Layer-1 encrypted credential
+   * @param rawToken plaintext external bearer token
+   * @param ttlMs positive validity duration in milliseconds
+   * @return user-bound encrypted {@link Credential}
+   * @throws CipherException if encryption is disabled, inputs are invalid, or encryption fails
+   */
+  Credential wrapExternalCredential(String userId, String rawToken, long ttlMs)
+      throws CipherException;
+
+  /**
+   * Decrypts a user-bound {@code EXTERNAL_ENCRYPTED} {@link Credential}, verifying that its AEAD
+   * associated data matches the verbatim UTF-8 bytes of {@code userId} and that the authenticated
+   * expiry timestamp has not elapsed. Rejects {@code w1:} worker-wrapped values.
+   *
+   * @param userId verbatim authenticated user ID
+   * @param encrypted user-bound encrypted credential
    * @return decrypted {@link Credential} with type {@link Credential.CredentialType#EXTERNAL}
-   * @throws CipherException if encryption is disabled, credential type/format is invalid, or AEAD
-   *     verification fails
+   * @throws CipherException if encryption is disabled, credential type/format is invalid, the
+   *     credential has expired, or AEAD verification fails
    */
   Credential unwrapExternalCredential(String userId, Credential encrypted) throws CipherException;
 
   /**
-   * Wraps an inner Layer-1 credential (encrypted external credential, managed token, or task
-   * delegation token) into a Layer-2 {@code w1:<role>:<base64>} envelope bound to {@code scope},
+   * Wraps an inner user or delegation credential (encrypted external credential, managed token, or
+   * task delegation token) into a {@code w1:<role>:<base64>} envelope bound to {@code scope},
    * verbatim {@code userId}, and the expiry/namespace/task metadata in {@code context}.
    *
    * <p>Always fails closed (throws {@link CipherException}) when {@link #isEncryptionEnabled()} is
@@ -77,7 +106,7 @@ public interface CredentialCipherService {
    *
    * @param scope target untrusted worker role
    * @param userId verbatim user ID or {@code "task-delegation"}
-   * @param inner inner Layer-1 credential to protect
+   * @param inner inner credential to protect
    * @param context expiry, namespace, and task binding metadata
    * @return dedicated {@link WrappedWorkerCredential} value object
    * @throws CipherException if encryption is disabled, inputs are invalid, or encryption fails
@@ -86,15 +115,15 @@ public interface CredentialCipherService {
       WorkerWrapContext context) throws CipherException;
 
   /**
-   * Unwraps and verifies a Layer-2 {@code w1:<role>:<base64>} worker envelope, checking AEAD
-   * integrity against {@code userId} and ensuring the envelope has not expired.
+   * Unwraps and verifies a {@code w1:<role>:<base64>} worker envelope, checking AEAD integrity
+   * against {@code userId} and ensuring the envelope has not expired.
    *
    * <p>Always fails closed (throws {@link CipherException}) when {@link #isEncryptionEnabled()} is
    * {@code false}.
    *
    * @param userId verbatim user ID or {@code "task-delegation"}
    * @param wrappedValue wire value beginning with {@code "w1:"}
-   * @return verified {@link UnwrappedWorkerCredential} carrying the inner Layer-1 credential
+   * @return verified {@link UnwrappedWorkerCredential} carrying the inner credential
    * @throws CipherException if encryption is disabled, the envelope is malformed/expired, or AEAD
    *     verification fails
    */
