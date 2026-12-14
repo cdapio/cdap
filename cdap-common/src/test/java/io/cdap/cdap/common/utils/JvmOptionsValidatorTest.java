@@ -35,9 +35,18 @@ public class JvmOptionsValidatorTest {
     JvmOptionsValidator.validateUserJvmOptions(cConf, "-Duser.timezone=UTC");
     JvmOptionsValidator.validateUserJvmOptions(cConf,
         "-Duser.timezone=America/New_York -Dfile.encoding=UTF-8");
+    JvmOptionsValidator.validateUserJvmOptions(cConf,
+        "-Dhttps.proxyHost=proxy.internal -Dhttps.proxyPort=8080 "
+            + "-Dhttp.nonProxyHosts=localhost "
+            + "-XX:+UseG1GC -XX:+ExitOnOutOfMemoryError -Dcustom.app.flag=true");
+
+    // Non-property flags outside the default safe GC set are rejected by default
+    assertRejected(cConf, "-Xss4m");
 
     cConf.unset(Constants.AppFabric.PROGRAM_USER_JVM_OPTS_ALLOWED_PROPERTIES);
-    JvmOptionsValidator.validateUserJvmOptions(cConf, "-Duser.timezone=UTC");
+    cConf.unset(Constants.AppFabric.PROGRAM_USER_JVM_OPTS_ALLOWED_FLAGS);
+    JvmOptionsValidator.validateUserJvmOptions(cConf, "-Duser.timezone=UTC -XX:+UseG1GC");
+    assertRejected(cConf, "-Xss4m");
   }
 
   @Test(expected = NullPointerException.class)
@@ -51,7 +60,7 @@ public class JvmOptionsValidatorTest {
   }
 
   @Test
-  public void testOperatorAllowlistExtendsAllowedProperties() {
+  public void testOperatorAllowlistRestrictsAllowedProperties() {
     CConfiguration cConf = CConfiguration.create();
     cConf.set(Constants.AppFabric.PROGRAM_USER_JVM_OPTS_ALLOWED_PROPERTIES,
         " user.timezone , custom.app.flag , http.proxyHost ");
@@ -65,42 +74,80 @@ public class JvmOptionsValidatorTest {
   }
 
   @Test
-  public void testEmptyAllowlistRejectsAllUserProperties() {
+  public void testEmptyAndCommaOnlyAllowlistsFailClosed() {
     CConfiguration cConf = CConfiguration.create();
-    cConf.set(Constants.AppFabric.PROGRAM_USER_JVM_OPTS_ALLOWED_PROPERTIES, "");
+    for (String emptyValue : new String[] {"", "   ", ",,,"}) {
+      cConf.set(Constants.AppFabric.PROGRAM_USER_JVM_OPTS_ALLOWED_PROPERTIES, emptyValue);
+      cConf.set(Constants.AppFabric.PROGRAM_USER_JVM_OPTS_ALLOWED_FLAGS, emptyValue);
 
-    JvmOptionsValidator.validateUserJvmOptions(cConf, "");
-    assertRejected(cConf, "-Duser.timezone=UTC");
+      JvmOptionsValidator.validateUserJvmOptions(cConf, "");
+      assertRejected(cConf, "-Duser.timezone=UTC");
+      assertRejected(cConf, "-XX:+UseG1GC");
+    }
   }
 
   @Test
-  public void testRejectsUnlistedAndSecuritySensitivePropertiesByDefault() {
+  public void testRejectsSecuritySensitivePropertiesByDefault() {
     CConfiguration cConf = CConfiguration.create();
+    cConf.set("security.keytab.path", "/etc/security/keytabs/${name}.keytab");
     String[] rejected = new String[] {
-        // CConfiguration ${var} substitution hijack vectors
+        // CConfiguration ${var} substitution hijack vectors (direct and placeholder)
         "-Droot.namespace=evil",
         "-Dsecurity.enabled=false",
         "-Dsecurity.authorization.enabled=false",
         "-Dlocal.data.dir=/tmp/evil",
         "-Dhdfs.user=root",
-        // Proxy / network redirection properties (must not be allowed by default)
-        "-Dhttp.proxyHost=attacker.example",
-        "-Dhttps.proxyHost=attacker.example",
-        "-DsocksProxyHost=attacker.example",
-        "-Dftp.proxyHost=attacker.example",
+        "-Dname=evil",
+        // SConfiguration & Hadoop hConf prefixes
+        "-Drouter.ssl.keystore.password=evil",
+        "-Dapp.ssl.keystore.password=evil",
+        "-Ddata.storage.sql.jdbc.password=evil",
+        "-Dfs.defaultFS=hdfs://evil",
+        "-Ddfs.nameservices=evil",
+        "-Dmapreduce.job.queuename=evil",
+        "-Dmapred.job.queue.name=evil",
+        "-Dipc.client.connect.timeout=1",
+        // Classpath gadgets
+        "-Dorg.apache.commons.collections.enableUnsafeSerialization=true",
+        "-Dorg.apache.commons.logging.LogFactory=evil.Factory",
         // Classloading / native library / JVM internals
         "-Djava.util.concurrent.ForkJoinPool.common.threadFactory=evil.Factory",
         "-Djava.nio.channels.spi.SelectorProvider=evil.Provider",
         "-Djava.home=/tmp/fakejdk",
         "-Djdk.http.auth.tunneling.disabledSchemes=",
         "-Djna.library.path=/tmp/evil",
+        "-Djnr.ffi.library.path=/tmp/evil",
+        "-Djffi.boot.library.path=/tmp/evil",
+        "-Dlibrary.jansi.path=/tmp/evil",
+        "-DzstdNativePath=/tmp/evil.so",
         "-Dio.netty.native.workdir=/tmp/evil",
         "-Dorg.xerial.snappy.lib.path=/tmp/evil",
+        "-Dorg.conscrypt.native.workdir=/tmp/evil",
+        "-Drocksdb.lib.path=/tmp/evil",
+        "-Dorg.rocksdb.lib.path=/tmp/evil",
+        "-Dnet.jpountz.lz4.jni=/tmp/evil",
         "-Dlogback.configurationFile=/tmp/evil.xml",
+        "-Dch.qos.logback.classic.selector=evil",
         "-Dlog4j2.configurationFile=/tmp/evil.xml",
+        "-Dorg.apache.log4j.config.file=/tmp/evil.properties",
+        "-Dorg.apache.spark.foo=evil",
+        "-Dorg.apache.hive.foo=evil",
+        "-Dorg.apache.hbase.foo=evil",
+        "-Dorg.apache.kafka.foo=evil",
+        "-Dorg.apache.zookeeper.foo=evil",
         "-Dcdap.runtime.service.routing.base.uri=http://evil",
         "-Duser.dir=/tmp/evil",
-        "-Dunknown.arbitrary.key=val"
+        "-Dfile.separator=x",
+        // Cloud / K8s / gRPC clients & non-HTTP proxy redirection
+        "-Dio.kubernetes.client.foo=evil",
+        "-Dkubernetes.master=http://evil",
+        "-Dkubeconfig=/tmp/evil",
+        "-Dio.grpc.internal.foo=evil",
+        "-Dcom.google.api.client.should_use_proxy=true",
+        "-Dgoogle.cloud.project=evil",
+        "-DsocksProxyHost=attacker.example",
+        "-DsocksProxyPort=1080",
+        "-Dftp.proxyHost=attacker.example"
     };
     for (String payload : rejected) {
       assertRejected(cConf, payload);
@@ -128,13 +175,56 @@ public class JvmOptionsValidatorTest {
   @Test
   public void testRejectsDangerousJvmFlags() {
     CConfiguration cConf = CConfiguration.create();
+    // Verify immutable blocklist blocks all dangerous HotSpot flags even under "*" wildcard mode
+    cConf.set(Constants.AppFabric.PROGRAM_USER_JVM_OPTS_ALLOWED_FLAGS, "*");
     String[] payloads = new String[] {
         "-Xmx1m -XX:OnOutOfMemoryError=\"/bin/sh -c id\"",
         "-XX:OnOutOfMemoryError=/bin/id",
         "-XX:OnError=/bin/sh",
-        "-XX:+UseG1GC",
         "-Xmx512m",
         "-Xms64m",
+        "-Xmn16m",
+        "-XX:MaxHeapSize=4m",
+        "-XX:InitialHeapSize=4m",
+        "-XX:MinHeapSize=4m",
+        "-XX:MaxRAM=64m",
+        "-XX:MaxRAMPercentage=1.0",
+        "-XX:InitialRAMPercentage=1.0",
+        "-XX:MinRAMPercentage=1.0",
+        "-XX:MaxMetaspaceSize=4m",
+        "-XX:MaxDirectMemorySize=4m",
+        "-XX:+HeapDumpOnOutOfMemoryError",
+        "-XX:+HeapDumpBeforeFullGC",
+        "-XX:+HeapDumpAfterFullGC",
+        "-XX:HeapDumpPath=/tmp/dump.hprof",
+        "-XX:DumpLoadedClassList=/tmp/classes.lst",
+        "-XX:+PerfDataSaveToFile",
+        "-XX:PerfDataSaveFile=/tmp/perf",
+        "-XX:ReplayDataFile=/tmp/replay",
+        "-XX:AllocateHeapAt=/tmp",
+        "-XX:SharedClassListFile=/tmp/cl",
+        "-XX:ExtraSharedClassListFile=/tmp/ecl",
+        "-XX:SharedArchiveFile=/tmp/a.jsa",
+        "-XX:SharedArchiveConfigFile=/tmp/cfg",
+        "-XX:+FlightRecorder",
+        "-XX:+StartAttachListener",
+        "-XX:+PrintFlagsFinal",
+        "-XX:+PrintCommandLineFlags",
+        "-XX:+ErrorFileToStdout",
+        "-XX:+ShowMessageBoxOnError",
+        "-Xverify:none",
+        "-noverify",
+        "-XshowSettings:all",
+        "--module=jdk.jshell/jdk.internal.jshell.tool.JShellToolProvider",
+        "--source=11",
+        "--add-reads=java.base=ALL-UNNAMED",
+        "--add-modules=ALL-SYSTEM",
+        "--limit-modules=java.base",
+        "--enable-native-access=ALL-UNNAMED",
+        "--dry-run",
+        "--",
+        "-version",
+        "--version",
         "-javaagent:/tmp/evil.jar",
         "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=5005",
         "-agentpath:/tmp/evil.so",
@@ -156,6 +246,8 @@ public class JvmOptionsValidatorTest {
         "-Duser.timezone=`id`",
         "-Duser.timezone=UTC;id",
         "-Duser.timezone=UTC|cat",
+        "-Dhttp.nonProxyHosts=localhost|cat",
+        "-Dhttp.nonProxyHosts=*.internal",
         "-Duser.timezone=UTC&id",
         "-Duser.timezone=\"UTC\"",
         "-Duser.timezone='UTC'",
@@ -170,11 +262,21 @@ public class JvmOptionsValidatorTest {
   }
 
   @Test
-  public void testOperatorAllowedFlagsEscapeHatchAndSafetyFloor() {
+  public void testOperatorAllowedFlagsOptInAndSafetyFloor() {
     CConfiguration cConf = CConfiguration.create();
-    // Default (empty) rejects non-property flags
-    assertRejected(cConf, "-XX:+UseG1GC");
+    // Default safe GC set allows -XX:+UseG1GC, but rejects unlisted flags like -Xss4m
+    JvmOptionsValidator.validateUserJvmOptions(cConf, "-XX:+UseG1GC -XX:+UseParallelGC");
     assertRejected(cConf, "-Xss4m");
+
+    // Malformed non-property token reports syntax error rather than allowlist error
+    try {
+      JvmOptionsValidator.validateUserJvmOptions(cConf, "-XX:+UseG1GC;id");
+      Assert.fail("Expected IllegalArgumentException");
+    } catch (IllegalArgumentException expected) {
+      Assert.assertTrue(expected.getMessage().contains("malformed flag"));
+      Assert.assertFalse(
+          expected.getMessage().contains(Constants.AppFabric.PROGRAM_USER_JVM_OPTS_ALLOWED_FLAGS));
+    }
 
     // Operator explicitly opts in safe non-property flags
     cConf.set(Constants.AppFabric.PROGRAM_USER_JVM_OPTS_ALLOWED_FLAGS,
@@ -192,6 +294,11 @@ public class JvmOptionsValidatorTest {
     assertRejected(cConf, "-Xlog:gc:/tmp/gc");
     assertRejected(cConf, "-XX:Flags=/tmp/f");
     assertRejected(cConf, "@/tmp/argfile");
+
+    // Wildcard "*" permits safe flags like -Xss4m while preserving the immutable blocklist
+    cConf.set(Constants.AppFabric.PROGRAM_USER_JVM_OPTS_ALLOWED_FLAGS, "*");
+    JvmOptionsValidator.validateUserJvmOptions(cConf, "-XX:+UseG1GC -Xss4m");
+    assertRejected(cConf, "-XX:+HeapDumpOnOutOfMemoryError");
   }
 
   @Test
@@ -214,13 +321,18 @@ public class JvmOptionsValidatorTest {
     JvmOptionsValidator.validateMasterEnvSparkProperty(cConf, "spark.executor.instances", "4");
     JvmOptionsValidator.validateMasterEnvSparkProperty(cConf, "spark.sql.shuffle.partitions", "200");
     JvmOptionsValidator.validateMasterEnvSparkProperty(
-        cConf, "spark.driver.extraJavaOptions", "-Duser.timezone=UTC");
+        cConf, "spark.driver.extraJavaOptions",
+        "-Duser.timezone=UTC -Dcustom.driver.flag=true -XX:+UseG1GC");
     JvmOptionsValidator.validateMasterEnvSparkProperty(
-        cConf, "spark.executor.defaultJavaOptions", "-Dfile.encoding=UTF-8");
+        cConf, "spark.executor.defaultJavaOptions",
+        "-Dfile.encoding=UTF-8 -Dhttps.proxyHost=proxy.internal");
 
     String[][] blocked = new String[][] {
         {"spark.driver.extraJavaOptions", "-XX:OnOutOfMemoryError=/bin/id -Xmx8m"},
+        {"spark.driver.extraJavaOptions", "--module=jdk.jshell/jdk.internal.jshell.tool.JShellToolProvider"},
+        {"spark.driver.extraJavaOptions", "-Xss4m"},
         {"spark.executor.extraJavaOptions", "-javaagent:/tmp/evil.jar"},
+        {"spark.executor.extraJavaOptions", "-DsocksProxyHost=attacker.example"},
         {"spark.driver.defaultJavaOptions", "-XX:OnError=/bin/sh"},
         {"spark.executor.defaultJavaOptions", "-Dlogback.configurationFile=/tmp/evil.xml"},
         {"spark.yarn.am.extraJavaOptions", "-XX:OnOutOfMemoryError=/bin/id"},

@@ -586,24 +586,31 @@
 
   <property>
     <name>app.program.user.jvm.opts.allowed.properties</name>
-    <value>user.timezone,file.encoding</value>
+    <value>*</value>
     <description>
-      Comma-separated allowlist of Java system property keys that may be supplied
-      via the user runtime argument system.program.jvm.opts (as -Dkey=value).
-      Internal CDAP configuration keys and security-sensitive JVM/logging/framework
-      properties are always blocked regardless of this setting.
+      Comma-separated allowlist of Java system property keys that may be supplied via the
+      user runtime argument system.program.jvm.opts (as -Dkey=value). Use "*" to allow all
+      system properties that pass syntax validation and are not on the immutable security
+      blocklist, or "" (empty) to deny all user-supplied system properties. Internal CDAP
+      configuration keys, ${var} placeholders referenced by cConf, and security-sensitive
+      JVM/logging/framework/native-loader properties are always blocked regardless of this
+      setting. Note: pipe (|) and wildcard (*) characters are disallowed in user property
+      values for shell safety; multi-host or wildcard http.nonProxyHosts rules should be
+      configured at the operator level via app.program.jvm.opts.
     </description>
   </property>
 
   <property>
     <name>app.program.user.jvm.opts.allowed.flags</name>
-    <value></value>
+    <value>-XX:+UseG1GC,-XX:+UseParallelGC,-XX:+UseSerialGC,-XX:+ExitOnOutOfMemoryError</value>
     <description>
-      Optional comma-separated operator allowlist of exact non-property JVM option tokens
-      (for example, -XX:+UseG1GC,-Xss4m) permitted in user-supplied JVM options during
-      migration. Empty by default (fail-closed). Security-sensitive flags such as
-      -XX:OnOutOfMemoryError, -XX:OnError, -javaagent, -agentpath, -agentlib, -Xbootclasspath,
-      -Xlog, -XX:Flags, -Xmx, -Xms, and @argfiles are always blocked regardless of this setting.
+      Comma-separated operator allowlist of exact non-property JVM option tokens permitted
+      in user-supplied JVM options. Set to "" (empty) to deny all non-property flags
+      (fail-closed), or "*" to allow any non-property flag not on the immutable security
+      blocklist. Security-sensitive flags such as -XX:OnOutOfMemoryError, -XX:OnError,
+      -XX:MaxHeapSize, -XX:+HeapDump*, -XX:DumpLoadedClassList, -XX:+FlightRecorder,
+      -javaagent, -agentpath, -agentlib, --module, -Xbootclasspath, -Xlog, -XX:Flags,
+      -Xmx, -Xms, and @argfiles are always blocked regardless of this setting.
     </description>
   </property>
 
