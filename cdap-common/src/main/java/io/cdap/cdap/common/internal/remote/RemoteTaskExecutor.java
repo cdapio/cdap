@@ -28,6 +28,8 @@ import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
 import io.cdap.cdap.common.ServiceException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.conf.Constants.Security.Encryption;
+import io.cdap.cdap.common.encryption.AeadCipher;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
 import io.cdap.cdap.common.http.HttpCodes;
 import io.cdap.cdap.common.service.Retries;
@@ -35,6 +37,8 @@ import io.cdap.cdap.common.service.RetryStrategies;
 import io.cdap.cdap.common.service.RetryStrategy;
 import io.cdap.cdap.internal.io.ExposedByteArrayOutputStream;
 import io.cdap.cdap.proto.BasicThrowable;
+import io.cdap.cdap.proto.security.Credential;
+import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.common.http.HttpMethod;
 import io.cdap.common.http.HttpRequest;
 import io.cdap.common.http.HttpRequestConfig;
@@ -77,14 +81,16 @@ public class RemoteTaskExecutor {
   private final RetryStrategy retryStrategy;
   private final Predicate<Throwable> retryablePredicate;
   private final MetricsCollectionService metricsCollectionService;
+  private final AeadCipher userEncryptionAeadCipher;
   private final String workerUrl;
+  private final boolean isWorkerEncryptionRequired;
   private final boolean taskWorkerManagerEnabled;
   private final boolean sendClientToken;
 
   public RemoteTaskExecutor(CConfiguration cConf, MetricsCollectionService metricsCollectionService,
-      RemoteClientFactory remoteClientFactory, Type workerType) {
+      RemoteClientFactory remoteClientFactory, Type workerType, AeadCipher aeadCipher) {
     this(cConf, metricsCollectionService, remoteClientFactory, workerType,
-        new DefaultHttpRequestConfig(false));
+        new DefaultHttpRequestConfig(false), aeadCipher);
   }
 
   /**
@@ -92,9 +98,10 @@ public class RemoteTaskExecutor {
    */
   public RemoteTaskExecutor(CConfiguration cConf, MetricsCollectionService metricsCollectionService,
       RemoteClientFactory remoteClientFactory, Type workerType,
-      HttpRequestConfig httpRequestConfig) {
+      HttpRequestConfig httpRequestConfig, AeadCipher aeadCipher) {
     this.compression = cConf.getBoolean(Constants.TaskWorker.COMPRESSION_ENABLED);
     this.metricsCollectionService = metricsCollectionService;
+    this.userEncryptionAeadCipher = aeadCipher;
     this.taskWorkerManagerEnabled =
         workerType == Type.TASK_WORKER && TaskWorkerManagerUtil.isEnabled(cConf);
     String serviceName;
@@ -105,6 +112,7 @@ public class RemoteTaskExecutor {
       this.retryStrategy = RetryStrategies.fromConfiguration(cConf,
           Constants.Service.TASK_WORKER + ".");
       this.retryablePredicate = RETRYABLE_PREDICATE_TASK_WORKER;
+      this.isWorkerEncryptionRequired = true;
       this.sendClientToken = cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED);
     } else {
       serviceName = Constants.Service.SYSTEM_WORKER;
@@ -112,6 +120,7 @@ public class RemoteTaskExecutor {
       this.retryStrategy = RetryStrategies.fromConfiguration(cConf,
           Constants.Service.SYSTEM_WORKER + ".");
       this.retryablePredicate = RETRYABLE_PREDICATE_SYSTEM_WORKER;
+      this.isWorkerEncryptionRequired = false;
       this.sendClientToken = false;
     }
 
@@ -143,7 +152,25 @@ public class RemoteTaskExecutor {
         try {
           HttpRequest httpRequest = buildHttpRequest(requestBody, runnableTaskRequest);
 
-          HttpResponse httpResponse = remoteClient.execute(httpRequest);
+          // Encrypting user credentials for task worker calls
+          Credential currentCredential = SecurityRequestContext.getUserCredential();
+          if (isWorkerEncryptionRequired && currentCredential != null) {
+            String encryptedValue = userEncryptionAeadCipher.encryptToBase64(currentCredential.getValue(),
+                Encryption.TASK_WORKER_ENCRYPTION_ASSOCIATED_DATA.getBytes());
+            Credential encryptedCredential = new Credential(encryptedValue, currentCredential.getType());
+            SecurityRequestContext.setUserCredential(encryptedCredential);
+          }
+
+          HttpResponse httpResponse;
+          try {
+            httpResponse = remoteClient.execute(httpRequest);
+          } finally {
+            // Resetting user credentials for further execution of current request
+            if (isWorkerEncryptionRequired) {
+              SecurityRequestContext.setUserCredential(currentCredential);
+            }
+          }
+
           if (httpResponse.getResponseCode() == HttpResponseStatus.TOO_MANY_REQUESTS.code()) {
             throw new RetryableException(
                 String.format("Received response code %s for %s", httpResponse.getResponseCode(),
@@ -225,7 +252,7 @@ public class RemoteTaskExecutor {
   }
 
   /**
-   * Find if attempt count is included in the suppressed throwable
+   * Find if attempt count is included in the suppressed throwable.
    *
    * @param e Exception to analyze
    * @return attempt count

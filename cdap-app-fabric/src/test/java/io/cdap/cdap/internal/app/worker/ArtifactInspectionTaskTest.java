@@ -33,6 +33,7 @@ import io.cdap.cdap.common.ServiceException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.discovery.URIScheme;
+import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
 import io.cdap.cdap.common.id.Id;
 import io.cdap.cdap.common.internal.remote.DefaultInternalAuthenticator;
@@ -194,8 +195,8 @@ public class ArtifactInspectionTaskTest {
     discoveryService = new InMemoryDiscoveryService();
 
     httpService = new CommonNettyHttpServiceBuilder(
-        cConf, "test-artifact-inspection", new NoOpMetricsCollectionService(),
-        auditLogContexts -> { })
+        cConf, "test-artifact-inspection", new NoOpMetricsCollectionService(), false,
+        auditLogContexts -> { }, new NoOpAeadCipher())
         .setHttpHandlers(
             new TaskWorkerHttpHandlerInternal(cConf, discoveryService, discoveryService,
                 className -> { }, new NoOpMetricsCollectionService(),
@@ -323,7 +324,7 @@ public class ArtifactInspectionTaskTest {
         discoveryService, new DefaultInternalAuthenticator(new AuthenticationTestContext()));
     DefaultArtifactRepository repo = new DefaultArtifactRepository(
         poolConf, artifactStore, null, null, impersonator,
-        new NoOpMetricsCollectionService(), remoteClientFactory);
+        new NoOpMetricsCollectionService(), remoteClientFactory, new NoOpAeadCipher());
 
     Manifest manifest = new Manifest();
     manifest.getMainAttributes().put(
@@ -342,7 +343,7 @@ public class ArtifactInspectionTaskTest {
     Assert.assertNotNull(repo);
     RemoteTaskExecutor executor = new RemoteTaskExecutor(
         poolConf, new NoOpMetricsCollectionService(), remoteClientFactory,
-        RemoteTaskExecutor.Type.TASK_WORKER);
+        RemoteTaskExecutor.Type.TASK_WORKER, new NoOpAeadCipher());
     EntityImpersonator entityImpersonator =
         new EntityImpersonator(artifactId.toEntityId(), impersonator);
     String stagingId = artifactStore.stageArtifact(artifactId, appJar, entityImpersonator);

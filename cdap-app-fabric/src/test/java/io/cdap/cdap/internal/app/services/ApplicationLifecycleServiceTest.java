@@ -22,6 +22,7 @@ import com.google.common.io.Files;
 import com.google.gson.Gson;
 import com.google.inject.Key;
 import com.google.inject.TypeLiteral;
+import com.google.inject.name.Names;
 import io.cdap.cdap.AllProgramsApp;
 import io.cdap.cdap.AppWithProgramsUsingGuava;
 import io.cdap.cdap.CapabilityAppWithWorkflow;
@@ -51,6 +52,8 @@ import io.cdap.cdap.common.NotImplementedException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.Constants.Gateway;
+import io.cdap.cdap.common.encryption.AeadCipher;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.id.Id;
 import io.cdap.cdap.common.id.Id.Namespace;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
@@ -1123,7 +1126,10 @@ public class ApplicationLifecycleServiceTest extends AppFabricTestBase {
         getInjector().getInstance(Impersonator.class),
         getInjector().getInstance(CapabilityReader.class),
         getInjector().getInstance(MetricsCollectionService.class),
-        mockRemoteClientFactory);
+        mockRemoteClientFactory,
+        getInjector().getInstance(
+            Key.get(AeadCipher.class,
+                Names.named(UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION))));
   }
 
   private RunnableTaskRequest decodeTaskRequest(HttpRequest httpRequest) throws IOException {

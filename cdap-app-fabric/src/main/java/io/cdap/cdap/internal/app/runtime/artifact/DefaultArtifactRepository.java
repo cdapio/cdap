@@ -27,6 +27,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Multimap;
 import com.google.inject.Inject;
+import com.google.inject.name.Named;
 import io.cdap.cdap.api.artifact.ApplicationClass;
 import io.cdap.cdap.api.artifact.ArtifactClasses;
 import io.cdap.cdap.api.artifact.ArtifactId;
@@ -46,6 +47,8 @@ import io.cdap.cdap.common.conf.ArtifactConfig;
 import io.cdap.cdap.common.conf.ArtifactConfigReader;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.encryption.AeadCipher;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.id.Id;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.utils.DirUtils;
@@ -124,11 +127,14 @@ public class DefaultArtifactRepository implements ArtifactRepository {
       MetadataServiceClient metadataServiceClient,
       Impersonator impersonator,
       MetricsCollectionService metricsCollectionService,
-      RemoteClientFactory remoteClientFactory) {
+      RemoteClientFactory remoteClientFactory,
+      @Named(UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION)
+          AeadCipher userEncryptionAeadCipher) {
     this(cConf, artifactStore, artifactRepositoryReader, metadataServiceClient, impersonator,
         new ArtifactClassLoaderFactory(cConf, new ProgramRuntimeProviderLoader(cConf)),
         localInspector -> new RemoteArtifactInspector(cConf, artifactStore, impersonator,
-            localInspector, metricsCollectionService, remoteClientFactory));
+            localInspector, metricsCollectionService, remoteClientFactory,
+            userEncryptionAeadCipher));
   }
 
   private DefaultArtifactRepository(CConfiguration cConf, ArtifactStore artifactStore,

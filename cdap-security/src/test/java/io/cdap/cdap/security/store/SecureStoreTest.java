@@ -29,6 +29,8 @@ import io.cdap.cdap.api.security.store.SecureStoreMetadata;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
+import io.cdap.cdap.common.encryption.AeadCipher;
+import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
@@ -104,6 +106,7 @@ public class SecureStoreTest {
           bind(NamespaceAdmin.class).to(InMemoryNamespaceAdmin.class).in(Scopes.SINGLETON);
           bind(NamespaceQueryAdmin.class).to(NamespaceAdmin.class);
           bind(MetricsCollectionService.class).to(NoOpMetricsCollectionService.class);
+          bind(AeadCipher.class).to(NoOpAeadCipher.class);
         }
       }
     );
@@ -121,7 +124,8 @@ public class SecureStoreTest {
         Mockito.anyString());
 
     httpServer = new CommonNettyHttpServiceBuilder(injector.getInstance(CConfiguration.class), "SecureStore",
-                                                  new NoOpMetricsCollectionService(), auditLogContexts -> {})
+                                                  new NoOpMetricsCollectionService(), true, auditLogContexts -> {},
+                                                  injector.getInstance(AeadCipher.class))
       .setHttpHandlers(Arrays.asList(new SecureStoreHandler(mockService, mockService),
           new SecureStoreInternalHandler(mockService, mockService)))
       .build();
