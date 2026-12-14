@@ -574,14 +574,20 @@ public class SystemMetadataRebuilder {
   /**
    * Writes a batch of mutations, and retries it if the storage cannot write it right now. If the
    * storage refuses the batch because it is too large or has invalid entities, writes the
-   * mutations one by one, so that only the invalid entities are skipped.
+   * mutations one by one, so that only the invalid entities are skipped. Does not write entities
+   * that the storage refused before, because it would refuse them again, for example the plugin
+   * metadata of a plugin that more applications use than the storage accepts.
    *
    * @return the changes of the mutations that were written
    * @throws IOException if the storage cannot write after retries, or cannot accept writes at
    *     all. The rebuild then fails without recording that it completed, so that it runs again.
    */
-  private List<MetadataChange> writeBatch(List<MetadataMutation> batch, Progress progress)
+  private List<MetadataChange> writeBatch(List<MetadataMutation> mutations, Progress progress)
       throws IOException {
+    List<MetadataMutation> batch = excludeRefusedEntities(mutations, progress);
+    if (batch.isEmpty()) {
+      return Collections.emptyList();
+    }
     try {
       return callWithRetries(() -> metadataStorage.batch(batch, WRITE_OPTIONS));
     } catch (IOException e) {
@@ -603,7 +609,8 @@ public class SystemMetadataRebuilder {
         LOG.warn("Skipping the system metadata of {}, which the metadata storage refused: {}",
             mutation.getEntity(), e.getMessage());
         progress.failed.add(mutation.getEntity());
-        if (++progress.refused > maxSkipped) {
+        progress.refused.add(mutation.getEntity());
+        if (progress.refused.size() > maxSkipped) {
           throw new IOException(String.format("The metadata storage refused more than %d "
               + "entities. It may not accept any write, for example because of its mappings.",
               maxSkipped), e);
@@ -611,6 +618,20 @@ public class SystemMetadataRebuilder {
       }
     }
     return changes;
+  }
+
+  /**
+   * Returns the mutations whose entities the storage has not refused in this rebuild.
+   */
+  private static List<MetadataMutation> excludeRefusedEntities(List<MetadataMutation> mutations,
+      Progress progress) {
+    List<MetadataMutation> result = new ArrayList<>(mutations.size());
+    for (MetadataMutation mutation : mutations) {
+      if (!progress.refused.contains(mutation.getEntity())) {
+        result.add(mutation);
+      }
+    }
+    return result;
   }
 
   /**
@@ -699,7 +720,7 @@ public class SystemMetadataRebuilder {
   private static final class Progress {
     private int written;
     // Entities that the storage refused. Applications that cannot be read are not counted.
-    private int refused;
+    private final Set<MetadataEntity> refused = new HashSet<>();
     private final List<MetadataEntity> failed = new ArrayList<>();
     private final Map<MetadataEntity, String> creationTimes = new HashMap<>();
 
