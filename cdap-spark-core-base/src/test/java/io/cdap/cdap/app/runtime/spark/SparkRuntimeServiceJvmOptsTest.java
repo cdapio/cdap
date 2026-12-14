@@ -44,8 +44,10 @@ public class SparkRuntimeServiceJvmOptsTest {
     CConfiguration cConf = CConfiguration.create();
     SparkConf sparkConf = new SparkConf()
         .set("spark.executor.instances", "4")
-        .set("spark.driver.extraJavaOptions", "-Duser.timezone=UTC")
-        .set("spark.executor.extraJavaOptions", "-Dfile.encoding=UTF-8");
+        .set("spark.driver.extraJavaOptions",
+            "-Duser.timezone=UTC -Dcustom.app.prop=val -XX:+UseG1GC")
+        .set("spark.executor.extraJavaOptions",
+            "-Dfile.encoding=UTF-8 -Dhttps.proxyHost=proxy.internal");
     SparkRuntimeService.validateMasterEnvSparkConf(cConf, sparkConf);
   }
 
@@ -54,7 +56,11 @@ public class SparkRuntimeServiceJvmOptsTest {
     CConfiguration cConf = CConfiguration.create();
     String[][] maliciousEntries = new String[][] {
         {"spark.driver.extraJavaOptions", "-XX:OnOutOfMemoryError=/bin/id -Xmx8m"},
+        {"spark.driver.extraJavaOptions",
+            "--module=jdk.jshell/jdk.internal.jshell.tool.JShellToolProvider"},
+        {"spark.driver.extraJavaOptions", "-Xss4m"},
         {"spark.executor.extraJavaOptions", "-javaagent:/tmp/evil.jar"},
+        {"spark.executor.extraJavaOptions", "-DsocksProxyHost=attacker.example"},
         {"spark.driver.defaultJavaOptions", "-XX:OnError=/bin/sh"},
         {"spark.executor.defaultJavaOptions", "-Dlogback.configurationFile=/tmp/evil.xml"},
         {"spark.kubernetes.driverEnv.JAVA_TOOL_OPTIONS", "-XX:OnOutOfMemoryError=/bin/id -Xmx8m"},
