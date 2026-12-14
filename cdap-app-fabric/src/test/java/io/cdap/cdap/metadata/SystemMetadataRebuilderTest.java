@@ -530,6 +530,64 @@ public class SystemMetadataRebuilderTest extends AppFabricTestBase {
   }
 
   @Test
+  public void testRebuildCountsRefusedSharedPluginOnce() throws Exception {
+    Store store = getInjector().getInstance(DefaultStore.class);
+    ArtifactId apiArtifactId =
+        NamespaceId.DEFAULT.artifact(artifact.getName(), artifact.getVersion()).toApiArtifactId();
+    PluginClass pluginClass = PluginClass.builder()
+        .setName("SharedPlugin").setType("transform").setDescription("shared plugin")
+        .setClassName("io.cdap.test.SharedPlugin").setRequirements(Requirements.EMPTY).build();
+    Plugin sharedPlugin = new Plugin(Collections.emptyList(), apiArtifactId, pluginClass,
+        PluginProperties.builder().build());
+    MetadataEntity pluginEntity =
+        new PluginId(NamespaceId.DEFAULT.getNamespace(), sharedPlugin).toMetadataEntity();
+    List<ApplicationId> appIds = Arrays.asList(NamespaceId.DEFAULT.app("PluginAppA", "v1"),
+        NamespaceId.DEFAULT.app("PluginAppB", "v1"), NamespaceId.DEFAULT.app("PluginAppC", "v1"));
+    for (ApplicationId appId : appIds) {
+      store.addLatestApplication(appId, new ApplicationMeta(appId.getApplication(),
+          createAppSpec(appId, apiArtifactId, "plugin app", ImmutableMap.of("p1", sharedPlugin)),
+          new ChangeDetail(null, null, null, 1000L)));
+    }
+    // The storage refuses the plugin, as for a plugin that more applications use than the storage
+    // accepts. One application in each page, so that each page writes the plugin again.
+    AtomicBoolean rebuildRequired = new AtomicBoolean(true);
+    AtomicInteger attempts = new AtomicInteger();
+    MetadataStorage refusingStorage = createStatusFailingStorage(
+        entity -> entity.equals(pluginEntity), 400, rebuildRequired, null);
+    MetadataStorage countingStorage = (MetadataStorage) Proxy.newProxyInstance(
+        getClass().getClassLoader(), new Class<?>[]{MetadataStorage.class},
+        (proxy, method, args) -> {
+          if ("apply".equals(method.getName())
+              && ((MetadataMutation) args[0]).getEntity().equals(pluginEntity)) {
+            attempts.incrementAndGet();
+          }
+          try {
+            return method.invoke(refusingStorage, args);
+          } catch (InvocationTargetException e) {
+            throw e.getCause();
+          }
+        });
+
+    try {
+      Assert.assertEquals(1, createRebuilder(countingStorage, 1, 1).rebuild());
+
+      Assert.assertFalse(rebuildRequired.get());
+      Assert.assertEquals(1, attempts.get());
+      Assert.assertEquals(Metadata.EMPTY, readSystem(pluginEntity));
+      for (ApplicationId appId : appIds) {
+        Assert.assertFalse(appId.toString(),
+            readSystem(appId.toMetadataEntity()).getProperties().isEmpty());
+      }
+    } finally {
+      for (ApplicationId appId : appIds) {
+        store.removeApplication(appId);
+        storage.apply(new MetadataMutation.Drop(appId.toMetadataEntity()),
+            MutationOptions.DEFAULT);
+      }
+    }
+  }
+
+  @Test
   public void testSubscriberRetryDelayDoublesAndCaps() {
     long delay = TimeUnit.MINUTES.toMillis(1);
     Assert.assertEquals(TimeUnit.MINUTES.toMillis(2),
