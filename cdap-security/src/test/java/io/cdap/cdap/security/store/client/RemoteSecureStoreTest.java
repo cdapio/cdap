@@ -36,6 +36,7 @@ import io.cdap.cdap.security.store.SecureStoreHandler;
 import io.cdap.cdap.security.store.SecureStoreInternalHandler;
 import io.cdap.http.NettyHttpService;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
 import org.apache.twill.discovery.InMemoryDiscoveryService;
 import org.junit.AfterClass;
@@ -141,5 +142,48 @@ public class RemoteSecureStoreTest {
   @Test(expected = SecureKeyNotFoundException.class)
   public void testKeyNotFound() throws Exception {
     remoteSecureStore.get(NAMESPACE1, "nonexistingkey");
+  }
+
+  @Test
+  public void testInvalidKeyNameRejected() throws Exception {
+    byte[] value = "value".getBytes(StandardCharsets.UTF_8);
+    remoteSecureStore.put(NAMESPACE1, "existing_key", "value", "description", ImmutableMap.of());
+    try {
+      List<String> invalidNames = Arrays.asList("", " ", ".", "..", "a/b", "a?b", "a#b", "a%2e", "UPPER");
+      for (String name : invalidNames) {
+        assertRejected(name, () -> remoteSecureStore.getData(NAMESPACE1, name));
+        assertRejected(name, () -> remoteSecureStore.getMetadata(NAMESPACE1, name));
+        assertRejected(name, () -> remoteSecureStore.get(NAMESPACE1, name));
+        assertRejected(name, () -> remoteSecureStore.put(NAMESPACE1, name, "value", "description",
+                                                         ImmutableMap.of()));
+        assertRejected(name, () -> remoteSecureStore.delete(NAMESPACE1, name));
+        assertRejected(name, () -> remoteSecureStore.acquireLease(NAMESPACE1, name, 1000L, "holder"));
+        assertRejected(name, () -> remoteSecureStore.releaseLease(NAMESPACE1, name, "holder"));
+      }
+
+      List<String> invalidNamespaces = Arrays.asList("", ".", "..", "a/b", "a?b");
+      for (String namespace : invalidNamespaces) {
+        assertRejected(namespace, () -> remoteSecureStore.list(namespace));
+        assertRejected(namespace, () -> remoteSecureStore.getData(namespace, "existing_key"));
+      }
+
+      // The existing key must be unaffected by the rejected calls.
+      Assert.assertArrayEquals(value, remoteSecureStore.getData(NAMESPACE1, "existing_key"));
+    } finally {
+      remoteSecureStore.delete(NAMESPACE1, "existing_key");
+    }
+  }
+
+  private static void assertRejected(String input, ThrowingRunnable call) throws Exception {
+    try {
+      call.run();
+      Assert.fail("Expected IllegalArgumentException for input '" + input + "'");
+    } catch (IllegalArgumentException e) {
+      // expected
+    }
+  }
+
+  private interface ThrowingRunnable {
+    void run() throws Exception;
   }
 }
