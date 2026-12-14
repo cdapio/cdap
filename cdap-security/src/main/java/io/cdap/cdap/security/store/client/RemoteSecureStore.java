@@ -205,15 +205,22 @@ public class RemoteSecureStore implements SecureStoreManager, SecureStore {
 
   /**
    * Creates the URL path for making HTTP requests for the given key name in provided namespace.
+   * The namespace and key name are validated before the path is built.
+   *
+   * @throws IllegalArgumentException if the namespace or key name is not valid
    */
   private String createPath(String namespace, String name) {
-    return namespace + "/securekeys/" + name;
+    SecureKeyId secureKeyId = new SecureKeyId(namespace, name);
+    return secureKeyId.getNamespace() + "/securekeys/" + secureKeyId.getName();
   }
 
   /**
    * Creates the URL path for making HTTP requests for the given namespace.
+   * The namespace is validated before the path is built.
+   *
+   * @throws IllegalArgumentException if the namespace is not valid
    */
   private String createPath(String namespace) {
-    return namespace + "/securekeys";
+    return new NamespaceId(namespace).getNamespace() + "/securekeys";
   }
 }
