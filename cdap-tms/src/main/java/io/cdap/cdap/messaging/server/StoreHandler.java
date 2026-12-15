@@ -18,12 +18,15 @@ package io.cdap.cdap.messaging.server;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
-import com.google.inject.name.Named;
 import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.SpillableBodyConsumer;
 import io.cdap.cdap.common.io.ByteBuffers;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
+import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
+import io.cdap.cdap.common.security.auth.VerifiedCaller;
 import io.cdap.cdap.common.utils.DirUtils;
 import io.cdap.cdap.messaging.DefaultStoreRequest;
 import io.cdap.cdap.messaging.MessagingServiceUtils;
@@ -33,13 +36,7 @@ import io.cdap.cdap.messaging.spi.RollbackDetail;
 import io.cdap.cdap.messaging.spi.StoreRequest;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.TopicId;
-import io.cdap.cdap.proto.security.Credential;
-import io.cdap.cdap.proto.security.Principal;
-import io.cdap.cdap.security.auth.context.WorkerAuthenticationContext;
-import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
-import io.cdap.cdap.security.impersonation.SecurityUtil;
-import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
-import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
+import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.BodyConsumer;
 import io.cdap.http.HttpResponder;
@@ -57,8 +54,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import javax.ws.rs.POST;
 import javax.ws.rs.Path;
@@ -74,6 +74,8 @@ import org.apache.avro.io.Decoder;
 import org.apache.avro.io.DecoderFactory;
 import org.apache.avro.io.Encoder;
 import org.apache.avro.io.EncoderFactory;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * A netty http handler for handling message storage REST API for the messaging system.
@@ -81,48 +83,71 @@ import org.apache.avro.io.EncoderFactory;
 @Path("/v1/namespaces/{namespace}/topics/{topic}")
 public final class StoreHandler extends AbstractHttpHandler {
 
+  private static final Logger LOG = LoggerFactory.getLogger(StoreHandler.class);
+  private static final String REMOVED_WORKER_TOPICS_KEY = "system.worker.messaging.topics";
+
   private final java.nio.file.Path tempDir;
   private final int bufferSize;
   private final MessagingService messagingService;
-  private final boolean internalAuthEnabled;
-  private final Set<String> workerPublishTopics;
-  private final AuthenticationContext authenticationContext;
-  private final AccessEnforcer internalAccessEnforcer;
+  private final InternalCallAuthorizer internalCallAuthorizer;
+  private final Set<String> taskWorkerPublishTopics;
+  private final Set<String> previewRunnerPublishTopics;
 
   /**
-   * Creates a {@link StoreHandler} for TMS publish, store, and rollback endpoints.
+   * Creates a {@link StoreHandler} for TMS publish, store, and rollback endpoints enforcing
+   * {@link InternalCallAuthorizer} tier checks and per-role worker topic allowlists (excluding
+   * control-plane audit topics).
    */
   @Inject
   public StoreHandler(CConfiguration cConf, MessagingService messagingService,
-      AuthenticationContext authenticationContext,
-      @Named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER) AccessEnforcer internalAccessEnforcer) {
+      InternalCallAuthorizer internalCallAuthorizer) {
     this.tempDir = new File(cConf.get(Constants.CFG_LOCAL_DATA_DIR),
         cConf.get(Constants.AppFabric.TEMP_DIR)).toPath();
     this.bufferSize =
         cConf.getInt(Constants.MessagingSystem.HTTP_SERVER_MAX_REQUEST_SIZE_MB) * 1024 * 1024;
     this.messagingService = messagingService;
-    this.internalAuthEnabled = SecurityUtil.isInternalAuthEnabled(cConf);
-    this.workerPublishTopics = MessagingServiceUtils
-        .getSystemTopics(
-            cConf.getTrimmedStringCollection(Constants.SystemWorker.MESSAGING_TOPICS), true)
-        .stream()
-        .map(TopicId::getTopic)
-        .collect(ImmutableSet.toImmutableSet());
-    this.authenticationContext = authenticationContext;
-    this.internalAccessEnforcer = internalAccessEnforcer;
+    this.internalCallAuthorizer = Objects.requireNonNull(internalCallAuthorizer,
+        "internalCallAuthorizer");
+    if (cConf.get(REMOVED_WORKER_TOPICS_KEY) != null) {
+      LOG.warn("Configuration property '{}' has been removed and is ignored; configure '{}' and "
+              + "'{}' instead.", REMOVED_WORKER_TOPICS_KEY,
+          Constants.SystemWorker.TASK_MESSAGING_TOPICS,
+          Constants.SystemWorker.PREVIEW_MESSAGING_TOPICS);
+    }
+    Set<String> excludedAuditTopics = resolveExcludedAuditTopics(cConf);
+    this.taskWorkerPublishTopics = resolveWorkerTopics(
+        cConf, Constants.SystemWorker.TASK_MESSAGING_TOPICS,
+        Arrays.asList(
+            cConf.get(Constants.Metrics.TOPIC_PREFIX) + ":"
+                + cConf.getInt(Constants.Metrics.MESSAGING_TOPIC_NUM)),
+        excludedAuditTopics);
+    this.previewRunnerPublishTopics = resolveWorkerTopics(
+        cConf, Constants.SystemWorker.PREVIEW_MESSAGING_TOPICS,
+        Arrays.asList(
+            cConf.get(Constants.Preview.MESSAGING_TOPIC),
+            Constants.Preview.LOG_TOPIC,
+            cConf.get(Constants.Metrics.TOPIC_PREFIX) + ":"
+                + cConf.getInt(Constants.Metrics.MESSAGING_TOPIC_NUM)),
+        excludedAuditTopics);
 
     DirUtils.mkdirs(tempDir.toFile());
   }
 
+  /**
+   * Publishes messages to the specified TMS topic after enforcing caller trust tier and per-role
+   * topic restrictions.
+   */
   @POST
   @Path("/publish")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.TASK_WORKER, CallerTrustTier.PREVIEW_RUNNER},
+      allowSystemNamespace = true)
   public BodyConsumer publish(HttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace,
       @PathParam("topic") String topic) throws Exception {
-    if (!isAllowedWorkerPublish(namespace, topic)) {
-      MessagingServiceUtils.enforceInternalAuth(
-          internalAuthEnabled, internalAccessEnforcer, authenticationContext);
-    }
+    VerifiedCaller caller = internalCallAuthorizer.requireTier(
+        CallerTrustTier.SYSTEM, CallerTrustTier.TASK_WORKER, CallerTrustTier.PREVIEW_RUNNER);
+    enforceWorkerTopicScope(caller, namespace, topic);
     TopicId topicId = new NamespaceId(namespace).topic(topic);
     return new SpillableBodyConsumer(Files.createTempFile(tempDir, "tms.publish", ".tmp"),
         bufferSize) {
@@ -150,13 +175,15 @@ public final class StoreHandler extends AbstractHttpHandler {
     };
   }
 
+  /**
+   * Stores transactional message payloads; restricted strictly to {@link CallerTrustTier#SYSTEM}.
+   */
   @POST
   @Path("/store")
   public BodyConsumer store(HttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace,
       @PathParam("topic") String topic) throws Exception {
-    MessagingServiceUtils.enforceInternalAuth(
-        internalAuthEnabled, internalAccessEnforcer, authenticationContext);
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     TopicId topicId = new NamespaceId(namespace).topic(topic);
     return new SpillableBodyConsumer(Files.createTempFile(tempDir, "tms.store", ".tmp"),
         bufferSize) {
@@ -177,13 +204,16 @@ public final class StoreHandler extends AbstractHttpHandler {
     };
   }
 
+  /**
+   * Rolls back transactional message payloads; restricted strictly to
+   * {@link CallerTrustTier#SYSTEM}.
+   */
   @POST
   @Path("/rollback")
   public void rollback(FullHttpRequest request, HttpResponder responder,
       @PathParam("namespace") String namespace,
       @PathParam("topic") String topic) throws Exception {
-    MessagingServiceUtils.enforceInternalAuth(
-        internalAuthEnabled, internalAccessEnforcer, authenticationContext);
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     TopicId topicId = new NamespaceId(namespace).topic(topic);
 
     Decoder decoder = DecoderFactory.get()
@@ -195,19 +225,74 @@ public final class StoreHandler extends AbstractHttpHandler {
     responder.sendStatus(HttpResponseStatus.OK);
   }
 
-  private boolean isAllowedWorkerPublish(String namespace, String topic) {
-    if (!internalAuthEnabled) {
-      return false;
+  /**
+   * Enforces per-role system-namespace topic allowlists for {@code TASK_WORKER} and
+   * {@code PREVIEW_RUNNER} callers (control-plane audit topics are unconditionally excluded).
+   */
+  private void enforceWorkerTopicScope(VerifiedCaller caller, String namespace, String topic)
+      throws UnauthorizedException {
+    Set<String> allowedTopics;
+    switch (caller.getTrustTier()) {
+      case SYSTEM:
+        return;
+      case TASK_WORKER:
+        allowedTopics = taskWorkerPublishTopics;
+        break;
+      case PREVIEW_RUNNER:
+        allowedTopics = previewRunnerPublishTopics;
+        break;
+      default:
+        throw new UnauthorizedException(String.format(
+            "Caller tier %s is not permitted to publish TMS messages", caller.getTrustTier()));
     }
-    if (!NamespaceId.SYSTEM.getNamespace().equals(namespace)
-        || !workerPublishTopics.contains(topic)) {
-      return false;
+    if (!NamespaceId.SYSTEM.getNamespace().equals(namespace)) {
+      throw new UnauthorizedException(String.format(
+          "Caller tier %s is not permitted to publish TMS messages to non-system namespace '%s'",
+          caller.getTrustTier(), namespace));
     }
-    Principal caller = authenticationContext.getPrincipal();
-    Credential credential = caller == null ? null : caller.getFullCredential();
-    return credential != null
-        && credential.getType() == Credential.CredentialType.INTERNAL
-        && WorkerAuthenticationContext.EMPTY_WORKER_CREDENTIAL.equals(credential.getValue());
+    if (!allowedTopics.contains(topic)) {
+      throw new UnauthorizedException(String.format(
+          "Caller tier %s is not permitted to publish TMS messages to topic '%s'",
+          caller.getTrustTier(), topic));
+    }
+  }
+
+  /**
+   * Resolves the set of control-plane audit topic names that worker roles must never publish to.
+   */
+  private Set<String> resolveExcludedAuditTopics(CConfiguration cConf) {
+    ImmutableSet.Builder<String> excluded = ImmutableSet.builder();
+    String auditTopic = cConf.getTrimmed(Constants.Audit.TOPIC);
+    if (auditTopic != null && !auditTopic.isEmpty()) {
+      excluded.add(auditTopic);
+    }
+    String auditLogEventTopic = cConf.getTrimmed(Constants.AuditLogging.AUDIT_LOG_EVENT_TOPIC);
+    int auditLogPartitions = cConf.getInt(Constants.AuditLogging.AUDIT_LOG_EVENT_NUM_PARTITIONS);
+    if (auditLogEventTopic != null && !auditLogEventTopic.isEmpty()) {
+      excluded.add(auditLogEventTopic);
+      if (auditLogPartitions > 0) {
+        for (TopicId topicId : MessagingServiceUtils.getSystemTopics(
+            Arrays.asList(auditLogEventTopic + ":" + auditLogPartitions), true)) {
+          excluded.add(topicId.getTopic());
+        }
+      }
+    }
+    return excluded.build();
+  }
+
+  /**
+   * Resolves the allowlisted system topics for a worker role while stripping audit topics.
+   */
+  private Set<String> resolveWorkerTopics(CConfiguration cConf, String configKey,
+      Collection<String> fallbackSpecs, Set<String> excludedAuditTopics) {
+    Collection<String> configured = cConf.get(configKey) != null
+        ? cConf.getTrimmedStringCollection(configKey)
+        : fallbackSpecs;
+    return MessagingServiceUtils.getSystemTopics(configured, true)
+        .stream()
+        .map(TopicId::getTopic)
+        .filter(t -> !excludedAuditTopics.contains(t))
+        .collect(ImmutableSet.toImmutableSet());
   }
 
   /**

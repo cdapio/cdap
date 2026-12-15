@@ -29,6 +29,7 @@ import io.cdap.cdap.proto.security.Principal;
 import io.cdap.cdap.proto.security.StandardPermission;
 import io.cdap.cdap.security.auth.AccessToken;
 import io.cdap.cdap.security.auth.AccessTokenCodec;
+import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
@@ -113,13 +114,12 @@ public class RuntimeCallbackAllowlistHttpHandler extends AbstractHttpHandler {
     responder.sendStatus(HttpResponseStatus.OK);
   }
 
-  /*
-   * Runs before accessEnforcer.enforce(...) because RuntimeServiceRoutingHandler forwards runtime
-   * callbacks with CDAP-UserId: runtime and a system-minted INTERNAL token whose username is
-   * runtime, and in report-only mode it also forwards calls that are not on the allowlist.
-   * DefaultAccessEnforcer only validates an INTERNAL token and skips the authorization extension,
-   * so enforce alone would let that call through. Both principal.getName() and the decoded token
-   * username are checked because they can differ.
+  /**
+   * Defense-in-depth guard running before {@code accessEnforcer.enforce(...)} to reject missing
+   * principals, callers named {@code runtime}, legacy {@code INTERNAL} tokens with username
+   * {@code runtime}, and run-bound {@link UserIdentity.IdentifierType#RUNTIME} tokens even if the
+   * principal name differs or enforcement is invoked outside the HTTP authorization channel
+   * handler.
    */
   private void rejectRuntimeIdentity(@Nullable Principal principal) {
     if (principal == null) {
@@ -130,10 +130,18 @@ public class RuntimeCallbackAllowlistHttpHandler extends AbstractHttpHandler {
     if (credential == null || credential.getType() != Credential.CredentialType.INTERNAL) {
       return;
     }
-    rejectIfRuntimeIdentity(decodeInternalTokenUsername(credential));
+    UserIdentity identifier = decodeInternalTokenIdentity(credential);
+    if (identifier.getIdentifierType() == UserIdentity.IdentifierType.RUNTIME) {
+      throw new UnauthorizedException("Runtime identity is not allowed to access this endpoint");
+    }
+    rejectIfRuntimeIdentity(identifier.getUsername());
   }
 
-  private String decodeInternalTokenUsername(Credential credential) {
+  /**
+   * Decodes an internal {@link Credential} into its {@link UserIdentity}, failing closed on
+   * malformed Base64, unreadable token bytes, or missing identifiers.
+   */
+  private UserIdentity decodeInternalTokenIdentity(Credential credential) {
     AccessToken token;
     try {
       token = accessTokenCodec.decode(Base64.getDecoder().decode(credential.getValue()));
@@ -143,7 +151,7 @@ public class RuntimeCallbackAllowlistHttpHandler extends AbstractHttpHandler {
     if (token.getIdentifier() == null) {
       throw new UnauthorizedException("Invalid internal credential: missing token identifier");
     }
-    return token.getIdentifier().getUsername();
+    return token.getIdentifier();
   }
 
   private static void rejectIfRuntimeIdentity(@Nullable String identity) {

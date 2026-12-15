@@ -19,9 +19,11 @@ package io.cdap.cdap.internal.app.preview;
 import com.google.common.base.Charsets;
 import com.google.gson.Gson;
 import com.google.inject.Inject;
+import com.google.inject.name.Named;
 import io.cdap.cdap.app.preview.PreviewRequest;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
+import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
@@ -29,27 +31,38 @@ import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.common.http.HttpMethod;
 import io.cdap.common.http.HttpRequest;
 import io.cdap.common.http.HttpResponse;
+import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Optional;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Fetch preview requests from remote server.
  */
 public class RemotePreviewRequestFetcher implements PreviewRequestFetcher {
 
+  private static final Logger LOG = LoggerFactory.getLogger(RemotePreviewRequestFetcher.class);
   private static final Gson GSON = new Gson();
 
   private final RemoteClient remoteClientInternal;
   private final PreviewRequestPollerInfoProvider pollerInfoProvider;
 
+  /**
+   * Creates a {@link RemotePreviewRequestFetcher} authenticated with the pod's
+   * {@code PREVIEW_RUNNER} worker role credential.
+   */
   @Inject
   RemotePreviewRequestFetcher(PreviewRequestPollerInfoProvider pollerInfoProvider,
-      RemoteClientFactory remoteClientFactory) {
+      RemoteClientFactory remoteClientFactory,
+      @Named(Constants.Security.Authentication.WORKER_ROLE_INTERNAL_AUTHENTICATOR)
+      InternalAuthenticator workerRoleAuthenticator) {
     this.remoteClientInternal = remoteClientFactory.createRemoteClient(
         Constants.Service.PREVIEW_HTTP,
         new DefaultHttpRequestConfig(false),
-        Constants.Gateway.INTERNAL_API_VERSION_3 + "/previews");
+        Constants.Gateway.INTERNAL_API_VERSION_3 + "/previews",
+        workerRoleAuthenticator);
     this.pollerInfoProvider = pollerInfoProvider;
   }
 
@@ -61,7 +74,7 @@ public class RemotePreviewRequestFetcher implements PreviewRequestFetcher {
         .build();
 
     HttpResponse httpResponse = remoteClientInternal.execute(request);
-    if (httpResponse.getResponseCode() == 200) {
+    if (httpResponse.getResponseCode() == HttpResponseStatus.OK.code()) {
       PreviewRequest previewRequest = GSON.fromJson(httpResponse.getResponseBodyAsString(),
           PreviewRequest.class);
       return Optional.ofNullable(previewRequest)
@@ -73,6 +86,10 @@ public class RemotePreviewRequestFetcher implements PreviewRequestFetcher {
             req.setRunnerInfo(runnerInfo);
             return req;
           });
+    }
+    if (httpResponse.getResponseCode() == HttpResponseStatus.TOO_MANY_REQUESTS.code()) {
+      LOG.debug("Preview runner pod reached active preview cap; backing off before polling again");
+      return Optional.empty();
     }
     throw new IOException(
         String.format("Received status code:%s and body: %s", httpResponse.getResponseCode(),

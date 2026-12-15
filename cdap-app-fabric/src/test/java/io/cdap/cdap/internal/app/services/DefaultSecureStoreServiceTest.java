@@ -75,6 +75,7 @@ public class DefaultSecureStoreServiceTest {
   private static final String DESCRIPTION1 = "This is the first key";
   private static final String VALUE1 = "caskisgreat";
 
+  private static Injector injector;
   private static SecureStore secureStore;
   private static SecureStoreManager secureStoreManager;
   private static AppFabricServer appFabricServer;
@@ -91,7 +92,7 @@ public class DefaultSecureStoreServiceTest {
     SConfiguration sConf = SConfiguration.create();
     sConf.set(Constants.Security.Store.FILE_PASSWORD, "secret");
     CConfiguration cConf = createCconf();
-    final Injector injector = AppFabricTestHelper.getInjector(cConf, sConf);
+    injector = AppFabricTestHelper.getInjector(cConf, sConf);
     discoveryServiceClient = injector.getInstance(DiscoveryServiceClient.class);
     appFabricServer = injector.getInstance(AppFabricServer.class);
     Services.startAndWait(appFabricServer);
@@ -128,6 +129,7 @@ public class DefaultSecureStoreServiceTest {
 
   @AfterClass
   public static void cleanup() {
+    SecurityRequestContext.reset();
     Services.stopAndWait(appFabricServer);
     Services.stopAndWait(appFabricProcessor);
     AppFabricTestHelper.shutdown();
@@ -154,7 +156,7 @@ public class DefaultSecureStoreServiceTest {
   @Test
   public void testSecureStoreAccess() throws Exception {
     final SecureKeyId secureKeyId1 = NamespaceId.DEFAULT.secureKey(KEY1);
-    SecurityRequestContext.setUserId(ALICE.getName());
+    AppFabricTestHelper.actAsExternalUser(injector, ALICE.getName());
     try {
       secureStoreManager.put(NamespaceId.DEFAULT.getNamespace(), KEY1, VALUE1, DESCRIPTION1,
                              Collections.<String, String>emptyMap());
@@ -186,7 +188,7 @@ public class DefaultSecureStoreServiceTest {
     }
 
     // Give BOB read access and verify that he can read the stored data
-    SecurityRequestContext.setUserId(BOB.getName());
+    AppFabricTestHelper.actAsExternalUser(injector, BOB.getName());
     grantAndAssertSuccess(NamespaceId.DEFAULT, BOB, EnumSet.of(StandardPermission.GET));
     grantAndAssertSuccess(secureKeyId1, BOB, EnumSet.of(StandardPermission.GET));
     grantAndAssertSuccess(Authorizable.fromEntityId(NamespaceId.DEFAULT, EntityType.SECUREKEY),

@@ -24,34 +24,45 @@ import com.google.inject.Guice;
 import com.google.inject.Injector;
 import com.google.inject.Key;
 import com.google.inject.TypeLiteral;
+import com.google.inject.name.Names;
 import io.cdap.cdap.api.artifact.ArtifactId;
 import io.cdap.cdap.api.artifact.ArtifactScope;
 import io.cdap.cdap.api.artifact.ArtifactVersion;
 import io.cdap.cdap.api.common.Bytes;
 import io.cdap.cdap.api.metrics.MetricsCollectionService;
 import io.cdap.cdap.api.metrics.MetricsContext;
-import io.cdap.cdap.api.retry.RetryableException;
 import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.api.service.ServiceUnavailableException;
+import io.cdap.cdap.app.guice.ClusterMode;
 import io.cdap.cdap.app.store.Store;
 import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.GoneException;
-import io.cdap.cdap.common.HttpExceptionHandler;
 import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.app.RunIds;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.discovery.URIScheme;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.guice.NamespaceAdminTestModule;
-import io.cdap.cdap.common.http.AuthenticationChannelHandler;
+import io.cdap.cdap.common.guice.NoOpAuditLogModule;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.internal.remote.DefaultInternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.NoOpRemoteAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.security.auth.AuthenticationRequest;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.CredentialVerifier;
+import io.cdap.cdap.common.security.auth.EndpointAuthPolicyFragment;
+import io.cdap.cdap.common.security.auth.EndpointAuthRule;
+import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
+import io.cdap.cdap.common.security.auth.VerifiedCaller;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.utils.TimeProvider;
 import io.cdap.cdap.data.runtime.ConstantTransactionSystemClient;
@@ -64,6 +75,7 @@ import io.cdap.cdap.internal.app.runtime.SystemArguments;
 import io.cdap.cdap.internal.app.store.AppMetadataStore;
 import io.cdap.cdap.internal.app.store.DefaultStore;
 import io.cdap.cdap.internal.app.store.RunRecordDetail;
+import io.cdap.cdap.internal.tethering.runtime.spi.provisioner.TetheringProvisioner;
 import io.cdap.cdap.logging.gateway.handlers.ProgramRunRecordFetcher;
 import io.cdap.cdap.logging.gateway.handlers.RemoteProgramRunRecordFetcher;
 import io.cdap.cdap.messaging.data.MessageId;
@@ -73,6 +85,7 @@ import io.cdap.cdap.proto.ProgramRunStatus;
 import io.cdap.cdap.proto.id.ApplicationId;
 import io.cdap.cdap.proto.id.InstanceId;
 import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.proto.id.ProfileId;
 import io.cdap.cdap.proto.id.ProgramReference;
 import io.cdap.cdap.proto.id.ProgramRunId;
 import io.cdap.cdap.proto.security.Credential;
@@ -82,8 +95,11 @@ import io.cdap.cdap.security.auth.AccessToken;
 import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
+import io.cdap.cdap.security.auth.verifier.StrictCredentialVerifier;
 import io.cdap.cdap.security.authorization.InternalAccessEnforcer;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
+import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authentication.UnauthenticatedException;
@@ -96,21 +112,22 @@ import io.cdap.cdap.spi.data.transaction.TransactionRunner;
 import io.cdap.cdap.spi.data.transaction.TransactionRunners;
 import io.cdap.cdap.store.StoreDefinition;
 import io.cdap.http.AbstractHttpHandler;
-import io.cdap.http.ChannelPipelineModifier;
 import io.cdap.http.HttpResponder;
 import io.cdap.http.NettyHttpService;
-import io.netty.channel.ChannelPipeline;
 import io.netty.handler.codec.http.DefaultHttpRequest;
+import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
-import io.netty.util.concurrent.EventExecutor;
 import java.io.IOException;
 import java.net.InetAddress;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -162,15 +179,52 @@ public class DirectRuntimeRequestValidatorTest {
       Collections.singletonList("sec1"),
       false);
 
-  private CConfiguration cConf;
-  private TransactionRunner txRunner;
-  private TokenManager tokenManager;
-  private Codec<AccessToken> accessTokenCodec;
-
   @Mock
   private AccessEnforcer accessEnforcer;
   @Mock
   private AuthenticationContext authenticationContext;
+
+  private static final EndpointAuthRule RUNTIME_ENDPOINT_RULE = new EndpointAuthRule.Builder()
+      .allowDirectTiers(CallerTrustTier.RUNTIME, CallerTrustTier.SYSTEM)
+      .enableRuntimeTokenIdentityDerivation()
+      .build();
+
+  private CConfiguration cConf;
+  private TransactionRunner txRunner;
+  private TokenManager tokenManager;
+  private Codec<AccessToken> accessTokenCodec;
+  private CredentialVerifier strictVerifier;
+
+  private static InternalCallAuthorizer authorizerFor(VerifiedCaller caller) {
+    return allowedTiers -> {
+      if (!allowedTiers.contains(caller.getTrustTier())) {
+        throw new UnauthorizedException("Forbidden");
+      }
+      return caller;
+    };
+  }
+
+  private static InternalCallAuthorizer systemAuthorizer() {
+    return authorizerFor(new VerifiedCaller.Builder(CallerTrustTier.SYSTEM, "system").build());
+  }
+
+  private static AuthenticationRequest toAuthRequest(HttpRequest request) {
+    String rawUri = request.uri();
+    int queryIdx = rawUri.indexOf('?');
+    String path = queryIdx >= 0 ? rawUri.substring(0, queryIdx) : rawUri;
+    Map<String, List<String>> headers = new LinkedHashMap<>();
+    for (Map.Entry<String, String> entry : request.headers()) {
+      headers.computeIfAbsent(entry.getKey(), k -> new ArrayList<>()).add(entry.getValue());
+    }
+    return new AuthenticationRequest.Builder(request.method().name(), rawUri, path)
+        .setRawPath(path)
+        .setUserId(request.headers().get(Constants.Security.Headers.USER_ID))
+        .setRuntimeTokenHeader(request.headers().get(Constants.Security.Headers.RUNTIME_TOKEN))
+        .setUserIp(request.headers().get(Constants.Security.Headers.USER_IP))
+        .setAuthorizationHeader(request.headers().get(HttpHeaderNames.AUTHORIZATION))
+        .setHeaders(headers)
+        .build();
+  }
 
   @Before
   public void setup() throws IOException, TableAlreadyExistsException {
@@ -182,12 +236,15 @@ public class DirectRuntimeRequestValidatorTest {
     Injector injector = Guice.createInjector(
         new ConfigModule(cConf),
         new IOModule(),
+        new NoOpAuditLogModule(),
+        new UserCredentialAeadEncryptionModule(),
         new SystemDatasetRuntimeModule().getInMemoryModules(),
         new DataSetsModules().getInMemoryModules(),
         new NamespaceAdminTestModule(),
         new StorageModule(),
         new AuthenticationContextModules().getNoOpModule(),
         new CoreSecurityRuntimeModule().getInMemoryModules(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new AbstractModule() {
           @Override
           protected void configure() {
@@ -206,6 +263,8 @@ public class DirectRuntimeRequestValidatorTest {
     tokenManager = injector.getInstance(TokenManager.class);
     Services.startAndWait(tokenManager);
     accessTokenCodec = injector.getInstance(Key.get(new TypeLiteral<Codec<AccessToken>>() { }));
+    strictVerifier = injector.getInstance(
+        Key.get(CredentialVerifier.class, Names.named(StrictCredentialVerifier.BINDING_NAME)));
   }
 
   @After
@@ -234,6 +293,26 @@ public class DirectRuntimeRequestValidatorTest {
     Assert.assertNull(validated.getRuntimeScopes());
     Assert.assertEquals(ProgramRunStatus.STARTING,
         validated.getProgramRunInfo().getProgramRunStatus());
+
+    // Validation with internal auth enabled passes for matching run-bound RUNTIME caller
+    CConfiguration secConf = createSecurityConf(true, true, 0L);
+    ProgramRunId scopedRunId = NamespaceId.DEFAULT.app("app", "1.0").spark("spark")
+        .run(RunIds.generate());
+    insertLocalStartingRun(scopedRunId,
+        Collections.singletonMap(ProgramOptionConstants.RUNTIME_SCOPES, SAMPLE_SCOPES.toJson()));
+    VerifiedCaller boundRuntime = new VerifiedCaller.Builder(
+        CallerTrustTier.RUNTIME, Constants.Security.Authentication.RUNTIME_IDENTITY)
+        .setBoundRunId(scopedRunId)
+        .build();
+    RuntimeRequestValidator runtimeValidator = createValidator(secConf,
+        new MockProgramRunRecordFetcher(), new RecordingMetricsCollectionService(),
+        authorizerFor(boundRuntime));
+    ValidatedRuntimeRequest runtimeValidated =
+        runtimeValidator.validate(scopedRunId, newGetRequest("/"));
+    Assert.assertTrue(runtimeValidated.isRuntimeToken());
+    Assert.assertEquals(scopedRunId, runtimeValidated.getTokenRunId());
+    Assert.assertEquals(ProgramRunStatus.STARTING,
+        runtimeValidated.getProgramRunInfo().getProgramRunStatus());
   }
 
   @Test(expected = BadRequestException.class)
@@ -258,6 +337,26 @@ public class DirectRuntimeRequestValidatorTest {
         .when(accessEnforcer).enforce(programRunId, principal, StandardPermission.GET);
 
     validator.validate(programRunId, newGetRequest("/"));
+  }
+
+  @Test(expected = UnauthorizedException.class)
+  public void testCrossRunRuntimeTokenRejected() throws Exception {
+    ProgramRunId targetRunId = NamespaceId.DEFAULT.app("app", "1.0").spark("spark")
+        .run(RunIds.generate());
+    ProgramRunId otherRunId = NamespaceId.DEFAULT.app("app", "1.0").spark("spark")
+        .run(RunIds.generate());
+    insertLocalStartingRun(otherRunId,
+        Collections.singletonMap(ProgramOptionConstants.RUNTIME_SCOPES, SAMPLE_SCOPES.toJson()));
+    insertLocalStartingRun(targetRunId,
+        Collections.singletonMap(ProgramOptionConstants.RUNTIME_SCOPES, SAMPLE_SCOPES.toJson()));
+    VerifiedCaller otherRuntime = new VerifiedCaller.Builder(
+        CallerTrustTier.RUNTIME, Constants.Security.Authentication.RUNTIME_IDENTITY)
+        .setBoundRunId(otherRunId)
+        .build();
+    RuntimeRequestValidator validator = createValidator(createSecurityConf(true, true, 0L),
+        new MockProgramRunRecordFetcher(), new RecordingMetricsCollectionService(),
+        authorizerFor(otherRuntime));
+    validator.validate(targetRunId, newGetRequest("/"));
   }
 
   @Test(expected = GoneException.class)
@@ -341,23 +440,21 @@ public class DirectRuntimeRequestValidatorTest {
     Assert.assertTrue(metrics.getCounts().isEmpty());
   }
 
-  // ---- Decision table: Legacy token with internal auth on ----
+  // ---- Decision table: Legacy (INTERNAL, "runtime") rejection & disallowed execution modes ----
 
   @Test
-  public void testLegacyEnforcerRejectionPerformsZeroLookups() throws Exception {
+  public void testUnauthorizedCallerPerformsZeroLookups() throws Exception {
     CConfiguration conf = createSecurityConf(true, true, 60_000L);
     ProgramRunId runId = NamespaceId.DEFAULT.app("app", "1.0").spark("spark")
         .run(RunIds.generate());
     MockProgramRunRecordFetcher fetcher = new MockProgramRunRecordFetcher();
-    Principal principal = new Principal("runtime", Principal.PrincipalType.USER);
-    Mockito.when(authenticationContext.getPrincipal()).thenReturn(principal);
-    Mockito.doThrow(new UnauthorizedException("denied"))
-        .when(accessEnforcer).enforce(runId, principal, StandardPermission.GET);
+    VerifiedCaller externalCaller = new VerifiedCaller.Builder(
+        CallerTrustTier.EXTERNAL_USER, "alice").build();
 
     RuntimeRequestValidator validator = createValidator(conf, fetcher,
-        new RecordingMetricsCollectionService());
+        new RecordingMetricsCollectionService(), authorizerFor(externalCaller));
     try {
-      validator.validate(runId, createInternalTokenRequest("runtime"));
+      validator.validate(runId, createInternalTokenRequest("cdap-master"));
       Assert.fail("Expected UnauthorizedException");
     } catch (UnauthorizedException expected) {
       // expected
@@ -366,175 +463,64 @@ public class DirectRuntimeRequestValidatorTest {
   }
 
   @Test
-  public void testLegacyTokenForUnscopedRunAllowedInBothModes() throws Exception {
-    ProgramRunId runId = NamespaceId.DEFAULT.app("app", "1.0").spark("spark")
+  public void testLegacyInternalRuntimeTokenRejectedUnconditionallyInBothModes() throws Exception {
+    ProgramRunId unscopedRun = NamespaceId.DEFAULT.app("app", "1.0").spark("spark")
         .run(RunIds.generate());
-    insertLocalStartingRun(runId, Collections.emptyMap());
+    ProgramRunId scopedRun = NamespaceId.DEFAULT.app("app", "1.0").workflow("wf")
+        .run(RunIds.generate());
+    insertLocalStartingRun(unscopedRun, Collections.emptyMap());
+    insertLocalStartingRun(scopedRun,
+        Collections.singletonMap(ProgramOptionConstants.RUNTIME_SCOPES, SAMPLE_SCOPES.toJson()));
 
     for (boolean enforcing : new boolean[]{false, true}) {
-      RecordingMetricsCollectionService metrics = new RecordingMetricsCollectionService();
+      MockProgramRunRecordFetcher fetcher = new MockProgramRunRecordFetcher();
       RuntimeRequestValidator validator = createValidator(
-          createSecurityConf(true, enforcing, 60_000L), new MockProgramRunRecordFetcher(), metrics);
-      ValidatedRuntimeRequest result = validator.validate(runId,
-          createInternalTokenRequest("runtime"));
-      Assert.assertFalse(result.isRuntimeToken());
-      Assert.assertTrue(metrics.getCounts().isEmpty());
+          createSecurityConf(true, enforcing, 60_000L), fetcher,
+          new RecordingMetricsCollectionService());
+      for (ProgramRunId runId : new ProgramRunId[]{unscopedRun, scopedRun}) {
+        try {
+          validator.validate(runId, createInternalTokenRequest("runtime"));
+          Assert.fail("Expected UnauthenticatedException for legacy (INTERNAL, runtime) token");
+        } catch (UnauthenticatedException expected) {
+          // expected 401
+        }
+      }
+      Assert.assertEquals(0, fetcher.getTotalFetchCount());
     }
   }
 
   @Test
-  public void testLegacyTokenForScopedRunReportOnlyAndEnforcing() throws Exception {
-    ProgramRunId runId = NamespaceId.DEFAULT.app("app", "1.0").workflow("wf")
+  public void testDisallowedExecutionModesRejectedOnRuntimeServer() throws Exception {
+    ProgramRunId onPremiseRun = NamespaceId.DEFAULT.app("app", "1.0").spark("onPremSpark")
         .run(RunIds.generate());
-    RunRecordDetail record = createRunRecord(runId, ProgramRunStatus.RUNNING,
-        ProgramRunClusterStatus.PROVISIONED,
-        Collections.singletonMap(ProgramOptionConstants.RUNTIME_SCOPES, SAMPLE_SCOPES.toJson()));
-
-    // Report-only: counts legacy_token and allows, with one lookup
-    MockProgramRunRecordFetcher fetcherReportOnly = new MockProgramRunRecordFetcher()
-        .putRunRecord(record);
-    RecordingMetricsCollectionService metricsReportOnly = new RecordingMetricsCollectionService();
-    RuntimeRequestValidator validatorReportOnly = createValidator(
-        createSecurityConf(true, false, 60_000L), fetcherReportOnly, metricsReportOnly);
-    ValidatedRuntimeRequest result = validatorReportOnly.validate(runId,
-        createInternalTokenRequest("runtime"));
-    Assert.assertFalse(result.isRuntimeToken());
-    Assert.assertEquals(1, fetcherReportOnly.getTotalFetchCount());
-    Assert.assertEquals(Long.valueOf(1L),
-        metricsReportOnly.getCount(RuntimeValidationFailure.LEGACY_TOKEN));
-
-    // Enforcing: runs enforcer first, one lookup, counts legacy_token, throws 403
-    InMemoryTableService.reset();
-    setupStoreAgain();
-    MockProgramRunRecordFetcher fetcherEnforcing = new MockProgramRunRecordFetcher()
-        .putRunRecord(record);
-    RecordingMetricsCollectionService metricsEnforcing = new RecordingMetricsCollectionService();
-    RuntimeRequestValidator validatorEnforcing = createValidator(
-        createSecurityConf(true, true, 60_000L), fetcherEnforcing, metricsEnforcing);
-    Principal principal = new Principal("runtime", Principal.PrincipalType.USER);
-    Mockito.when(authenticationContext.getPrincipal()).thenReturn(principal);
-    HttpRequest internalReq = createInternalTokenRequest("runtime");
-    RuntimeTokenRefusedException thrown = Assert.assertThrows(
-        RuntimeTokenRefusedException.class,
-        () -> validatorEnforcing.validate(runId, internalReq));
-    Assert.assertEquals(RuntimeValidationFailure.LEGACY_TOKEN.getReason(), thrown.getReason());
-    Mockito.verify(accessEnforcer).enforce(runId, principal, StandardPermission.GET);
-    Assert.assertEquals(1, fetcherEnforcing.getTotalFetchCount());
-    Assert.assertEquals(Long.valueOf(1L),
-        metricsEnforcing.getCount(RuntimeValidationFailure.LEGACY_TOKEN));
-  }
-
-  @Test
-  public void testLegacyTokenForMalformedScopesRunReportOnlyAndEnforcing() throws Exception {
-    ProgramRunId badScopesRun = NamespaceId.DEFAULT.app("app", "1.0").workflow("badScopesWf")
+    ProgramRunId nativeProfileRun = NamespaceId.DEFAULT.app("app", "1.0").spark("nativeSpark")
         .run(RunIds.generate());
-    insertLocalStartingRun(badScopesRun,
-        Collections.singletonMap(ProgramOptionConstants.RUNTIME_SCOPES, "{not-valid-json"));
+    ProgramRunId tetheredRun = NamespaceId.DEFAULT.app("app", "1.0").spark("tetherSpark")
+        .run(RunIds.generate());
 
-    // Report-only: malformed runtime.scopes still counts as scoped and records LEGACY_TOKEN
-    RecordingMetricsCollectionService metricsReportOnly = new RecordingMetricsCollectionService();
-    RuntimeRequestValidator validatorReportOnly = createValidator(
-        createSecurityConf(true, false, 60_000L), new MockProgramRunRecordFetcher(),
-        metricsReportOnly);
-    ValidatedRuntimeRequest roResult = validatorReportOnly.validate(badScopesRun,
-        createInternalTokenRequest("runtime"));
-    Assert.assertFalse(roResult.isRuntimeToken());
-    Assert.assertEquals(Long.valueOf(1L),
-        metricsReportOnly.getCount(RuntimeValidationFailure.LEGACY_TOKEN));
+    insertLocalStartingRun(onPremiseRun, ImmutableMap.of(
+        ProgramOptionConstants.CLUSTER_MODE, ClusterMode.ON_PREMISE.name(),
+        ProgramOptionConstants.RUNTIME_SCOPES, SAMPLE_SCOPES.toJson()));
+    insertLocalStartingRun(nativeProfileRun, ImmutableMap.of(
+        SystemArguments.PROFILE_NAME, ProfileId.NATIVE.getScopedName(),
+        ProgramOptionConstants.RUNTIME_SCOPES, SAMPLE_SCOPES.toJson()));
+    insertLocalStartingRun(tetheredRun, ImmutableMap.of(
+        SystemArguments.PROFILE_PROVISIONER, TetheringProvisioner.TETHERING_NAME,
+        ProgramOptionConstants.RUNTIME_SCOPES, SAMPLE_SCOPES.toJson()));
 
-    // Enforcing: malformed runtime.scopes still rejects legacy INTERNAL tokens with 403
-    RecordingMetricsCollectionService metricsEnforcing = new RecordingMetricsCollectionService();
-    RuntimeRequestValidator validatorEnforcing = createValidator(
-        createSecurityConf(true, true, 60_000L), new MockProgramRunRecordFetcher(),
-        metricsEnforcing);
-    HttpRequest internalReq = createInternalTokenRequest("runtime");
-    RuntimeTokenRefusedException thrown = Assert.assertThrows(
-        RuntimeTokenRefusedException.class,
-        () -> validatorEnforcing.validate(badScopesRun, internalReq));
-    Assert.assertEquals(RuntimeValidationFailure.LEGACY_TOKEN.getReason(), thrown.getReason());
-    Assert.assertEquals(Long.valueOf(1L),
-        metricsEnforcing.getCount(RuntimeValidationFailure.LEGACY_TOKEN));
-  }
-
-  @Test
-  public void testLegacyTokenForInnerRunOfScopedWorkflowChecksParentScopes() throws Exception {
-    ApplicationId appId = NamespaceId.DEFAULT.app("app", "1.0");
-    ProgramRunId wfRun = appId.workflow("wf").run(RunIds.generate());
-    ProgramRunId sparkRun = appId.spark("innerSpark").run(RunIds.generate());
-
-    insertLocalStartingRun(wfRun,
-        Collections.singletonMap(ProgramOptionConstants.RUNTIME_SCOPES, SAMPLE_SCOPES.toJson()));
-    insertLocalStartingRun(sparkRun, ImmutableMap.of(
-        ProgramOptionConstants.WORKFLOW_NAME, wfRun.getProgram(),
-        ProgramOptionConstants.WORKFLOW_RUN_ID, wfRun.getRun(),
-        ProgramOptionConstants.WORKFLOW_NODE_ID, "sparkNode"));
-
-    // Report-only: inner run itself has no scopes, top-level run wfRun has scopes -> count and allow
-    RecordingMetricsCollectionService metricsReportOnly = new RecordingMetricsCollectionService();
-    RuntimeRequestValidator validatorReportOnly = createValidator(
-        createSecurityConf(true, false, 60_000L), new MockProgramRunRecordFetcher(),
-        metricsReportOnly);
-    ValidatedRuntimeRequest roResult = validatorReportOnly.validate(sparkRun,
-        createInternalTokenRequest("runtime"));
-    Assert.assertFalse(roResult.isRuntimeToken());
-    Assert.assertEquals(Long.valueOf(1L),
-        metricsReportOnly.getCount(RuntimeValidationFailure.LEGACY_TOKEN));
-
-    // Enforcing: inner run itself has no scopes, but top-level run wfRun has scopes -> 403
-    RecordingMetricsCollectionService metrics = new RecordingMetricsCollectionService();
     RuntimeRequestValidator validator = createValidator(
-        createSecurityConf(true, true, 60_000L), new MockProgramRunRecordFetcher(), metrics);
-    HttpRequest internalReq = createInternalTokenRequest("runtime");
-    RuntimeTokenRefusedException thrown = Assert.assertThrows(
-        RuntimeTokenRefusedException.class,
-        () -> validator.validate(sparkRun, internalReq));
-    Assert.assertEquals(RuntimeValidationFailure.LEGACY_TOKEN.getReason(), thrown.getReason());
-    Assert.assertEquals(Long.valueOf(1L), metrics.getCount(RuntimeValidationFailure.LEGACY_TOKEN));
-
-    // Malformed parent workflowName in systemArgs is ignored cleanly (no 503 on parent lookup)
-    ProgramRunId badParentRun = appId.spark("badParentSpark").run(RunIds.generate());
-    insertLocalStartingRun(badParentRun, ImmutableMap.of(
-        ProgramOptionConstants.WORKFLOW_NAME, "../other",
-        ProgramOptionConstants.WORKFLOW_RUN_ID, wfRun.getRun(),
-        ProgramOptionConstants.WORKFLOW_NODE_ID, "sparkNode"));
-    ValidatedRuntimeRequest badParentRes = validator.validate(badParentRun,
-        createInternalTokenRequest("runtime"));
-    Assert.assertFalse(badParentRes.isRuntimeToken());
-
-    // Enforcing: inner run whose valid parent workflow has no runtime.scopes is allowed
-    ProgramRunId unscopedWfRun = appId.workflow("unscopedWf").run(RunIds.generate());
-    ProgramRunId unscopedInnerRun = appId.spark("unscopedInnerSpark").run(RunIds.generate());
-    insertLocalStartingRun(unscopedWfRun, Collections.emptyMap());
-    insertLocalStartingRun(unscopedInnerRun, ImmutableMap.of(
-        ProgramOptionConstants.WORKFLOW_NAME, unscopedWfRun.getProgram(),
-        ProgramOptionConstants.WORKFLOW_RUN_ID, unscopedWfRun.getRun(),
-        ProgramOptionConstants.WORKFLOW_NODE_ID, "sparkNode"));
-    RecordingMetricsCollectionService unscopedParentMetrics =
-        new RecordingMetricsCollectionService();
-    RuntimeRequestValidator unscopedParentValidator = createValidator(
         createSecurityConf(true, true, 60_000L), new MockProgramRunRecordFetcher(),
-        unscopedParentMetrics);
-    ValidatedRuntimeRequest unscopedParentRes = unscopedParentValidator.validate(
-        unscopedInnerRun, createInternalTokenRequest("runtime"));
-    Assert.assertFalse(unscopedParentRes.isRuntimeToken());
-    Assert.assertNull(unscopedParentMetrics.getCount(RuntimeValidationFailure.LEGACY_TOKEN));
-
-    // Enforcing: inner run whose valid parent workflow is NOT_FOUND is allowed
-    ProgramRunId missingWfRun = appId.workflow("missingWf").run(RunIds.generate());
-    ProgramRunId orphanInnerRun = appId.mr("orphanInnerMr").run(RunIds.generate());
-    insertLocalStartingRun(orphanInnerRun, ImmutableMap.of(
-        ProgramOptionConstants.WORKFLOW_NAME, missingWfRun.getProgram(),
-        ProgramOptionConstants.WORKFLOW_RUN_ID, missingWfRun.getRun(),
-        ProgramOptionConstants.WORKFLOW_NODE_ID, "mrNode"));
-    RecordingMetricsCollectionService missingParentMetrics =
-        new RecordingMetricsCollectionService();
-    RuntimeRequestValidator missingParentValidator = createValidator(
-        createSecurityConf(true, true, 60_000L), new MockProgramRunRecordFetcher(),
-        missingParentMetrics);
-    ValidatedRuntimeRequest missingParentRes = missingParentValidator.validate(
-        orphanInnerRun, createInternalTokenRequest("runtime"));
-    Assert.assertFalse(missingParentRes.isRuntimeToken());
-    Assert.assertNull(missingParentMetrics.getCount(RuntimeValidationFailure.LEGACY_TOKEN));
+        new RecordingMetricsCollectionService());
+    for (ProgramRunId disallowedRun : new ProgramRunId[]{
+        onPremiseRun, nativeProfileRun, tetheredRun}) {
+      try {
+        validator.validate(disallowedRun, createRuntimeTokenRequest(disallowedRun));
+        Assert.fail("Expected UnauthorizedException for disallowed execution mode: "
+            + disallowedRun);
+      } catch (UnauthorizedException expected) {
+        // expected 403
+      }
+    }
   }
 
   @Test
@@ -600,7 +586,7 @@ public class DirectRuntimeRequestValidatorTest {
           createSecurityConf(true, false, 60_000L), spyingFetcher,
           new RecordingMetricsCollectionService());
       ValidatedRuntimeRequest enabledResult = enabledValidator.validate(
-          enabledRunId, createInternalTokenRequest("runtime"));
+          enabledRunId, createInternalTokenRequest("cdap-master"));
       Assert.assertFalse(enabledResult.isRuntimeToken());
       Assert.assertNull(observedUserId.get());
       Assert.assertNull(observedUserIp.get());
@@ -614,19 +600,18 @@ public class DirectRuntimeRequestValidatorTest {
   }
 
   @Test
-  public void testExtractRuntimeTokenLegacyFallbacks() throws Exception {
+  public void testVerifierRejectsMalformedHeadersAndSystemCallerSucceeds()
+      throws Exception {
     ProgramRunId runId = NamespaceId.DEFAULT.app("app", "1.0").spark("spark")
         .run(RunIds.generate());
-    insertLocalStartingRun(runId, Collections.emptyMap());
+    insertLocalStartingRun(runId,
+        Collections.singletonMap(ProgramOptionConstants.RUNTIME_SCOPES, SAMPLE_SCOPES.toJson()));
 
-    RuntimeRequestValidator validator = createValidator(
+    // 1. Verifier rejects all missing/malformed/non-runtime headers with 401 before validator lookup
+    RuntimeRequestValidator strictValidator = createValidator(
         createSecurityConf(true, true, 60_000L), new MockProgramRunRecordFetcher(),
         new RecordingMetricsCollectionService());
-
-    // All non-RUNTIME / undecodable headers (including empty-runtime-token and malformed
-    // length-prefix payload "AgE=") must classify in memory as legacy and delegate to
-    // accessEnforcer.enforce.
-    String[] legacyHeaderValues = {
+    String[] invalidHeaderValues = {
         null,
         Credential.CREDENTIAL_TYPE_INTERNAL + " empty-runtime-token",
         Credential.CREDENTIAL_TYPE_INTERNAL + " AgE=",
@@ -635,17 +620,43 @@ public class DirectRuntimeRequestValidatorTest {
         "Unknown-Scheme some-token",
         Credential.CREDENTIAL_TYPE_EXTERNAL_BEARER + " external-bearer-token"
     };
-    for (String headerValue : legacyHeaderValues) {
+    for (String headerValue : invalidHeaderValues) {
       DefaultHttpRequest req = newGetRequest("/test");
       if (headerValue != null) {
         req.headers().set(Constants.Security.Headers.RUNTIME_TOKEN, headerValue);
       }
-      ValidatedRuntimeRequest res = validator.validate(runId, req);
-      Assert.assertFalse("Expected legacy classification for header: " + headerValue,
-          res.isRuntimeToken());
+      try {
+        strictValidator.validate(runId, req);
+        Assert.fail("Expected UnauthenticatedException for header: " + headerValue);
+      } catch (UnauthenticatedException expected) {
+        // expected 401
+      }
     }
-    Mockito.verify(accessEnforcer, Mockito.times(legacyHeaderValues.length))
-        .enforce(runId, null, StandardPermission.GET);
+
+    // 2. Verified CallerTrustTier.SYSTEM succeeds on a scoped run without incrementing failure metrics
+    RecordingMetricsCollectionService sysMetrics = new RecordingMetricsCollectionService();
+    RuntimeRequestValidator sysValidator = createValidator(
+        createSecurityConf(true, true, 60_000L), new MockProgramRunRecordFetcher(),
+        sysMetrics, systemAuthorizer());
+    ValidatedRuntimeRequest sysRes = sysValidator.validate(runId, newGetRequest("/test"));
+    Assert.assertFalse(sysRes.isRuntimeToken());
+    Assert.assertEquals(ProgramRunStatus.STARTING,
+        sysRes.getProgramRunInfo().getProgramRunStatus());
+    Assert.assertTrue("SYSTEM caller must not increment failure metrics",
+        sysMetrics.getCounts().isEmpty());
+
+    // 3. RUNTIME tier caller lacking boundRunId fails closed with 401
+    VerifiedCaller unboundRuntime = new VerifiedCaller.Builder(
+        CallerTrustTier.RUNTIME, Constants.Security.Authentication.RUNTIME_IDENTITY).build();
+    RuntimeRequestValidator unboundValidator = createValidator(
+        createSecurityConf(true, true, 60_000L), new MockProgramRunRecordFetcher(),
+        new RecordingMetricsCollectionService(), authorizerFor(unboundRuntime));
+    try {
+      unboundValidator.validate(runId, newGetRequest("/test"));
+      Assert.fail("Expected UnauthenticatedException for RUNTIME caller without boundRunId");
+    } catch (UnauthenticatedException expected) {
+      // expected 401
+    }
   }
 
   // ---- Decision table: RUNTIME token authentication failures (401 in both modes) ----
@@ -1085,8 +1096,8 @@ public class DirectRuntimeRequestValidatorTest {
 
       for (ProgramRunId bad : malformedIds) {
         try {
-          validator.validate(bad, createInternalTokenRequest("runtime"));
-          Assert.fail("Expected BadRequestException (legacy) for " + bad);
+          validator.validate(bad, createInternalTokenRequest("cdap-master"));
+          Assert.fail("Expected BadRequestException (SYSTEM) for " + bad);
         } catch (BadRequestException expected) {
           // expected 400
         }
@@ -1113,7 +1124,7 @@ public class DirectRuntimeRequestValidatorTest {
 
       for (int i = 0; i < 2; i++) {
         try {
-          validator.validate(missingRun, createInternalTokenRequest("runtime"));
+          validator.validate(missingRun, createInternalTokenRequest("cdap-master"));
           Assert.fail("Expected BadRequestException");
         } catch (BadRequestException expected) {
           // expected 400
@@ -1256,7 +1267,7 @@ public class DirectRuntimeRequestValidatorTest {
           ProgramRunClusterStatus.DEPROVISIONED, Collections.emptyMap()));
       for (int i = 0; i < 2; i++) {
         try {
-          validator.validate(fetchedCompleted, createInternalTokenRequest("runtime"));
+          validator.validate(fetchedCompleted, createInternalTokenRequest("cdap-master"));
           Assert.fail("Expected BadRequestException");
         } catch (BadRequestException expected) {
           // expected 400
@@ -1274,7 +1285,7 @@ public class DirectRuntimeRequestValidatorTest {
           null, Collections.emptyMap()));
       for (int i = 0; i < 2; i++) {
         try {
-          validator.validate(fetchedRejected, createInternalTokenRequest("runtime"));
+          validator.validate(fetchedRejected, createInternalTokenRequest("cdap-master"));
           Assert.fail("Expected BadRequestException");
         } catch (BadRequestException expected) {
           // expected 400
@@ -1292,7 +1303,7 @@ public class DirectRuntimeRequestValidatorTest {
           ProgramRunClusterStatus.PROVISIONING, Collections.emptyMap()));
       for (int i = 0; i < 2; i++) {
         try {
-          validator.validate(fetchedKilledPending, createInternalTokenRequest("runtime"));
+          validator.validate(fetchedKilledPending, createInternalTokenRequest("cdap-master"));
           Assert.fail("Expected BadRequestException");
         } catch (BadRequestException expected) {
           // expected 400
@@ -1323,7 +1334,7 @@ public class DirectRuntimeRequestValidatorTest {
       // subsequent 410s are served from the cache (not re-read from the store).
       for (ProgramRunId localEndRun : new ProgramRunId[]{localRejected, localKilledPending}) {
         try {
-          validator.validate(localEndRun, createInternalTokenRequest("runtime"));
+          validator.validate(localEndRun, createInternalTokenRequest("cdap-master"));
           Assert.fail("Expected GoneException for " + localEndRun);
         } catch (GoneException expected) {
           // expected 410
@@ -1337,7 +1348,7 @@ public class DirectRuntimeRequestValidatorTest {
           return AppMetadataStore.create(context).getRun(localEndRun);
         }));
         try {
-          validator.validate(localEndRun, createInternalTokenRequest("runtime"));
+          validator.validate(localEndRun, createInternalTokenRequest("cdap-master"));
           Assert.fail("Expected cached GoneException for " + localEndRun);
         } catch (GoneException expected) {
           // served from cache
@@ -1366,35 +1377,61 @@ public class DirectRuntimeRequestValidatorTest {
         .withFetchBarrier(fetchEntered, releaseFetch);
 
     RecordingMetricsCollectionService metrics = new RecordingMetricsCollectionService();
-    RuntimeRequestValidator validator = createValidator(conf, fetcher, metrics);
     AtomicReference<Thread> legacyThreadRef = new AtomicReference<>();
     CountDownLatch legacyEnforceEntered = new CountDownLatch(1);
-    Mockito.doAnswer(invocation -> {
-      legacyThreadRef.set(Thread.currentThread());
-      legacyEnforceEntered.countDown();
-      return null;
-    }).when(accessEnforcer).enforce(runId, null, StandardPermission.GET);
+    AtomicInteger callNum = new AtomicInteger();
+    ThreadLocal<VerifiedCaller> threadCaller = new ThreadLocal<>();
+    InternalCallAuthorizer trackingAuthorizer = allowedTiers -> {
+      if (callNum.incrementAndGet() == 2) {
+        legacyThreadRef.set(Thread.currentThread());
+        legacyEnforceEntered.countDown();
+      }
+      VerifiedCaller caller = threadCaller.get();
+      if (caller == null || !allowedTiers.contains(caller.getTrustTier())) {
+        throw new UnauthorizedException("Forbidden");
+      }
+      return caller;
+    };
+    RuntimeRequestValidator delegate = createValidator(conf, fetcher, metrics,
+        trackingAuthorizer);
+    RuntimeRequestValidator validator = new RuntimeRequestValidator() {
+      @Override
+      public ValidatedRuntimeRequest validate(ProgramRunId id, HttpRequest req)
+          throws BadRequestException, AccessException, GoneException {
+        VerifiedCaller caller = strictVerifier.verify(toAuthRequest(req), RUNTIME_ENDPOINT_RULE);
+        threadCaller.set(caller);
+        try {
+          return delegate.validate(id, req);
+        } finally {
+          threadCaller.remove();
+        }
+      }
+
+      @Override
+      public Optional<ProgramRunId> getTopLevelRun(ProgramRunId id) {
+        return delegate.getTopLevelRun(id);
+      }
+    };
     ExecutorService pool = Executors.newFixedThreadPool(2);
     try {
       final Future<ValidatedRuntimeRequest> runtimeFuture = pool.submit(
           () -> validator.validate(runId, createRuntimeTokenRequest(runId)));
       Assert.assertTrue(fetchEntered.await(5, TimeUnit.SECONDS));
-      Future<ValidatedRuntimeRequest> legacyFuture = pool.submit(
-          () -> validator.validate(runId, createInternalTokenRequest("runtime")));
+      Future<ValidatedRuntimeRequest> systemFuture = pool.submit(
+          () -> validator.validate(runId, createInternalTokenRequest("cdap-master")));
       awaitThreadBlocked(legacyEnforceEntered, legacyThreadRef);
       releaseFetch.countDown();
 
       ValidatedRuntimeRequest runtimeRes = runtimeFuture.get(5, TimeUnit.SECONDS);
-      ValidatedRuntimeRequest legacyRes = legacyFuture.get(5, TimeUnit.SECONDS);
+      ValidatedRuntimeRequest systemRes = systemFuture.get(5, TimeUnit.SECONDS);
 
       Assert.assertTrue(runtimeRes.isRuntimeToken());
       Assert.assertEquals(SAMPLE_SCOPES, runtimeRes.getRuntimeScopes());
-      Assert.assertFalse(legacyRes.isRuntimeToken());
+      Assert.assertFalse(systemRes.isRuntimeToken());
       Assert.assertEquals(ProgramRunStatus.RUNNING,
-          legacyRes.getProgramRunInfo().getProgramRunStatus());
+          systemRes.getProgramRunInfo().getProgramRunStatus());
       Assert.assertEquals(1, fetcher.getFetchCount(runId));
-      Assert.assertEquals(Long.valueOf(1L),
-          metrics.getCount(RuntimeValidationFailure.LEGACY_TOKEN));
+      Assert.assertTrue(metrics.getCounts().isEmpty());
     } finally {
       pool.shutdownNow();
     }
@@ -1424,8 +1461,17 @@ public class DirectRuntimeRequestValidatorTest {
         new ConfigModule(secConf),
         new IOModule(),
         new InMemoryDiscoveryModule(),
+        new NoOpAuditLogModule(),
+        new UserCredentialAeadEncryptionModule(),
         new CoreSecurityRuntimeModule().getInMemoryModules(),
-        new AuthenticationContextModules().getMasterModule());
+        new AuthenticationContextModules().getMasterModule(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
+        new AbstractModule() {
+          @Override
+          protected void configure() {
+            bind(MetricsCollectionService.class).to(NoOpMetricsCollectionService.class);
+          }
+        });
 
     TokenManager secTokenManager = secInjector.getInstance(TokenManager.class);
     Services.startAndWait(secTokenManager);
@@ -1451,19 +1497,20 @@ public class DirectRuntimeRequestValidatorTest {
           secCodec.encode(runtimeAccessToken));
 
       AtomicReference<String> receivedTokenHeader = new AtomicReference<>();
-      NettyHttpService appFabricService = NettyHttpService.builder(Constants.Service.APP_FABRIC_HTTP)
+      ServiceEndpointAuthPolicy endpointAuthPolicy = new ServiceEndpointAuthPolicy(
+          Collections.singletonList(
+              new EndpointAuthPolicyFragment.Builder("test-enforced-run-record")
+                  .addRule(EnforcedRunRecordHandler.class, "getRun", "GET",
+                      new EndpointAuthRule.Builder()
+                          .allowDirectTiers(CallerTrustTier.SYSTEM, CallerTrustTier.RUNTIME)
+                          .build())
+                  .build()));
+      CommonNettyHttpServiceFactory serviceFactory =
+          secInjector.getInstance(CommonNettyHttpServiceFactory.class);
+      NettyHttpService appFabricService = serviceFactory.builder(
+              Constants.Service.APP_FABRIC_HTTP, ChannelAuthenticationMode.STRICT,
+              endpointAuthPolicy)
           .setHost(InetAddress.getLocalHost().getCanonicalHostName())
-          .setExceptionHandler(new HttpExceptionHandler())
-          .setChannelPipelineModifier(new ChannelPipelineModifier() {
-            @Override
-            public void modify(ChannelPipeline pipeline) {
-              // Use dispatcher's EventExecutor so AuthenticationChannelHandler and the HTTP
-              // handler share the same thread for SecurityRequestContext (ThreadLocal).
-              EventExecutor executor = pipeline.context("dispatcher").executor();
-              pipeline.addBefore(executor, "dispatcher", "authenticator",
-                  new AuthenticationChannelHandler(true, false, false, null, null));
-            }
-          })
           .setHttpHandlers(new EnforcedRunRecordHandler(
               receivedTokenHeader, internalAccessEnforcer, systemAuthContext, runRecord))
           .build();
@@ -1481,9 +1528,13 @@ public class DirectRuntimeRequestValidatorTest {
 
         RuntimeValidationReporter reporter = new RuntimeValidationReporter(
             secConf, new NoOpMetricsCollectionService());
+        VerifiedCaller boundRuntime = new VerifiedCaller.Builder(
+            CallerTrustTier.RUNTIME, Constants.Security.Authentication.RUNTIME_IDENTITY)
+            .setBoundRunId(runId)
+            .build();
         final DirectRuntimeRequestValidator validator = new DirectRuntimeRequestValidator(
             secConf, txRunner, realFetcher, accessEnforcer, authenticationContext,
-            secTokenManager, secCodec, reporter);
+            reporter, authorizerFor(boundRuntime));
 
         // Simulate caller's SecurityRequestContext populated with the RUNTIME token
         Credential callerCred = new Credential(runtimeTokenStr, Credential.CredentialType.INTERNAL);
@@ -1497,9 +1548,9 @@ public class DirectRuntimeRequestValidatorTest {
         try {
           realFetcher.getRunRecordMeta(runId);
           Assert.fail("Expected RemoteProgramRunRecordFetcher with caller RUNTIME token to fail");
-        } catch (RetryableException expected) {
-          Assert.assertTrue(expected.getMessage()
-              .contains("Invalid internal access token type; got 'RUNTIME', want 'INTERNAL'"));
+        } catch (UnauthorizedException expected) {
+          Assert.assertTrue(expected.getMessage().contains("Invalid internal access token type"));
+          Assert.assertTrue(expected.getMessage().contains("got 'RUNTIME', want 'INTERNAL'"));
           Assert.assertEquals(
               Credential.CREDENTIAL_TYPE_INTERNAL + " " + runtimeTokenStr,
               receivedTokenHeader.get());
@@ -1542,9 +1593,13 @@ public class DirectRuntimeRequestValidatorTest {
     Logger mockLogger = Mockito.mock(Logger.class);
     RuntimeValidationReporter reporter = new RuntimeValidationReporter(
         conf, new NoOpMetricsCollectionService(), mockLogger, TimeProvider.SYSTEM_TIME);
+    VerifiedCaller boundRuntime = new VerifiedCaller.Builder(
+        CallerTrustTier.RUNTIME, Constants.Security.Authentication.RUNTIME_IDENTITY)
+        .setBoundRunId(runId)
+        .build();
     DirectRuntimeRequestValidator validator = new DirectRuntimeRequestValidator(
         conf, txRunner, new MockProgramRunRecordFetcher(), accessEnforcer, authenticationContext,
-        tokenManager, accessTokenCodec, reporter);
+        reporter, authorizerFor(boundRuntime));
 
     long now = System.currentTimeMillis();
     AccessToken token = signRuntimeToken(GSON.toJson(runId), now, now + 60_000L);
@@ -1592,15 +1647,15 @@ public class DirectRuntimeRequestValidatorTest {
     // Positive poll time so any cached NOT_FOUND entry stays resident during the test.
     CConfiguration conf = createSecurityConf(true, true, 60_000L);
     MockProgramRunRecordFetcher fetcher = new MockProgramRunRecordFetcher();
-    DirectRuntimeRequestValidator validator = createValidator(conf, fetcher,
-        new NoOpMetricsCollectionService());
+    RuntimeRequestValidator validator = createValidator(conf, fetcher,
+        new NoOpMetricsCollectionService(), systemAuthorizer());
 
     // 1. getTopLevelRun for a run without a record leaves nothing in the cache: a request for that
     //    run immediately after it is recorded succeeds.
     ProgramRunId run1 = NamespaceId.DEFAULT.app("app", "1.0").spark("sp").run(RunIds.generate());
     Assert.assertEquals(Optional.empty(), validator.getTopLevelRun(run1));
     insertLocalStartingRun(run1, Collections.emptyMap());
-    ValidatedRuntimeRequest validated1 = validator.validate(run1, newGetRequest("/test"));
+    ValidatedRuntimeRequest validated1 = validator.validate(run1, createRuntimeTokenRequest(run1));
     Assert.assertEquals(ProgramRunStatus.STARTING,
         validated1.getProgramRunInfo().getProgramRunStatus());
 
@@ -1611,7 +1666,7 @@ public class DirectRuntimeRequestValidatorTest {
     ProgramRunId innerRun = NamespaceId.DEFAULT.app("app", "1.0").spark("sp")
         .run(RunIds.generate());
     try {
-      validator.validate(innerRun, newGetRequest("/test"));
+      validator.validate(innerRun, createRuntimeTokenRequest(wfRun));
       Assert.fail("Expected BadRequestException for missing run");
     } catch (BadRequestException expected) {
       // Expected
@@ -1619,7 +1674,7 @@ public class DirectRuntimeRequestValidatorTest {
     Assert.assertEquals(1, fetcher.getFetchCount(innerRun));
     // Second validate hits the cached NOT_FOUND without calling fetcher again.
     try {
-      validator.validate(innerRun, newGetRequest("/test"));
+      validator.validate(innerRun, createRuntimeTokenRequest(wfRun));
       Assert.fail("Expected cached BadRequestException for missing run");
     } catch (BadRequestException expected) {
       // Expected
@@ -1635,7 +1690,8 @@ public class DirectRuntimeRequestValidatorTest {
         ProgramRunClusterStatus.PROVISIONED, innerArgs));
     Assert.assertEquals(Optional.of(wfRun), validator.getTopLevelRun(innerRun));
     Assert.assertEquals(2, fetcher.getFetchCount(innerRun));
-    ValidatedRuntimeRequest validated2 = validator.validate(innerRun, newGetRequest("/test"));
+    ValidatedRuntimeRequest validated2 = validator.validate(innerRun,
+        createRuntimeTokenRequest(wfRun));
     Assert.assertEquals(ProgramRunStatus.RUNNING,
         validated2.getProgramRunInfo().getProgramRunStatus());
 
@@ -1644,7 +1700,7 @@ public class DirectRuntimeRequestValidatorTest {
     ProgramRunId pendingRun = NamespaceId.DEFAULT.app("app", "1.0").spark("spPending")
         .run(RunIds.generate());
     try {
-      validator.validate(pendingRun, newGetRequest("/test"));
+      validator.validate(pendingRun, createRuntimeTokenRequest(pendingRun));
       Assert.fail("Expected BadRequestException for missing pendingRun");
     } catch (BadRequestException expected) {
       // Expected; NOT_FOUND is now cached
@@ -1656,7 +1712,8 @@ public class DirectRuntimeRequestValidatorTest {
     Assert.assertEquals(2, fetcher.getFetchCount(pendingRun));
     fetcher.putRunRecord(createRunRecord(pendingRun, ProgramRunStatus.RUNNING,
         ProgramRunClusterStatus.PROVISIONED, Collections.emptyMap()));
-    ValidatedRuntimeRequest validated3 = validator.validate(pendingRun, newGetRequest("/test"));
+    ValidatedRuntimeRequest validated3 = validator.validate(pendingRun,
+        createRuntimeTokenRequest(pendingRun));
     Assert.assertEquals(ProgramRunStatus.RUNNING,
         validated3.getProgramRunInfo().getProgramRunStatus());
   }
@@ -1665,8 +1722,8 @@ public class DirectRuntimeRequestValidatorTest {
   public void testGetTopLevelRunSourcesAndErrors() throws Exception {
     CConfiguration conf = createSecurityConf(true, true, 60_000L);
     MockProgramRunRecordFetcher fetcher = new MockProgramRunRecordFetcher();
-    DirectRuntimeRequestValidator validator = createValidator(conf, fetcher,
-        new NoOpMetricsCollectionService());
+    RuntimeRequestValidator validator = createValidator(conf, fetcher,
+        new NoOpMetricsCollectionService(), systemAuthorizer());
 
     ProgramRunId wfRun = NamespaceId.DEFAULT.app("app", "1.0").workflow("wf")
         .run(RunIds.generate());
@@ -1710,7 +1767,7 @@ public class DirectRuntimeRequestValidatorTest {
     fetcher.putRunRecord(createRunRecord(pendingStandalone,
         ProgramRunStatus.RUNNING, ProgramRunClusterStatus.PROVISIONED, Collections.emptyMap()));
     ValidatedRuntimeRequest validated = validator.validate(pendingStandalone,
-        newGetRequest("/test"));
+        createRuntimeTokenRequest(pendingStandalone));
     Assert.assertEquals(ProgramRunStatus.RUNNING,
         validated.getProgramRunInfo().getProgramRunStatus());
 
@@ -1767,11 +1824,51 @@ public class DirectRuntimeRequestValidatorTest {
     return conf;
   }
 
-  private DirectRuntimeRequestValidator createValidator(CConfiguration conf,
+  private RuntimeRequestValidator createValidator(CConfiguration conf,
       ProgramRunRecordFetcher fetcher, MetricsCollectionService metricsService) {
+    if (!SecurityUtil.isInternalAuthEnabled(conf)) {
+      return createValidator(conf, fetcher, metricsService, systemAuthorizer());
+    }
+    ThreadLocal<VerifiedCaller> threadCaller = new ThreadLocal<>();
+    InternalCallAuthorizer verifiedAuthorizer = allowedTiers -> {
+      VerifiedCaller caller = threadCaller.get();
+      if (caller == null) {
+        throw new UnauthenticatedException("Missing verified caller");
+      }
+      if (!allowedTiers.contains(caller.getTrustTier())) {
+        throw new UnauthorizedException("Forbidden");
+      }
+      return caller;
+    };
+    DirectRuntimeRequestValidator delegate = createValidator(
+        conf, fetcher, metricsService, verifiedAuthorizer);
+    return new RuntimeRequestValidator() {
+      @Override
+      public ValidatedRuntimeRequest validate(ProgramRunId programRunId, HttpRequest request)
+          throws BadRequestException, AccessException, GoneException {
+        VerifiedCaller caller = strictVerifier.verify(
+            toAuthRequest(request), RUNTIME_ENDPOINT_RULE);
+        threadCaller.set(caller);
+        try {
+          return delegate.validate(programRunId, request);
+        } finally {
+          threadCaller.remove();
+        }
+      }
+
+      @Override
+      public Optional<ProgramRunId> getTopLevelRun(ProgramRunId programRunId) {
+        return delegate.getTopLevelRun(programRunId);
+      }
+    };
+  }
+
+  private DirectRuntimeRequestValidator createValidator(CConfiguration conf,
+      ProgramRunRecordFetcher fetcher, MetricsCollectionService metricsService,
+      InternalCallAuthorizer internalCallAuthorizer) {
     RuntimeValidationReporter reporter = new RuntimeValidationReporter(conf, metricsService);
     return new DirectRuntimeRequestValidator(conf, txRunner, fetcher, accessEnforcer,
-        authenticationContext, tokenManager, accessTokenCodec, reporter);
+        authenticationContext, reporter, internalCallAuthorizer);
   }
 
   private AccessToken signRuntimeToken(String username, long issueTime, long expireTime) {
@@ -1790,7 +1887,11 @@ public class DirectRuntimeRequestValidatorTest {
     AccessToken token = tokenManager.signIdentifier(new UserIdentity(
         username, UserIdentity.IdentifierType.INTERNAL, Collections.emptyList(),
         now, now + 60_000L));
-    return createTokenRequest(token);
+    DefaultHttpRequest request = createTokenRequest(token);
+    if (!Constants.Security.Authentication.RUNTIME_IDENTITY.equals(username)) {
+      request.headers().set(Constants.Security.Headers.USER_ID, username);
+    }
+    return request;
   }
 
   private DefaultHttpRequest createTokenRequest(AccessToken token) throws IOException {

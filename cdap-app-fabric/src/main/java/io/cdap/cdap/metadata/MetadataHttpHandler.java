@@ -30,17 +30,25 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.metadata.MetadataEntityCodec;
 import io.cdap.cdap.common.security.AuditDetail;
 import io.cdap.cdap.common.security.AuditPolicy;
+import io.cdap.cdap.common.security.auth.CallerIdentityAccessor;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
+import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
+import io.cdap.cdap.common.security.auth.VerifiedCaller;
 import io.cdap.cdap.data2.metadata.MetadataCompatibility;
 import io.cdap.cdap.proto.EntityScope;
 import io.cdap.cdap.proto.ProgramType;
 import io.cdap.cdap.proto.codec.NamespacedEntityIdCodec;
-import io.cdap.cdap.proto.element.EntityType;
 import io.cdap.cdap.proto.id.EntityId;
+import io.cdap.cdap.proto.id.InstanceId;
+import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.NamespacedEntityId;
+import io.cdap.cdap.proto.id.ProgramRunId;
 import io.cdap.cdap.proto.security.Permission;
 import io.cdap.cdap.proto.security.StandardPermission;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
+import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.cdap.spi.metadata.Metadata;
 import io.cdap.cdap.spi.metadata.MetadataCodec;
 import io.cdap.cdap.spi.metadata.MetadataConstants;
@@ -72,6 +80,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
@@ -123,28 +132,44 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
   private final MetadataAdmin metadataAdmin;
   private final AccessEnforcer accessEnforcer;
   private final AuthenticationContext authenticationContext;
+  private final InternalCallAuthorizer internalCallAuthorizer;
+  private final CallerIdentityAccessor callerIdentityAccessor;
 
+  /**
+   * Constructs a {@link MetadataHttpHandler}.
+   *
+   * @param metadataAdmin metadata admin service
+   * @param accessEnforcer authorization enforcer for public metadata endpoints
+   * @param authenticationContext caller authentication context
+   * @param internalCallAuthorizer authorizer enforcing {@code SYSTEM}-only internal mutations
+   * @param callerIdentityAccessor verified caller accessor enforcing bound-namespace scoping for
+   *     {@link CallerTrustTier#RUNTIME} callers
+   */
   @Inject
   MetadataHttpHandler(MetadataAdmin metadataAdmin,
-      AccessEnforcer accessEnforcer, AuthenticationContext authenticationContext) {
+      AccessEnforcer accessEnforcer, AuthenticationContext authenticationContext,
+      InternalCallAuthorizer internalCallAuthorizer,
+      CallerIdentityAccessor callerIdentityAccessor) {
     this.metadataAdmin = metadataAdmin;
     this.accessEnforcer = accessEnforcer;
     this.authenticationContext = authenticationContext;
+    this.internalCallAuthorizer = Objects.requireNonNull(internalCallAuthorizer,
+        "internalCallAuthorizer");
+    this.callerIdentityAccessor = Objects.requireNonNull(callerIdentityAccessor,
+        "callerIdentityAccessor");
   }
 
   @GET
   @Path("/**/metadata")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void getMetadata(HttpRequest request, HttpResponder responder,
       @Nullable @QueryParam("scope") String scope,
       @Nullable @QueryParam("type") String type,
       @Nullable @QueryParam("responseFormat") @DefaultValue("v5") String responseFormat)
       throws Exception {
     MetadataEntity entity = getMetadataEntityFromPath(request.uri(), type, "/metadata");
-    if (isEntityType(entity)) {
-      accessEnforcer.enforce(EntityId.<EntityId>fromMetadataEntity(entity),
-          authenticationContext.getPrincipal(),
-          StandardPermission.GET);
-    }
+    enforce(entity, StandardPermission.GET);
     MetadataScope theScope = validateScope(scope);
     Metadata metadata = scope == null ? metadataAdmin.getMetadata(entity)
         : metadataAdmin.getMetadata(entity, theScope);
@@ -155,17 +180,15 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
 
   @GET
   @Path("/**/metadata/properties")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void getProperties(HttpRequest request, HttpResponder responder,
       @QueryParam("scope") String scope,
       @QueryParam("type") String type,
       @Nullable @QueryParam("responseFormat") @DefaultValue("v5") String responseFormat)
       throws Exception {
     MetadataEntity entity = getMetadataEntityFromPath(request.uri(), type, "/metadata/properties");
-    if (isEntityType(entity)) {
-      accessEnforcer.enforce(EntityId.<EntityId>fromMetadataEntity(entity),
-          authenticationContext.getPrincipal(),
-          StandardPermission.GET);
-    }
+    enforce(entity, StandardPermission.GET);
     MetadataScope theScope = validateScope(scope);
     responder.sendJson(HttpResponseStatus.OK, GSON.toJson(
         "v5".equals(responseFormat)
@@ -176,17 +199,15 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
 
   @GET
   @Path("/**/metadata/tags")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void getTags(HttpRequest request, HttpResponder responder,
       @QueryParam("scope") String scope,
       @QueryParam("type") String type,
       @Nullable @QueryParam("responseFormat") @DefaultValue("v5") String responseFormat)
       throws Exception {
     MetadataEntity entity = getMetadataEntityFromPath(request.uri(), type, "/metadata/tags");
-    if (isEntityType(entity)) {
-      accessEnforcer.enforce(EntityId.<EntityId>fromMetadataEntity(entity),
-          authenticationContext.getPrincipal(),
-          StandardPermission.GET);
-    }
+    enforce(entity, StandardPermission.GET);
     MetadataScope theScope = validateScope(scope);
     responder.sendJson(HttpResponseStatus.OK, GSON.toJson(
         "v5".equals(responseFormat)
@@ -198,6 +219,8 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
   @POST
   @Path("/**/metadata/properties")
   @AuditPolicy(AuditDetail.REQUEST_BODY)
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void addProperties(FullHttpRequest request, HttpResponder responder,
       @QueryParam("type") String type,
       @QueryParam("async") @DefaultValue("false") Boolean async)
@@ -213,6 +236,8 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
   @POST
   @Path("/**/metadata/tags")
   @AuditPolicy(AuditDetail.REQUEST_BODY)
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void addTags(FullHttpRequest request, HttpResponder responder,
       @QueryParam("type") String type,
       @QueryParam("async") @DefaultValue("false") Boolean async)
@@ -227,6 +252,8 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
 
   @DELETE
   @Path("/**/metadata")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void removeMetadata(HttpRequest request, HttpResponder responder,
       @QueryParam("type") String type,
       @QueryParam("async") @DefaultValue("false") Boolean async) throws Exception {
@@ -239,6 +266,8 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
 
   @DELETE
   @Path("/**/metadata/properties")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void removeProperties(HttpRequest request, HttpResponder responder,
       @QueryParam("type") String type,
       @QueryParam("async") @DefaultValue("false") Boolean async) throws Exception {
@@ -252,6 +281,8 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
 
   @DELETE
   @Path("/**/metadata/properties/{property}")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void removeProperty(HttpRequest request, HttpResponder responder,
       @PathParam("property") String property,
       @QueryParam("type") String type,
@@ -268,6 +299,8 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
 
   @DELETE
   @Path("/**/metadata/tags")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void removeTags(HttpRequest request, HttpResponder responder,
       @QueryParam("type") String type,
       @QueryParam("async") @DefaultValue("false") Boolean async) throws Exception {
@@ -281,6 +314,8 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
 
   @DELETE
   @Path("/**/metadata/tags/{tag}")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void removeTag(HttpRequest request, HttpResponder responder,
       @PathParam("tag") String tag,
       @QueryParam("type") String type,
@@ -293,9 +328,14 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
         String.format("Metadata tag %s for %s deleted successfully.", tag, metadataEntity));
   }
 
+  /**
+   * Applies an internal create metadata mutation; restricted strictly to {@code SYSTEM} callers.
+   */
   @POST
   @Path("/metadata-internals/create")
-  public void create(FullHttpRequest request, HttpResponder responder) throws IOException {
+  @EndpointAuth(tiers = {CallerTrustTier.SYSTEM})
+  public void create(FullHttpRequest request, HttpResponder responder) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     MetadataMutation.Create createMutation =
         GSON_INTERNAL.fromJson(request.content().toString(StandardCharsets.UTF_8),
             MetadataMutation.Create.class);
@@ -303,9 +343,14 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
     responder.sendString(HttpResponseStatus.OK, "Create Metadata mutation applied successfully.");
   }
 
+  /**
+   * Applies an internal update metadata mutation; restricted strictly to {@code SYSTEM} callers.
+   */
   @POST
   @Path("/metadata-internals/update")
-  public void update(FullHttpRequest request, HttpResponder responder) throws IOException {
+  @EndpointAuth(tiers = {CallerTrustTier.SYSTEM})
+  public void update(FullHttpRequest request, HttpResponder responder) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     MetadataMutation.Update updateMutation =
         GSON_INTERNAL.fromJson(request.content().toString(StandardCharsets.UTF_8),
             MetadataMutation.Update.class);
@@ -313,9 +358,14 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
     responder.sendString(HttpResponseStatus.OK, "Update Metadata mutation applied successfully.");
   }
 
+  /**
+   * Applies an internal drop metadata mutation; restricted strictly to {@code SYSTEM} callers.
+   */
   @DELETE
   @Path("/metadata-internals/drop")
-  public void drop(FullHttpRequest request, HttpResponder responder) throws IOException {
+  @EndpointAuth(tiers = {CallerTrustTier.SYSTEM})
+  public void drop(FullHttpRequest request, HttpResponder responder) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     MetadataMutation.Drop dropMutation =
         GSON_INTERNAL.fromJson(request.content().toString(StandardCharsets.UTF_8),
             MetadataMutation.Drop.class);
@@ -323,9 +373,14 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
     responder.sendString(HttpResponseStatus.OK, "Drop Metadata mutation applied successfully.");
   }
 
+  /**
+   * Applies an internal remove metadata mutation; restricted strictly to {@code SYSTEM} callers.
+   */
   @DELETE
   @Path("/metadata-internals/remove")
-  public void remove(FullHttpRequest request, HttpResponder responder) throws IOException {
+  @EndpointAuth(tiers = {CallerTrustTier.SYSTEM})
+  public void remove(FullHttpRequest request, HttpResponder responder) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     MetadataMutation.Remove removeMutation =
         GSON_INTERNAL.fromJson(request.content().toString(StandardCharsets.UTF_8),
             MetadataMutation.Remove.class);
@@ -333,9 +388,14 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
     responder.sendString(HttpResponseStatus.OK, "Remove Metadata mutation applied successfully.");
   }
 
+  /**
+   * Applies a batch of internal metadata mutations; restricted strictly to {@code SYSTEM} callers.
+   */
   @POST
   @Path("/metadata-internals/batch")
-  public void batch(FullHttpRequest request, HttpResponder responder) throws IOException {
+  @EndpointAuth(tiers = {CallerTrustTier.SYSTEM})
+  public void batch(FullHttpRequest request, HttpResponder responder) throws Exception {
+    internalCallAuthorizer.requireTier(CallerTrustTier.SYSTEM);
     List<MetadataMutation> mutations =
         GSON_INTERNAL.fromJson(request.content().toString(StandardCharsets.UTF_8),
             LIST_MUTATION_TYPE);
@@ -345,6 +405,8 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
 
   @GET
   @Path("/metadata/search")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER})
   public void searchMetadata(HttpRequest request, HttpResponder responder,
       @Nullable @QueryParam("namespaces") List<String> namespaces,
       @Nullable @QueryParam("scope") String scope,
@@ -361,6 +423,11 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
       @Nullable @QueryParam("entityScope") String entityScope,
       @Nullable @QueryParam("responseFormat") @DefaultValue("v5") String responseFormat)
       throws Exception {
+    VerifiedCaller caller = callerIdentityAccessor.getVerifiedCaller().orElse(null);
+    if (caller != null && caller.getTrustTier() == CallerTrustTier.RUNTIME) {
+      throw new UnauthorizedException(
+          "Runtime callers must use the namespace-scoped metadata search endpoint");
+    }
     SearchRequest searchRequest = getValidatedSearchRequest(scope, namespaces, searchQuery, targets,
         sort,
         offset, limit, numCursors, cursorRequested, cursor,
@@ -373,6 +440,8 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
 
   @GET
   @Path("/namespaces/{namespace-id}/metadata/search")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void searchNamespace(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @Nullable @QueryParam("scope") String scope,
@@ -612,24 +681,46 @@ public class MetadataHttpHandler extends AbstractHttpHandler {
     }
   }
 
+  /**
+   * Enforces bound-namespace containment for {@link CallerTrustTier#RUNTIME} callers (covering
+   * singular {@code /v3/namespace/<ns>/...}, {@code system}, and namespace-less entities) and
+   * RBAC on the resolved CDAP entity or nearest ancestor (never skipping custom or child
+   * metadata entities).
+   */
   private void enforce(MetadataEntity metadataEntity, Permission permission) throws Exception {
-    if (isEntityType(metadataEntity)) {
-      accessEnforcer.enforce(EntityId.fromMetadataEntity(metadataEntity),
-          authenticationContext.getPrincipal(),
-          permission);
+    VerifiedCaller caller = callerIdentityAccessor.getVerifiedCaller().orElse(null);
+    if (caller != null && caller.getTrustTier() == CallerTrustTier.RUNTIME) {
+      ProgramRunId boundRun = caller.getBoundRunId().orElse(null);
+      String entityNamespace = metadataEntity.getValue(MetadataEntity.NAMESPACE);
+      if (boundRun == null || !boundRun.getNamespace().equals(entityNamespace)) {
+        throw new UnauthorizedException(String.format(
+            "Runtime caller bound to %s is not authorized to access metadata for %s",
+            boundRun, metadataEntity));
+      }
     }
+    EntityId authorizingEntity = resolveAuthorizingEntityId(metadataEntity);
+    accessEnforcer.enforce(authorizingEntity, authenticationContext.getPrincipal(), permission);
   }
 
   /**
-   * Check if the metadata entity is an entity type. It is possible that metadata entity has a type
-   * which is not among the entity ids. In those cases, do not enforce.
+   * Resolves the CDAP {@link EntityId} used for authorization on {@code metadataEntity}: uses the
+   * entity itself or its nearest CDAP parent entity, falling back to its {@link NamespaceId} when
+   * present or {@link InstanceId#SELF} for namespace-less custom entities.
    */
-  private boolean isEntityType(MetadataEntity metadataEntity) {
+  private EntityId resolveAuthorizingEntityId(MetadataEntity metadataEntity)
+      throws BadRequestException {
     try {
-      EntityType.valueOf(metadataEntity.getType().toUpperCase());
-      return true;
+      return EntityId.getSelfOrParentEntityId(metadataEntity);
     } catch (IllegalArgumentException e) {
-      return false;
+      String namespace = metadataEntity.getValue(MetadataEntity.NAMESPACE);
+      if (namespace != null) {
+        try {
+          return new NamespaceId(namespace);
+        } catch (IllegalArgumentException ex) {
+          throw new BadRequestException("Invalid namespace in metadata entity: " + namespace, ex);
+        }
+      }
+      return InstanceId.SELF;
     }
   }
 }

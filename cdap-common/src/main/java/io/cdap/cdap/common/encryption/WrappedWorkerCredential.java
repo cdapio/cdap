@@ -21,8 +21,8 @@ import io.cdap.cdap.proto.security.Credential;
 import java.util.Objects;
 
 /**
- * Dedicated value object representing a Layer-2 {@code w1:} worker-wrapped credential so wrapped
- * envelopes cannot be accidentally confused with Layer-1 {@link Credential} instances.
+ * Dedicated value object representing a {@code w1:} worker-wrapped credential envelope so wrapped
+ * envelopes cannot be accidentally confused with direct {@link Credential} instances.
  */
 public final class WrappedWorkerCredential {
 

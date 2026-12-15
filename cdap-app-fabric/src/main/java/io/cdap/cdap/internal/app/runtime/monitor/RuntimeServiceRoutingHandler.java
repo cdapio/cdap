@@ -24,9 +24,14 @@ import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.api.service.ServiceUnavailableException;
 import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.GoneException;
+import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.io.Codec;
+import io.cdap.cdap.common.logging.LogSamplers;
+import io.cdap.cdap.common.logging.Loggers;
+import io.cdap.cdap.common.security.auth.TokenClaimsCodec;
+import io.cdap.cdap.common.service.ServiceDiscoverable;
 import io.cdap.cdap.proto.ProgramType;
 import io.cdap.cdap.proto.id.ApplicationId;
 import io.cdap.cdap.proto.id.NamespaceId;
@@ -49,9 +54,17 @@ import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 import javax.annotation.Nullable;
 import javax.ws.rs.DELETE;
 import javax.ws.rs.GET;
@@ -64,33 +77,80 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * The http handler for routing CDAP service requests from program runtime.
+ * The HTTP handler for routing allowlisted CDAP service requests from remote program runtimes,
+ * validating callback APIs and per-run {@link RuntimeScopes} via {@link RuntimeCallbackAllowlist},
+ * and re-signing outbound internal service requests with a short-lived 60-second run-bound
+ * {@code RUNTIME} token.
  */
 @Path(Constants.Gateway.INTERNAL_API_VERSION_3
     + "/runtime/namespaces/{namespace}/apps/{app}/versions/{version}/{program-type}/{program}/runs/{run}")
 public class RuntimeServiceRoutingHandler extends AbstractServiceRoutingHandler {
 
-  static final long EXCHANGE_TOKEN_EXPIRATION_MS = TimeUnit.MINUTES.toMillis(5);
+  static final long EXCHANGE_TOKEN_EXPIRATION_MS = TimeUnit.SECONDS.toMillis(60L);
   static final int MAX_BUFFERED_BODY_BYTES = 10 * 1024 * 1024;
 
   private static final Logger LOG = LoggerFactory.getLogger(RuntimeServiceRoutingHandler.class);
+  private static final Logger SAMPLED_LOG = Loggers.sampling(
+      LOG, LogSamplers.limitRate(TimeUnit.SECONDS.toMillis(10L)));
+  private static final Set<String> ALLOWED_SERVICES = Collections.unmodifiableSet(
+      new HashSet<>(Arrays.asList(
+          Constants.Service.APP_FABRIC_HTTP,
+          Constants.Service.SECURE_STORE_SERVICE,
+          Constants.Service.DATASET_MANAGER,
+          Constants.Service.METADATA_SERVICE,
+          Constants.Service.LOGSAVER
+      )));
 
+  private final boolean internalAuthEnabled;
   private final RuntimeRequestValidator requestValidator;
-  private final InternalAuthenticator internalAuthenticator;
+  private final RuntimeTokenExchanger tokenExchanger;
   private final RuntimeCallbackAllowlist allowlist;
   private final RuntimeValidationReporter validationReporter;
   private final int maxBufferedBodyBytes;
 
+  /**
+   * Constructs a {@link RuntimeServiceRoutingHandler} wired via Guice.
+   *
+   * @param cConf cluster configuration
+   * @param discoveryServiceClient discovery client for backend services
+   * @param requestValidator validator verifying caller trust tier, run binding, and liveness
+   * @param tokenManager token manager signing outbound short-lived {@code RUNTIME} tokens
+   * @param accessTokenCodec exposed {@code Codec<AccessToken>}
+   * @param tokenClaimsCodec encoder for canonical {@code RUNTIME} token usernames
+   * @param allowlist callback API and scope allowlist
+   * @param validationReporter validation metrics and logging reporter
+   */
   @Inject
+  RuntimeServiceRoutingHandler(CConfiguration cConf,
+      DiscoveryServiceClient discoveryServiceClient,
+      RuntimeRequestValidator requestValidator,
+      TokenManager tokenManager,
+      Codec<AccessToken> accessTokenCodec,
+      TokenClaimsCodec tokenClaimsCodec,
+      RuntimeCallbackAllowlist allowlist,
+      RuntimeValidationReporter validationReporter) {
+    this(cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED),
+        discoveryServiceClient,
+        requestValidator,
+        createRuntimeTokenExchanger(tokenManager, accessTokenCodec, tokenClaimsCodec),
+        allowlist,
+        validationReporter,
+        MAX_BUFFERED_BODY_BYTES);
+  }
+
   RuntimeServiceRoutingHandler(DiscoveryServiceClient discoveryServiceClient,
       RuntimeRequestValidator requestValidator,
       TokenManager tokenManager,
       Codec<AccessToken> accessTokenCodec,
       RuntimeCallbackAllowlist allowlist,
       RuntimeValidationReporter validationReporter) {
-    this(discoveryServiceClient, requestValidator,
-        createRuntimeTokenExchanger(tokenManager, accessTokenCodec),
-        allowlist, validationReporter, MAX_BUFFERED_BODY_BYTES);
+    this(true,
+        discoveryServiceClient,
+        requestValidator,
+        createRuntimeTokenExchanger(tokenManager, accessTokenCodec, new TokenClaimsCodec()),
+        allowlist,
+        validationReporter,
+        MAX_BUFFERED_BODY_BYTES);
   }
 
   RuntimeServiceRoutingHandler(DiscoveryServiceClient discoveryServiceClient,
@@ -98,8 +158,14 @@ public class RuntimeServiceRoutingHandler extends AbstractServiceRoutingHandler 
       InternalAuthenticator internalAuthenticator,
       RuntimeCallbackAllowlist allowlist,
       RuntimeValidationReporter validationReporter) {
-    this(discoveryServiceClient, requestValidator, internalAuthenticator,
-        allowlist, validationReporter, MAX_BUFFERED_BODY_BYTES);
+    this(true,
+        discoveryServiceClient,
+        requestValidator,
+        (runId, oauthProvider, oauthCredential, headerSetter) ->
+            internalAuthenticator.applyInternalAuthenticationHeaders(headerSetter),
+        allowlist,
+        validationReporter,
+        MAX_BUFFERED_BODY_BYTES);
   }
 
   RuntimeServiceRoutingHandler(DiscoveryServiceClient discoveryServiceClient,
@@ -108,24 +174,52 @@ public class RuntimeServiceRoutingHandler extends AbstractServiceRoutingHandler 
       RuntimeCallbackAllowlist allowlist,
       RuntimeValidationReporter validationReporter,
       int maxBufferedBodyBytes) {
+    this(true,
+        discoveryServiceClient,
+        requestValidator,
+        (runId, oauthProvider, oauthCredential, headerSetter) ->
+            internalAuthenticator.applyInternalAuthenticationHeaders(headerSetter),
+        allowlist,
+        validationReporter,
+        maxBufferedBodyBytes);
+  }
+
+  private RuntimeServiceRoutingHandler(boolean internalAuthEnabled,
+      DiscoveryServiceClient discoveryServiceClient,
+      RuntimeRequestValidator requestValidator,
+      RuntimeTokenExchanger tokenExchanger,
+      RuntimeCallbackAllowlist allowlist,
+      RuntimeValidationReporter validationReporter,
+      int maxBufferedBodyBytes) {
     super(discoveryServiceClient);
     Preconditions.checkArgument(maxBufferedBodyBytes > 0,
         "maxBufferedBodyBytes must be positive: %s", maxBufferedBodyBytes);
-    this.requestValidator = requestValidator;
-    this.internalAuthenticator = internalAuthenticator;
-    this.allowlist = allowlist;
-    this.validationReporter = validationReporter;
+    this.internalAuthEnabled = internalAuthEnabled;
+    this.requestValidator = Objects.requireNonNull(requestValidator, "requestValidator");
+    this.tokenExchanger = Objects.requireNonNull(tokenExchanger, "tokenExchanger");
+    this.allowlist = Objects.requireNonNull(allowlist, "allowlist");
+    this.validationReporter = Objects.requireNonNull(validationReporter, "validationReporter");
     this.maxBufferedBodyBytes = maxBufferedBodyBytes;
   }
 
-  private static InternalAuthenticator createRuntimeTokenExchanger(
-      TokenManager tokenManager, Codec<AccessToken> accessTokenCodec) {
-    return headerSetter -> {
+  /**
+   * Builds a {@link RuntimeTokenExchanger} that mints a short-lived 60-second run-bound
+   * {@link UserIdentity.IdentifierType#RUNTIME} token for outbound internal service hops,
+   * optionally carrying a single-credential {@code oauth:<provider>/<credential>} claim when
+   * routing an allowlisted OAuth credential read.
+   */
+  private static RuntimeTokenExchanger createRuntimeTokenExchanger(
+      TokenManager tokenManager, Codec<AccessToken> accessTokenCodec,
+      TokenClaimsCodec tokenClaimsCodec) {
+    return (runId, oauthProvider, oauthCredential, headerSetter) -> {
       long now = System.currentTimeMillis();
+      List<String> groups = (oauthProvider != null && oauthCredential != null)
+          ? tokenClaimsCodec.encodeRuntimeOAuthClaims(oauthProvider, oauthCredential)
+          : Collections.emptyList();
       UserIdentity identity = new UserIdentity(
-          Constants.Security.Authentication.RUNTIME_IDENTITY,
-          UserIdentity.IdentifierType.INTERNAL,
-          Collections.emptyList(),
+          tokenClaimsCodec.encodeRuntimeUsername(runId),
+          UserIdentity.IdentifierType.RUNTIME,
+          groups,
           now,
           now + EXCHANGE_TOKEN_EXPIRATION_MS);
       AccessToken accessToken = tokenManager.signIdentifier(identity);
@@ -141,8 +235,7 @@ public class RuntimeServiceRoutingHandler extends AbstractServiceRoutingHandler 
   }
 
   /**
-   * Handles GET and DELETE calls from program runtime to access CDAP services.
-   * It verifies the request and forwards the call to the internal CDAP service.
+   * Handles GET and DELETE calls from program runtime to access allowlisted CDAP services.
    */
   @Path("/services/{service}/**")
   @GET
@@ -155,12 +248,12 @@ public class RuntimeServiceRoutingHandler extends AbstractServiceRoutingHandler 
       @PathParam("service") String service) throws Exception {
     PreparedRoute prepared = prepareRoute(request, namespace, app, version,
         programType, program, run, service, false);
-    routeService(prepared.forwardRequest, responder, service, prepared.servicePath);
+    HttpRequest outboundRequest = buildOutboundRequest(prepared);
+    routeService(outboundRequest, responder, service, prepared.servicePath);
   }
 
   /**
-   * Handles PUT and POST calls from program runtime to access CDAP services.
-   * It verifies the request and forwards the call to internal CDAP services.
+   * Handles PUT and POST calls from program runtime to access allowlisted CDAP services.
    */
   @Path("/services/{service}/**")
   @PUT
@@ -174,26 +267,134 @@ public class RuntimeServiceRoutingHandler extends AbstractServiceRoutingHandler 
     PreparedRoute prepared = prepareRoute(request, namespace, app, version,
         programType, program, run, service, true);
     if (prepared.match != null && prepared.match.requiresBodyCheck()) {
-      return new BufferingBodyConsumer(prepared.forwardRequest, service, prepared.servicePath,
-          prepared.tokenRunId, prepared.match);
+      return new BufferingBodyConsumer(prepared, service);
     }
-    return routeServiceWithBody(prepared.forwardRequest, responder, service, prepared.servicePath);
+    HttpRequest outboundRequest = buildOutboundRequest(prepared);
+    return routeServiceWithBody(outboundRequest, responder, service, prepared.servicePath);
   }
 
+  @Override
+  protected boolean isRequestPreValidated(HttpRequest request) {
+    return request instanceof ExchangedHttpRequest;
+  }
+
+  @Override
+  protected void validateTargetService(HttpRequest request, String service)
+      throws AccessException, BadRequestException {
+    validateTargetService(request, service, null, null);
+  }
+
+  /**
+   * Validates that {@code service} is permitted as a runtime routing destination, enforcing the
+   * immutable forbidden-service and non-system user-service floors before inspecting bundled or
+   * dynamically loaded extra rules. When rejecting a {@code RUNTIME}-token call, records an
+   * {@link RuntimeValidationFailure#API_NOT_ALLOWED} metric before throwing.
+   */
+  private void validateTargetService(HttpRequest request, String service,
+      @Nullable ProgramRunId runtimeTokenRunId, @Nullable String canonicalServicePath)
+      throws AccessException, BadRequestException {
+    if (service == null || service.isEmpty()) {
+      throw new BadRequestException("Target service must not be empty");
+    }
+    if (!isSafeServiceName(service)) {
+      throw new UnauthorizedException(String.format(
+          "Runtime routing request with unsafe service name '%s' is not permitted", service));
+    }
+    // Immutable forbidden-service floor: never permit critical control-plane infrastructure
+    // (unless explicitly matched by a bundled rule such as log.saver publish) or non-system user
+    // program services regardless of extra allowlist rules or report-only mode.
+    if ((RuntimeCallbackAllowlist.isForbiddenService(service)
+            && !allowlist.hasBundledService(service))
+        || (ServiceDiscoverable.isUserService(service) && !isSystemAppService(service))) {
+      reportDisallowedServiceFailure(runtimeTokenRunId, service, request, canonicalServicePath);
+      throw new UnauthorizedException(String.format(
+          "Runtime routing request to forbidden service '%s' is not permitted", service));
+    }
+    if (ALLOWED_SERVICES.contains(service) || isSystemAppService(service)) {
+      return;
+    }
+    RuntimeCallbackAllowlist.ServiceStatus status = allowlist.checkService(service);
+    if (status == RuntimeCallbackAllowlist.ServiceStatus.ALLOWED) {
+      return;
+    }
+    if (status == RuntimeCallbackAllowlist.ServiceStatus.UNAVAILABLE) {
+      if (runtimeTokenRunId != null) {
+        if (validationReporter.isValidationEnabled()) {
+          throw new ServiceUnavailableException(Constants.Service.RUNTIME,
+              "Runtime callback allowlist extra rules have not been loaded yet");
+        }
+        SAMPLED_LOG.debug("Extra runtime callback allowlist rules not yet loaded; allowing target "
+            + "service '{}' in report-only mode", service);
+        return;
+      }
+      throw new UnauthorizedException(String.format(
+          "Runtime routing request to disallowed service '%s' is not permitted", service));
+    }
+    reportDisallowedServiceFailure(runtimeTokenRunId, service, request, canonicalServicePath);
+    throw new UnauthorizedException(String.format(
+        "Runtime routing request to disallowed service '%s' is not permitted", service));
+  }
+
+  /**
+   * Emits an {@link RuntimeValidationFailure#API_NOT_ALLOWED} validation failure event when a
+   * {@code RUNTIME}-token request is rejected at target-service validation.
+   */
+  private void reportDisallowedServiceFailure(@Nullable ProgramRunId runtimeTokenRunId,
+      String service, HttpRequest request, @Nullable String canonicalServicePath) {
+    if (runtimeTokenRunId != null) {
+      validationReporter.reportFailure(
+          RuntimeValidationFailure.API_NOT_ALLOWED,
+          runtimeTokenRunId,
+          service,
+          request.method().name(),
+          RuntimeCallbackAllowlist.extractLogPath(canonicalServicePath));
+    }
+  }
+
+  @Override
+  protected Map<String, String> buildOutboundIdentityHeaders(HttpRequest request, String service)
+      throws AccessException {
+    if (request instanceof ExchangedHttpRequest) {
+      return ((ExchangedHttpRequest) request).getIdentityHeaders();
+    }
+    if (!internalAuthEnabled) {
+      return Collections.emptyMap();
+    }
+    throw new UnauthorizedException(String.format(
+        "Missing prepared outbound identity headers for runtime routing to '%s'", service));
+  }
+
+  /**
+   * Validates the inbound runtime request, enforces target service and callback allowlist checks,
+   * and captures the routing state needed to mint short-lived outbound {@code RUNTIME} credentials
+   * right before opening the downstream connection.
+   */
   private PreparedRoute prepareRoute(HttpRequest request, String namespace, String app,
       String version, String programType, String program, String run, String service,
       boolean hasBody) throws BadRequestException, AccessException, GoneException {
-    ValidatedRuntimeRequest validated = validateRequest(request, namespace, app, version,
-        programType, program, run);
+    rejectDuplicateIdentityHeaders(request);
+    ApplicationId appId = new NamespaceId(namespace).app(app, version);
+    ProgramRunId urlRunId = new ProgramRunId(appId,
+        ProgramType.valueOfCategoryName(programType, BadRequestException::new),
+        program, run);
+    ValidatedRuntimeRequest validated = requestValidator.validate(urlRunId, request);
     String prefix = getPrefix(namespace, app, version, programType, program, run, service);
-    String servicePath = extractServicePath(request.uri(), prefix);
+    if (request.uri() == null || !request.uri().startsWith(prefix + "/")) {
+      throw new BadRequestException("Invalid service routing path");
+    }
+    String canonicalServicePath = extractCanonicalServicePath(request.uri(), prefix);
+    ProgramRunId runtimeTokenRunId = validated.isRuntimeToken() ? validated.getTokenRunId() : null;
+    validateTargetService(request, service, runtimeTokenRunId, canonicalServicePath);
+
     if (!validated.isRuntimeToken()) {
-      return new PreparedRoute(request, servicePath, null, null);
+      ProgramRunId targetRunId = internalAuthEnabled ? urlRunId : null;
+      return new PreparedRoute(request, canonicalServicePath, targetRunId, null, false);
     }
 
     ProgramRunId tokenRunId = validated.getTokenRunId();
     RuntimeCallbackAllowlist.MatchResult match = allowlist.match(
-        servicePath, service, request.method().name(), tokenRunId, validated.getRuntimeScopes());
+        canonicalServicePath, service, request.method().name(), tokenRunId,
+        validated.getRuntimeScopes());
     if (match.isAllowlistUnavailable()) {
       if (validationReporter.isValidationEnabled()) {
         throw new ServiceUnavailableException(Constants.Service.RUNTIME,
@@ -214,8 +415,8 @@ public class RuntimeServiceRoutingHandler extends AbstractServiceRoutingHandler 
       validationReporter.reportAdmission(
           match.getAdmission(), tokenRunId, service, request.method().name(), match.getLogPath());
     }
-    HttpRequest forwardRequest = buildExchangedRequest(request);
-    return new PreparedRoute(forwardRequest, servicePath, tokenRunId, match);
+    return new PreparedRoute(request, canonicalServicePath, tokenRunId, match,
+        validated.getRuntimeScopes() != null);
   }
 
   private static String denialMessage(RuntimeValidationFailure failure) {
@@ -232,26 +433,17 @@ public class RuntimeServiceRoutingHandler extends AbstractServiceRoutingHandler 
   }
 
   /**
-   * Validates the request.
-   *
-   * @throws GoneException if the run already finished
+   * Builds the outbound {@link HttpRequest} for {@code prepared}. When internal auth is enabled,
+   * constructs a sanitized {@link ExchangedHttpRequest} carrying only {@code Content-Type},
+   * {@code If-Modified-Since}, a freshly minted 60-second run-bound {@code RUNTIME} token (with
+   * an {@code oauth:<provider>/<credential>} claim only when {@code prepared.match} is an allowed
+   * OAuth rule), and {@code CDAP-UserId: runtime}.
    */
-  private ValidatedRuntimeRequest validateRequest(HttpRequest request, String namespace,
-      String app, String version, String programType, String program,
-      String run) throws BadRequestException, AccessException, GoneException {
-    ApplicationId appId = new NamespaceId(namespace).app(app, version);
-    ProgramRunId programRunId = new ProgramRunId(appId,
-        ProgramType.valueOfCategoryName(programType, BadRequestException::new),
-        program, run);
-    return requestValidator.validate(programRunId, request);
-  }
-
-  /**
-   * Builds a fresh downstream request for a {@code RUNTIME}-token caller containing only
-   * {@code Content-Type}, {@code If-Modified-Since}, system-minted internal authentication headers,
-   * and {@code CDAP-UserId: runtime}.
-   */
-  private HttpRequest buildExchangedRequest(HttpRequest request) {
+  private HttpRequest buildOutboundRequest(PreparedRoute prepared) {
+    if (!internalAuthEnabled || prepared.targetRunId == null) {
+      return prepared.originalRequest;
+    }
+    HttpRequest request = prepared.originalRequest;
     HttpHeaders headers = new DefaultHttpHeaders();
     String contentType = request.headers().get(HttpHeaderNames.CONTENT_TYPE);
     if (contentType != null) {
@@ -261,16 +453,25 @@ public class RuntimeServiceRoutingHandler extends AbstractServiceRoutingHandler 
     if (ifModifiedSince != null) {
       headers.set(HttpHeaderNames.IF_MODIFIED_SINCE, ifModifiedSince);
     }
+    String oauthProvider = (prepared.runtimeScopesPresent && prepared.match != null)
+        ? prepared.match.getOAuthProvider() : null;
+    String oauthCredential = (prepared.runtimeScopesPresent && prepared.match != null)
+        ? prepared.match.getOAuthCredential() : null;
+    Map<String, String> identityHeaders = new LinkedHashMap<>(2);
     AuthorizationUtil.callAsSystem(() -> {
-      internalAuthenticator.applyInternalAuthenticationHeaders(headers::set);
+      tokenExchanger.applyRuntimeAuthenticationHeaders(
+          prepared.targetRunId, oauthProvider, oauthCredential, (name, value) -> {
+            headers.set(name, value);
+            identityHeaders.put(name, value);
+          });
       return null;
     });
-    // Set USER_ID to the runtime identity so downstream services authorize the forwarded call
-    // as runtime.
     headers.set(Constants.Security.Headers.USER_ID,
         Constants.Security.Authentication.RUNTIME_IDENTITY);
-    return new DefaultHttpRequest(request.protocolVersion(), request.method(), request.uri(),
-        headers);
+    identityHeaders.put(Constants.Security.Headers.USER_ID,
+        Constants.Security.Authentication.RUNTIME_IDENTITY);
+    return new ExchangedHttpRequest(
+        request, headers, Collections.unmodifiableMap(identityHeaders));
   }
 
   private static String getPrefix(String namespace, String app, String version,
@@ -281,47 +482,70 @@ public class RuntimeServiceRoutingHandler extends AbstractServiceRoutingHandler 
         programType, program, run, service);
   }
 
-  private static String extractServicePath(String rawUri, String prefix)
-      throws BadRequestException {
-    if (rawUri == null || !rawUri.startsWith(prefix + "/")) {
-      throw new BadRequestException("Invalid service routing path");
+  /**
+   * Functional interface for minting outbound run-bound authentication headers.
+   */
+  @FunctionalInterface
+  private interface RuntimeTokenExchanger {
+
+    void applyRuntimeAuthenticationHeaders(ProgramRunId runId,
+        @Nullable String oauthProvider, @Nullable String oauthCredential,
+        BiConsumer<String, String> headerSetter);
+  }
+
+  /**
+   * Sanitized outbound {@link HttpRequest} produced exclusively by
+   * {@link #buildOutboundRequest(PreparedRoute)}, carrying the pre-validated and freshly minted
+   * outbound identity headers without using a {@link ThreadLocal}.
+   */
+  private static final class ExchangedHttpRequest extends DefaultHttpRequest {
+
+    private final Map<String, String> identityHeaders;
+
+    private ExchangedHttpRequest(HttpRequest original, HttpHeaders sanitizedHeaders,
+        Map<String, String> identityHeaders) {
+      super(original.protocolVersion(), original.method(), original.uri(), sanitizedHeaders);
+      this.identityHeaders = identityHeaders;
     }
-    return rawUri.substring(prefix.length());
+
+    Map<String, String> getIdentityHeaders() {
+      return identityHeaders;
+    }
   }
 
   private static final class PreparedRoute {
 
-    private final HttpRequest forwardRequest;
+    private final HttpRequest originalRequest;
     private final String servicePath;
     @Nullable
-    private final ProgramRunId tokenRunId;
+    private final ProgramRunId targetRunId;
     @Nullable
     private final RuntimeCallbackAllowlist.MatchResult match;
+    private final boolean runtimeScopesPresent;
 
-    private PreparedRoute(HttpRequest forwardRequest, String servicePath,
-        @Nullable ProgramRunId tokenRunId,
-        @Nullable RuntimeCallbackAllowlist.MatchResult match) {
-      this.forwardRequest = forwardRequest;
+    private PreparedRoute(HttpRequest originalRequest, String servicePath,
+        @Nullable ProgramRunId targetRunId,
+        @Nullable RuntimeCallbackAllowlist.MatchResult match,
+        boolean runtimeScopesPresent) {
+      this.originalRequest = originalRequest;
       this.servicePath = servicePath;
-      this.tokenRunId = tokenRunId;
+      this.targetRunId = targetRunId;
       this.match = match;
+      this.runtimeScopesPresent = runtimeScopesPresent;
     }
   }
 
   /**
-   * Buffers a bounded request body so allowlist body rules can be verified before opening the
-   * downstream service call and replaying the buffered bytes. In report-only mode, if a body
-   * exceeds {@code maxBufferedBodyBytes}, switches to streaming pass-through so Netty buffer
-   * memory stays bounded while the full request is still forwarded (downstream
-   * {@code HttpURLConnection} buffering remains as in {@link AbstractServiceRoutingHandler}).
+   * Buffers a bounded request body so allowlist body rules can be verified before minting the
+   * short-lived outbound {@code RUNTIME} token, opening the downstream service call, and replaying
+   * the buffered bytes. In report-only mode, if a body exceeds {@code maxBufferedBodyBytes},
+   * switches to streaming pass-through so Netty buffer memory stays bounded while the full request
+   * is still forwarded.
    */
   private final class BufferingBodyConsumer extends BodyConsumer {
 
-    private final HttpRequest forwardRequest;
+    private final PreparedRoute prepared;
     private final String service;
-    private final String servicePath;
-    private final ProgramRunId tokenRunId;
-    private final RuntimeCallbackAllowlist.MatchResult match;
     private final CompositeByteBuf buffer;
     @Nullable
     private BodyConsumer streamingDownstream;
@@ -331,13 +555,9 @@ public class RuntimeServiceRoutingHandler extends AbstractServiceRoutingHandler 
     private String errorMessage;
     private boolean released;
 
-    private BufferingBodyConsumer(HttpRequest forwardRequest, String service, String servicePath,
-        ProgramRunId tokenRunId, RuntimeCallbackAllowlist.MatchResult match) {
-      this.forwardRequest = forwardRequest;
+    private BufferingBodyConsumer(PreparedRoute prepared, String service) {
+      this.prepared = prepared;
       this.service = service;
-      this.servicePath = servicePath;
-      this.tokenRunId = tokenRunId;
-      this.match = match;
       this.buffer = Unpooled.compositeBuffer();
     }
 
@@ -362,7 +582,8 @@ public class RuntimeServiceRoutingHandler extends AbstractServiceRoutingHandler 
       if (readable > maxBufferedBodyBytes - buffer.readableBytes()) {
         boolean enforce = validationReporter.reportFailure(
             RuntimeValidationFailure.API_NOT_ALLOWED,
-            tokenRunId, service, forwardRequest.method().name(), match.getLogPath());
+            prepared.targetRunId, service, prepared.originalRequest.method().name(),
+            prepared.match.getLogPath());
         if (enforce) {
           releaseBuffer();
           recordError(HttpResponseStatus.FORBIDDEN,
@@ -405,17 +626,18 @@ public class RuntimeServiceRoutingHandler extends AbstractServiceRoutingHandler 
         streamingDownstream = null;
         downstream.handleError(cause);
       }
-      LOG.warn("Exception raised while buffering callback request for service '{}'",
+      SAMPLED_LOG.warn("Exception raised while buffering callback request for service '{}'",
           service, cause);
     }
 
     private void finishBuffered(HttpResponder responder) {
       byte[] bodyBytes = new byte[buffer.readableBytes()];
       buffer.getBytes(buffer.readerIndex(), bodyBytes);
-      if (!allowlist.checkBody(match, tokenRunId, bodyBytes)) {
+      if (!allowlist.checkBody(prepared.match, prepared.targetRunId, bodyBytes)) {
         boolean enforce = validationReporter.reportFailure(
             RuntimeValidationFailure.API_NOT_ALLOWED,
-            tokenRunId, service, forwardRequest.method().name(), match.getLogPath());
+            prepared.targetRunId, service, prepared.originalRequest.method().name(),
+            prepared.match.getLogPath());
         if (enforce) {
           recordError(HttpResponseStatus.FORBIDDEN, "Callback API request body is not allowed");
           return;
@@ -450,8 +672,9 @@ public class RuntimeServiceRoutingHandler extends AbstractServiceRoutingHandler 
     @Nullable
     private BodyConsumer openDownstream(HttpResponder responder) {
       try {
+        HttpRequest outboundRequest = buildOutboundRequest(prepared);
         return RuntimeServiceRoutingHandler.this.routeServiceWithBody(
-            forwardRequest, responder, service, servicePath);
+            outboundRequest, responder, service, prepared.servicePath);
       } catch (Exception e) {
         recordDownstreamError(null, e, "Failed to open downstream request to service '{}'");
         return null;
@@ -483,7 +706,7 @@ public class RuntimeServiceRoutingHandler extends AbstractServiceRoutingHandler 
             HttpResponseStatus.valueOf(((HttpErrorStatusProvider) e).getStatusCode()),
             e.getMessage());
       } else {
-        LOG.warn(warnFormat, service, e);
+        SAMPLED_LOG.warn(warnFormat, service, e);
         recordError(HttpResponseStatus.INTERNAL_SERVER_ERROR,
             "Failed to forward callback request");
       }

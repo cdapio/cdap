@@ -27,7 +27,7 @@ import io.cdap.cdap.app.runtime.spark.SparkRuntimeContextProvider;
 import io.cdap.cdap.app.runtime.spark.distributed.SparkTwillRunnable;
 import io.cdap.cdap.common.app.RunIds;
 import io.cdap.cdap.common.conf.CConfiguration;
-import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
+import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.guice.NoOpAuditLogModule;
 import io.cdap.cdap.common.test.MockTwillContext;
 import io.cdap.cdap.internal.app.runtime.BasicArguments;
@@ -154,8 +154,7 @@ public class ProgramTwillRunnableModuleTest {
     }.createModule(CConfiguration.create(), new Configuration(),
                    createProgramOptions(programRunId), programRunId);
 
-    Injector injector = Guice.createInjector(module, new NoOpAuditLogModule(),
-        new UserCredentialAeadEncryptionModule());
+    Injector injector = Guice.createInjector(module, new NoOpAuditLogModule());
     injector.getInstance(SparkProgramRunner.class);
     injector.getInstance(ProgramStateWriter.class);
 
@@ -165,6 +164,23 @@ public class ProgramTwillRunnableModuleTest {
                                                                           createProgramOptions(programRunId));
     contextInjector.getInstance(PluginFinder.class);
     contextInjector.getInstance(ProgramStateWriter.class);
+  }
+
+  @Test
+  public void testWorkflowWithInternalAuthEnabled() {
+    CConfiguration cConf = CConfiguration.create();
+    cConf.setBoolean(Constants.Security.ENABLED, true);
+    cConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
+    if (clusterMode == ClusterMode.ISOLATED) {
+      cConf.set(Constants.Security.Authentication.RUNTIME_TOKEN, "test-run-bound-token");
+    }
+    ProgramRunId programRunId = NamespaceId.DEFAULT.app("test").workflow("workflow")
+        .run(RunIds.generate());
+    Module module = new WorkflowTwillRunnable("workflow").createModule(cConf, new Configuration(),
+        createProgramOptions(programRunId), programRunId);
+    Injector injector = Guice.createInjector(module);
+    injector.getInstance(WorkflowProgramRunner.class);
+    injector.getInstance(ProgramStateWriter.class);
   }
 
   private ProgramOptions createProgramOptions(ProgramRunId programRunId) {

@@ -38,6 +38,7 @@ import io.cdap.cdap.common.id.Id;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.internal.remote.RunnableTaskModule;
 import io.cdap.cdap.common.io.Locations;
+import io.cdap.cdap.common.security.auth.WorkerRoleTokenSupplier;
 import io.cdap.cdap.internal.app.runtime.artifact.ArtifactDescriptor;
 import io.cdap.cdap.internal.app.runtime.artifact.ArtifactManagerFactory;
 import io.cdap.cdap.internal.app.runtime.artifact.ArtifactRepository;
@@ -48,12 +49,12 @@ import io.cdap.cdap.messaging.guice.MessagingServiceModule;
 import io.cdap.cdap.metadata.PreferencesFetcher;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
-import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.guice.SecureStoreClientModule;
 import io.cdap.cdap.security.impersonation.EntityImpersonator;
 import io.cdap.cdap.security.impersonation.Impersonator;
 import java.io.File;
 import java.io.IOException;
+import javax.annotation.Nullable;
 import org.apache.twill.discovery.DiscoveryService;
 import org.apache.twill.discovery.DiscoveryServiceClient;
 import org.slf4j.Logger;
@@ -72,15 +73,19 @@ public class SystemAppTask implements RunnableTask {
   private final DiscoveryService discoveryService;
   private final DiscoveryServiceClient discoveryServiceClient;
   private final MetricsCollectionService metricsCollectionService;
+  @Nullable
+  private final WorkerRoleTokenSupplier workerRoleTokenSupplier;
 
   @Inject
   SystemAppTask(CConfiguration cConf, DiscoveryService discoveryService,
       DiscoveryServiceClient discoveryServiceClient,
-      MetricsCollectionService metricsCollectionService) {
+      MetricsCollectionService metricsCollectionService,
+      WorkerRoleTokenSupplier workerRoleTokenSupplier) {
     this.cConf = cConf;
     this.discoveryService = discoveryService;
     this.discoveryServiceClient = discoveryServiceClient;
     this.metricsCollectionService = metricsCollectionService;
+    this.workerRoleTokenSupplier = workerRoleTokenSupplier;
   }
 
   @Override
@@ -93,7 +98,7 @@ public class SystemAppTask implements RunnableTask {
     LOG.debug("Received system app task for artifact {}", systemAppArtifactId);
 
     Injector injector = createInjector(cConf, discoveryService,
-        discoveryServiceClient, metricsCollectionService);
+        discoveryServiceClient, metricsCollectionService, workerRoleTokenSupplier);
 
     ArtifactRepository artifactRepository = injector.getInstance(
         ArtifactRepository.class);
@@ -172,12 +177,24 @@ public class SystemAppTask implements RunnableTask {
       DiscoveryService discoveryService,
       DiscoveryServiceClient discoveryServiceClient,
       MetricsCollectionService metricsCollectionService) {
+    return createInjector(cConf, discoveryService, discoveryServiceClient,
+        metricsCollectionService, null);
+  }
+
+  /**
+   * Creates a worker-scoped Guice injector for executing a system app task without mounting master
+   * signing keys or installing {@code getMasterModule()}.
+   */
+  private static Injector createInjector(CConfiguration cConf,
+      DiscoveryService discoveryService,
+      DiscoveryServiceClient discoveryServiceClient,
+      MetricsCollectionService metricsCollectionService,
+      @Nullable WorkerRoleTokenSupplier workerRoleTokenSupplier) {
     return Guice.createInjector(new IOModule(),
-        CoreSecurityRuntimeModule.getDistributedModule(cConf),
         new ConfigModule(cConf), RemoteAuthenticatorModules.getDefaultModule(),
         new MessagingServiceModule(cConf), new LocalLocationModule(),
         new SecureStoreClientModule(),
-        new AuthenticationContextModules().getMasterModule(),
+        new AuthenticationContextModules().getMasterWorkerModule(workerRoleTokenSupplier),
         new SystemAppModule(),
         new RunnableTaskModule(discoveryService, discoveryServiceClient,
             metricsCollectionService));

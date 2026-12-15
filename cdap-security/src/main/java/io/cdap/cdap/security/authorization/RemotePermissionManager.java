@@ -19,7 +19,9 @@ package io.cdap.cdap.security.authorization;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.inject.Inject;
+import com.google.inject.name.Named;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.internal.remote.RemoteOpsClient;
 import io.cdap.cdap.internal.guava.reflect.TypeToken;
@@ -55,8 +57,10 @@ public class RemotePermissionManager extends RemoteOpsClient implements Permissi
   }.getType();
 
   @Inject
-  RemotePermissionManager(RemoteClientFactory remoteClientFactory) {
-    super(remoteClientFactory, Constants.Service.APP_FABRIC_HTTP);
+  RemotePermissionManager(RemoteClientFactory remoteClientFactory,
+      @Named(Constants.Security.Authentication.SYSTEM_INTERNAL_AUTHENTICATOR)
+      InternalAuthenticator systemAuthenticator) {
+    super(remoteClientFactory, Constants.Service.APP_FABRIC_HTTP, systemAuthenticator);
   }
 
   @Override

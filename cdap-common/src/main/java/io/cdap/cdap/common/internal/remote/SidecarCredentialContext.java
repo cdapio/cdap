@@ -22,6 +22,7 @@ import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import java.io.IOException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import javax.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -50,9 +51,14 @@ final class SidecarCredentialContext implements NamespaceCredentialContext {
    */
   @Override
   public void initialize(NamespaceId namespace) throws IOException {
+    initialize(namespace, null);
+  }
+
+  @Override
+  public void initialize(NamespaceId namespace, @Nullable String taskId) throws IOException {
     hasUserCredential = false;
     GcpMetadataTaskContextUtil.clearGcpMetadataTaskContext(cConf);
-    GcpMetadataTaskContextUtil.setGcpMetadataTaskContext(namespace, cConf);
+    GcpMetadataTaskContextUtil.setGcpMetadataTaskContext(namespace, cConf, taskId);
     hasUserCredential = SecurityRequestContext.getUserCredential() != null;
   }
 
@@ -63,6 +69,12 @@ final class SidecarCredentialContext implements NamespaceCredentialContext {
    */
   @Override
   public synchronized void refresh(NamespaceId namespace) throws IOException {
+    refresh(namespace, null);
+  }
+
+  @Override
+  public synchronized void refresh(NamespaceId namespace, @Nullable String taskId)
+      throws IOException {
     if (SecurityRequestContext.getUserCredential() == null) {
       if (hasUserCredential) {
         throw new IllegalStateException(String.format(
@@ -71,7 +83,7 @@ final class SidecarCredentialContext implements NamespaceCredentialContext {
       }
       return;
     }
-    GcpMetadataTaskContextUtil.setGcpMetadataTaskContext(namespace, cConf);
+    GcpMetadataTaskContextUtil.setGcpMetadataTaskContext(namespace, cConf, taskId);
     hasUserCredential = true;
   }
 

@@ -48,6 +48,7 @@ import org.slf4j.LoggerFactory;
 public class DefaultPreviewRequestQueue implements PreviewRequestQueue {
 
   private static final Logger LOG = LoggerFactory.getLogger(DefaultPreviewRequestQueue.class);
+  static final long DEFAULT_WAITING_QUEUE_TIMEOUT_SECONDS = 60L;
   private final PreviewStore previewStore;
   private final BlockingDeque<PreviewRequest> requestQueue;
   private final int capacity;
@@ -59,7 +60,8 @@ public class DefaultPreviewRequestQueue implements PreviewRequestQueue {
       PreviewStore previewStore) {
     this.previewStore = previewStore;
     this.capacity = cConf.getInt(Constants.Preview.WAITING_QUEUE_CAPACITY, 50);
-    this.waitTimeOut = cConf.getLong(Constants.Preview.WAITING_QUEUE_TIMEOUT_SECONDS, 60);
+    this.waitTimeOut = cConf.getLong(Constants.Preview.WAITING_QUEUE_TIMEOUT_SECONDS,
+        DEFAULT_WAITING_QUEUE_TIMEOUT_SECONDS);
     this.retryStrategy = RetryStrategies.fromConfiguration(cConf, "system.preview.store.update.");
     this.requestQueue = previewStore.getAllInWaitingState().stream()
         .filter(r -> isValid(r, waitTimeOut))

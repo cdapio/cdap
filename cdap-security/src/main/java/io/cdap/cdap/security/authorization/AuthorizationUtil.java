@@ -22,6 +22,7 @@ import com.google.common.collect.Iterables;
 import io.cdap.cdap.api.metrics.MetricsContext;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.http.DefaultInternalSystemContextRunner;
 import io.cdap.cdap.common.service.Retries;
 import io.cdap.cdap.proto.id.ApplicationId;
 import io.cdap.cdap.proto.id.EntityId;
@@ -55,6 +56,9 @@ import org.slf4j.LoggerFactory;
 public final class AuthorizationUtil {
 
   private static final Logger LOG = LoggerFactory.getLogger(AuthorizationUtil.class);
+  private static final DefaultInternalSystemContextRunner SYSTEM_CONTEXT_RUNNER =
+      new DefaultInternalSystemContextRunner();
+  private static final ThreadLocal<String> AUTHORIZING_USER = new InheritableThreadLocal<>();
 
   private AuthorizationUtil() {
   }
@@ -101,41 +105,50 @@ public final class AuthorizationUtil {
 
   /**
    * Helper function, to run the callable as the principal provided and reset back when the call is
-   * done.
+   * done. When the current thread already carries a verified credential for {@code userName}, runs
+   * {@code callable} directly without entering impersonation mode.
    */
   public static <T> T authorizeAs(String userName, Callable<T> callable) throws Exception {
     String oldUserName = SecurityRequestContext.getUserId();
+    Credential oldCredential = SecurityRequestContext.getUserCredential();
+    if (userName != null && userName.equals(oldUserName) && oldCredential != null) {
+      return callable.call();
+    }
+    String oldAuthorizingUser = AUTHORIZING_USER.get();
     SecurityRequestContext.setUserId(userName);
+    SecurityRequestContext.setUserCredential(null);
+    AUTHORIZING_USER.set(userName);
     try {
       return callable.call();
     } finally {
       SecurityRequestContext.setUserId(oldUserName);
+      SecurityRequestContext.setUserCredential(oldCredential);
+      if (oldAuthorizingUser != null) {
+        AUTHORIZING_USER.set(oldAuthorizingUser);
+      } else {
+        AUTHORIZING_USER.remove();
+      }
     }
   }
 
   /**
-   * Runs {@code callable} with request user details (user ID, IP, and credential) cleared so
-   * downstream calls use the system identity, then restores the previous user details.
+   * Returns {@code true} if the current thread is actively executing inside
+   * {@link #authorizeAs(String, Callable)} for {@code userName}.
+   *
+   * @param userName candidate impersonated username
+   * @return {@code true} when {@code userName} matches the active {@code authorizeAs} target
+   */
+  public static boolean isAuthorizingAs(@Nullable String userName) {
+    return userName != null && userName.equals(AUTHORIZING_USER.get());
+  }
+
+  /**
+   * Runs {@code callable} with request caller contexts ({@code VerifiedCallerContext} and
+   * {@code SecurityRequestContext} user ID, IP, and credential) cleared so downstream calls use
+   * the system identity, then restores both previous contexts in {@code finally}.
    */
   public static <V, T extends Throwable> V callAsSystem(Retries.Callable<V, T> callable) throws T {
-    String oldUserId = SecurityRequestContext.getUserId();
-    String oldUserIp = SecurityRequestContext.getUserIp();
-    Credential oldUserCredential = SecurityRequestContext.getUserCredential();
-    SecurityRequestContext.resetUserDetails();
-    try {
-      return callable.call();
-    } finally {
-      SecurityRequestContext.resetUserDetails();
-      if (oldUserId != null) {
-        SecurityRequestContext.setUserId(oldUserId);
-      }
-      if (oldUserIp != null) {
-        SecurityRequestContext.setUserIp(oldUserIp);
-      }
-      if (oldUserCredential != null) {
-        SecurityRequestContext.setUserCredential(oldUserCredential);
-      }
-    }
+    return SYSTEM_CONTEXT_RUNNER.runAsSystem(callable::call);
   }
 
   /**

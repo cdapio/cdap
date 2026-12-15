@@ -182,7 +182,7 @@ public class RuntimeProgramStatusValidatorTest {
     RuntimeRequestValidator requestValidator = new RuntimeRequestValidator() {
       @Override
       public ValidatedRuntimeRequest validate(ProgramRunId programRunId, HttpRequest request) {
-        return ValidatedRuntimeRequest.legacy(new ProgramRunInfo(Long.MAX_VALUE));
+        return ValidatedRuntimeRequest.system(new ProgramRunInfo(Long.MAX_VALUE));
       }
 
       @Override
@@ -1448,7 +1448,7 @@ public class RuntimeProgramStatusValidatorTest {
     ProgramId programId = new NamespaceId("ns1").app("app1", "1.0").spark("sp1");
     ProgramRunId runId = programId.run(RunIds.generate());
     RuntimeRequestValidator lambda =
-        (id, req) -> ValidatedRuntimeRequest.legacy(new ProgramRunInfo(Long.MAX_VALUE));
+        (id, req) -> ValidatedRuntimeRequest.system(new ProgramRunInfo(Long.MAX_VALUE));
     Assert.assertEquals(Optional.empty(), lambda.getTopLevelRun(runId));
   }
 }

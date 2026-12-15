@@ -21,12 +21,15 @@ import io.cdap.cdap.api.macro.InvalidMacroException;
 import io.cdap.cdap.api.macro.MacroEvaluator;
 import io.cdap.cdap.api.macro.MacroParserOptions;
 import io.cdap.cdap.api.security.AccessException;
+import io.cdap.cdap.api.security.store.SecureStore;
+import io.cdap.cdap.api.security.store.SecureStoreManager;
 import io.cdap.cdap.api.service.SystemNamespaceAdmin;
 import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
 import io.cdap.cdap.security.spi.authorization.ContextAccessEnforcer;
 import io.cdap.cdap.spi.data.transaction.TransactionRunner;
 import java.io.IOException;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * A System HttpServiceContext that exposes capabilities beyond those available to service contexts
@@ -116,5 +119,42 @@ public interface SystemHttpServiceContext extends HttpServiceContext, Transactio
    */
   default Map<String, String> getConfiguration(String prefix) {
     throw new UnsupportedOperationException("Not implemented");
+  }
+
+  /**
+   * Returns a {@link SecureStore} restricted to the {@code system} namespace that executes using
+   * the platform's system identity. System service handlers must explicitly authorize the invoking
+   * caller before reading system-owned secrets.
+   *
+   * @return a system-namespace {@link SecureStore}
+   * @throws IllegalStateException if called from a service outside the {@code system} namespace
+   */
+  default SecureStore getSystemSecureStore() {
+    throw new UnsupportedOperationException("Not implemented");
+  }
+
+  /**
+   * Returns a {@link SecureStoreManager} restricted to the {@code system} namespace that executes
+   * using the platform's system identity. System service handlers must explicitly authorize the
+   * invoking caller before mutating system-owned secrets or managing secret leases.
+   *
+   * @return a system-namespace {@link SecureStoreManager}
+   * @throws IllegalStateException if called from a service outside the {@code system} namespace
+   */
+  default SecureStoreManager getSystemSecureStoreManager() {
+    throw new UnsupportedOperationException("Not implemented");
+  }
+
+  /**
+   * Returns the cryptographically verified non-{@code system} namespace bound to the current
+   * worker-delegated external-user request, if any.
+   *
+   * <p>Returns {@link Optional#empty()} for direct callers, {@code SYSTEM} callers, remote
+   * program runtimes, non-system services, or when the bound namespace is blank or {@code system}.
+   *
+   * @return the verified delegated namespace for the current request, or empty
+   */
+  default Optional<String> getDelegatedNamespace() {
+    return Optional.empty();
   }
 }

@@ -51,6 +51,7 @@ import io.cdap.cdap.security.auth.AccessToken;
 import io.cdap.cdap.security.auth.AccessTokenCodec;
 import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.UserIdentity;
+import io.cdap.cdap.security.auth.verifier.VerifiedPrincipalResolverModule;
 import io.cdap.cdap.security.authorization.AccessControllerInstantiator;
 import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
 import io.cdap.cdap.security.authorization.InternalAccessEnforcer;
@@ -166,6 +167,7 @@ public class RuntimeCallbackAllowlistHttpHandlerTest {
         new ConfigStoreModule(),
         new CoreSecurityRuntimeModule().getInMemoryModules(),
         new UserCredentialAeadEncryptionModule(),
+        new VerifiedPrincipalResolverModule(),
         new AbstractModule() {
           @Override
           protected void configure() {
@@ -321,6 +323,23 @@ public class RuntimeCallbackAllowlistHttpHandlerTest {
     Assert.assertEquals(HttpResponseStatus.FORBIDDEN.code(),
         get(PUBLIC_PATH).getResponseCode());
 
+    // 5. Run-bound RUNTIME token even if principal name differs
+    Credential runBoundRuntimeCred = mintTokenCredential(
+        "runtime:ns1:app1:1.0:WORKFLOW:wf1:run1",
+        UserIdentity.IdentifierType.RUNTIME,
+        Credential.CredentialType.INTERNAL);
+    CALLER.set(new Principal(ADMIN_USER, Principal.PrincipalType.USER, runBoundRuntimeCred));
+    HttpResponse runBoundPut = put(PUBLIC_PATH, "[]");
+    Assert.assertEquals(HttpResponseStatus.FORBIDDEN.code(), runBoundPut.getResponseCode());
+    Assert.assertTrue("Expected runtime identity rejection, got: "
+        + runBoundPut.getResponseBodyAsString(),
+        runBoundPut.getResponseBodyAsString().contains("Runtime identity is not allowed"));
+    HttpResponse runBoundGet = get(PUBLIC_PATH);
+    Assert.assertEquals(HttpResponseStatus.FORBIDDEN.code(), runBoundGet.getResponseCode());
+    Assert.assertTrue("Expected runtime identity rejection, got: "
+        + runBoundGet.getResponseBodyAsString(),
+        runBoundGet.getResponseBodyAsString().contains("Runtime identity is not allowed"));
+
     // Stored rules remain untouched
     CALLER.set(externalPrincipal(ADMIN_USER));
     Assert.assertEquals(VALID_RULES, get(PUBLIC_PATH).getResponseBodyAsString());
@@ -366,11 +385,11 @@ public class RuntimeCallbackAllowlistHttpHandlerTest {
     Assert.assertEquals(HttpResponseStatus.OK.code(), put(PUBLIC_PATH, "[]").getResponseCode());
     Assert.assertEquals("[]", get(PUBLIC_PATH).getResponseBodyAsString());
 
-    // Non-runtime principal with null credential does not NPE and succeeds when authorized
+    // Non-runtime principal with null credential does not NPE and is rejected when internal auth
+    // requires a verified credential
     CALLER.set(new Principal(ADMIN_USER, Principal.PrincipalType.USER));
     HttpResponse nullCredGet = get(PUBLIC_PATH);
-    Assert.assertEquals(HttpResponseStatus.OK.code(), nullCredGet.getResponseCode());
-    Assert.assertEquals("[]", nullCredGet.getResponseBodyAsString());
+    Assert.assertEquals(HttpResponseStatus.FORBIDDEN.code(), nullCredGet.getResponseCode());
   }
 
   @Test
@@ -604,18 +623,26 @@ public class RuntimeCallbackAllowlistHttpHandlerTest {
     Assert.assertEquals("[]", get(INTERNAL_PATH).getResponseBodyAsString());
   }
 
-  private static Principal externalPrincipal(String name) {
-    return new Principal(name, Principal.PrincipalType.USER,
-        new Credential("external-token", Credential.CredentialType.EXTERNAL_BEARER));
+  private static Principal externalPrincipal(String name) throws IOException {
+    Credential externalCred = mintTokenCredential(
+        name, UserIdentity.IdentifierType.EXTERNAL, Credential.CredentialType.EXTERNAL);
+    return new Principal(name, Principal.PrincipalType.USER, externalCred);
   }
 
   private static Credential mintInternalCredential(String username) throws IOException {
+    return mintTokenCredential(
+        username, UserIdentity.IdentifierType.INTERNAL, Credential.CredentialType.INTERNAL);
+  }
+
+  private static Credential mintTokenCredential(String username,
+      UserIdentity.IdentifierType identifierType,
+      Credential.CredentialType credentialType) throws IOException {
     long now = System.currentTimeMillis();
     AccessToken token = tokenManager.signIdentifier(new UserIdentity(
-        username, UserIdentity.IdentifierType.INTERNAL, Collections.emptyList(),
+        username, identifierType, Collections.emptyList(),
         now, now + TimeUnit.MINUTES.toMillis(5)));
     String encoded = Base64.getEncoder().encodeToString(accessTokenCodec.encode(token));
-    return new Credential(encoded, Credential.CredentialType.INTERNAL);
+    return new Credential(encoded, credentialType);
   }
 
   private static HttpResponse get(String path) throws IOException {

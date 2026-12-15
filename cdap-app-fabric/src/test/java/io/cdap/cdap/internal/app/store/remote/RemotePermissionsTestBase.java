@@ -66,9 +66,9 @@ public abstract class RemotePermissionsTestBase {
   @ClassRule
   public static final TemporaryFolder TEMPORARY_FOLDER = new TemporaryFolder();
 
-  protected static final Principal ALICE = new Principal("alice", Principal.PrincipalType.USER);
-  protected static final Principal BOB = new Principal("bob", Principal.PrincipalType.USER);
-  protected static final Principal CAROL = new Principal("carol", Principal.PrincipalType.USER);
+  protected static Principal ALICE = new Principal("alice", Principal.PrincipalType.USER);
+  protected static Principal BOB = new Principal("bob", Principal.PrincipalType.USER);
+  protected static Principal CAROL = new Principal("carol", Principal.PrincipalType.USER);
   protected static final NamespaceId NS = new NamespaceId("ns");
   protected static final ApplicationId APP = NS.app("app");
   protected static final ProgramId PROGRAM = APP.program(ProgramType.SERVICE, "ser");
@@ -86,6 +86,12 @@ public abstract class RemotePermissionsTestBase {
     cConf.set(Constants.CFG_LOCAL_DATA_DIR, TEMPORARY_FOLDER.newFolder().getAbsolutePath());
     cConf.setInt(Constants.Security.Authorization.CACHE_TTL_SECS, CACHE_TIMEOUT);
     Injector injector = AppFabricTestHelper.getInjector(cConf);
+    ALICE = new Principal("alice", Principal.PrincipalType.USER, null,
+        AppFabricTestHelper.signExternalCredential(injector, "alice"));
+    BOB = new Principal("bob", Principal.PrincipalType.USER, null,
+        AppFabricTestHelper.signExternalCredential(injector, "bob"));
+    CAROL = new Principal("carol", Principal.PrincipalType.USER, null,
+        AppFabricTestHelper.signExternalCredential(injector, "carol"));
     discoveryService = injector.getInstance(DiscoveryServiceClient.class);
     appFabricServer = injector.getInstance(AppFabricServer.class);
     Services.startAndWait(appFabricServer);

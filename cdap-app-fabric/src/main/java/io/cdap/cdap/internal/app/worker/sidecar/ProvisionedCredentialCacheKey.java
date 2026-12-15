@@ -18,6 +18,7 @@ package io.cdap.cdap.internal.app.worker.sidecar;
 
 import io.cdap.cdap.proto.security.GcpMetadataTaskContext;
 import java.util.Objects;
+import javax.annotation.Nullable;
 
 /**
  * Defines the contents of key used for
@@ -26,12 +27,20 @@ import java.util.Objects;
 public final class ProvisionedCredentialCacheKey {
   private final GcpMetadataTaskContext gcpMetadataTaskContext;
   private final String scopes;
+  @Nullable
+  private final String credentialDigest;
   private transient Integer hashCode;
 
   public ProvisionedCredentialCacheKey(GcpMetadataTaskContext gcpMetadataTaskContext,
       String scopes) {
+    this(gcpMetadataTaskContext, scopes, null);
+  }
+
+  public ProvisionedCredentialCacheKey(GcpMetadataTaskContext gcpMetadataTaskContext,
+      String scopes, @Nullable String credentialDigest) {
     this.gcpMetadataTaskContext = gcpMetadataTaskContext;
     this.scopes = scopes;
+    this.credentialDigest = credentialDigest;
   }
 
   public GcpMetadataTaskContext getGcpMetadataTaskContext() {
@@ -42,10 +51,15 @@ public final class ProvisionedCredentialCacheKey {
     return scopes;
   }
 
+  @Nullable
+  public String getCredentialDigest() {
+    return credentialDigest;
+  }
+
   @Override
   public boolean equals(Object o) {
     if (!(o instanceof ProvisionedCredentialCacheKey)) {
-      return  false;
+      return false;
     }
     ProvisionedCredentialCacheKey that = (ProvisionedCredentialCacheKey) o;
 
@@ -57,13 +71,14 @@ public final class ProvisionedCredentialCacheKey {
       return false;
     }
 
-    // Key on (namespace, userId, scopes): rotating/null per-request user credentials for the same
-    // user still hit the warm cache, while a different user calls App Fabric so PROVISION_CREDENTIAL
-    // is enforced per user.
+    // Key on (namespace, userId, credentialDigest, scopes): rotated AEAD ciphertexts of the same
+    // bearer credential share the same digest and hit cache, while a different user or distinct
+    // bearer credential calls App Fabric so PROVISION_CREDENTIAL is enforced per credential.
     return Objects.equals(gcpMetadataTaskContext.getNamespace(),
         that.gcpMetadataTaskContext.getNamespace())
         && Objects.equals(gcpMetadataTaskContext.getUserId(),
         that.gcpMetadataTaskContext.getUserId())
+        && Objects.equals(credentialDigest, that.credentialDigest)
         && Objects.equals(scopes, that.scopes);
   }
 
@@ -75,7 +90,7 @@ public final class ProvisionedCredentialCacheKey {
         this.hashCode = hashCode = Objects.hash(scopes);
       } else {
         this.hashCode = hashCode = Objects.hash(gcpMetadataTaskContext.getNamespace(),
-            gcpMetadataTaskContext.getUserId(), scopes);
+            gcpMetadataTaskContext.getUserId(), credentialDigest, scopes);
       }
     }
     return hashCode;

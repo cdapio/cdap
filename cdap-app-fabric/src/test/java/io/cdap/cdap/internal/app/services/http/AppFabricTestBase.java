@@ -28,8 +28,10 @@ import com.google.gson.reflect.TypeToken;
 import com.google.inject.AbstractModule;
 import com.google.inject.Guice;
 import com.google.inject.Injector;
+import com.google.inject.Key;
 import com.google.inject.Module;
 import com.google.inject.Scopes;
+import com.google.inject.TypeLiteral;
 import com.google.inject.name.Names;
 import com.google.inject.util.Modules;
 import io.cdap.cdap.api.Config;
@@ -65,6 +67,7 @@ import io.cdap.cdap.common.internal.remote.DefaultInternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.io.CaseInsensitiveEnumTypeAdapterFactory;
 import io.cdap.cdap.common.io.Closeables;
+import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.io.InputSupplier;
 import io.cdap.cdap.common.io.Locations;
 import io.cdap.cdap.common.service.Retries;
@@ -77,6 +80,7 @@ import io.cdap.cdap.data2.datafabric.dataset.service.DatasetService;
 import io.cdap.cdap.data2.datafabric.dataset.service.executor.DatasetOpExecutorService;
 import io.cdap.cdap.data2.metadata.writer.DefaultMetadataServiceClient;
 import io.cdap.cdap.gateway.handlers.util.AbstractAppFabricHttpHandler;
+import io.cdap.cdap.internal.AppFabricTestHelper;
 import io.cdap.cdap.internal.app.ApplicationSpecificationAdapter;
 import io.cdap.cdap.internal.app.runtime.schedule.ProgramScheduleStatus;
 import io.cdap.cdap.internal.app.runtime.schedule.store.Schedulers;
@@ -115,13 +119,18 @@ import io.cdap.cdap.proto.id.ProfileId;
 import io.cdap.cdap.proto.id.ProgramId;
 import io.cdap.cdap.proto.id.ProgramReference;
 import io.cdap.cdap.proto.profile.Profile;
+import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.proto.sourcecontrol.PullMultipleAppsRequest;
 import io.cdap.cdap.proto.sourcecontrol.PushAppRequest;
 import io.cdap.cdap.proto.sourcecontrol.PushMultipleAppsRequest;
 import io.cdap.cdap.runtime.spi.profile.ProfileStatus;
 import io.cdap.cdap.scheduler.CoreSchedulerService;
 import io.cdap.cdap.scheduler.Scheduler;
+import io.cdap.cdap.security.auth.AccessToken;
+import io.cdap.cdap.security.auth.TokenManager;
+import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.auth.context.AuthenticationTestContext;
+import io.cdap.cdap.security.authorization.AuthorizationUtil;
 import io.cdap.cdap.security.impersonation.CurrentUGIProvider;
 import io.cdap.cdap.security.impersonation.UGIProvider;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
@@ -145,6 +154,7 @@ import java.lang.reflect.Type;
 import java.net.InetAddress;
 import java.net.URI;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -233,6 +243,8 @@ public abstract class AppFabricTestBase {
   private static MetricStore metricStore;
   private static RemoteClientFactory remoteClientFactory;
   private static LogQueryService logQueryService;
+  @Nullable
+  private static TokenManager tokenManager;
 
   private static HttpRequestConfig httpRequestConfig;
 
@@ -266,6 +278,14 @@ public abstract class AppFabricTestBase {
     int connectionTimeout = cConf.getInt(Constants.HTTP_CLIENT_CONNECTION_TIMEOUT_MS);
     int readTimeout = cConf.getInt(Constants.HTTP_CLIENT_READ_TIMEOUT_MS);
     httpRequestConfig = new HttpRequestConfig(connectionTimeout, readTimeout, false);
+
+    if (cConf.getBoolean(Constants.Security.ENABLED)
+        || cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED)) {
+      tokenManager = injector.getInstance(TokenManager.class);
+      Services.startAndWait(tokenManager);
+    } else {
+      tokenManager = null;
+    }
 
     messagingService = injector.getInstance(MessagingService.class);
     if (messagingService instanceof Service) {
@@ -336,6 +356,10 @@ public abstract class AppFabricTestBase {
     Services.stopAndWait(logQueryService);
     if (messagingService instanceof Service) {
       Services.stopAndWait((Service) messagingService);
+    }
+    if (tokenManager != null) {
+      Services.stopAndWait(tokenManager);
+      tokenManager = null;
     }
     Closeables.closeQuietly(metadataStorage);
   }
@@ -444,13 +468,42 @@ public abstract class AppFabricTestBase {
                                   .build(), httpRequestConfig);
   }
 
-  private static HttpRequest.Builder addStandardHeaders(HttpRequest.Builder builder) {
+  private static HttpRequest.Builder addStandardHeaders(HttpRequest.Builder builder)
+      throws IOException {
     builder.addHeader(Constants.Gateway.API_KEY, API_KEY);
+    addAuthHeaders(builder);
+    return builder;
+  }
+
+  /**
+   * Attaches {@code CDAP-UserId} and, when {@link TokenManager} is active, a signed
+   * {@code X-CDAP-Runtime-Token} header so HTTP calls authenticate through the strict security
+   * pipeline as either the current {@link SecurityRequestContext} user (external token) or the
+   * effective master user (internal token when no user context is set).
+   */
+  private static void addAuthHeaders(HttpRequest.Builder builder) throws IOException {
     String userId = SecurityRequestContext.getUserId();
     if (userId != null) {
       builder.addHeader(Constants.Security.Headers.USER_ID, userId);
+      if (tokenManager != null) {
+        Credential credential = AppFabricTestHelper.signExternalCredential(injector, userId);
+        builder.addHeader(Constants.Security.Headers.RUNTIME_TOKEN,
+            credential.getType().getQualifiedName() + " " + credential.getValue());
+      }
+    } else if (tokenManager != null) {
+      CConfiguration activeConf = injector.getInstance(CConfiguration.class);
+      String masterUser = AuthorizationUtil.getEffectiveMasterUser(activeConf);
+      Codec<AccessToken> codec = injector.getInstance(
+          Key.get(new TypeLiteral<Codec<AccessToken>>() { }));
+      long now = System.currentTimeMillis();
+      UserIdentity identity = new UserIdentity(masterUser, UserIdentity.IdentifierType.INTERNAL,
+          Collections.emptyList(), now, now + TimeUnit.MINUTES.toMillis(5));
+      AccessToken token = tokenManager.signIdentifier(identity);
+      String encoded = Base64.getEncoder().encodeToString(codec.encode(token));
+      builder.addHeader(Constants.Security.Headers.USER_ID, masterUser);
+      builder.addHeader(Constants.Security.Headers.RUNTIME_TOKEN,
+          Credential.CredentialType.INTERNAL.getQualifiedName() + " " + encoded);
     }
-    return builder;
   }
 
   protected static <T> T readResponse(HttpResponse response, Type type) {
@@ -528,6 +581,7 @@ public abstract class AppFabricTestBase {
     if (pluginClassesJson != null) {
       builder.addHeader("Artifact-Plugins", pluginClassesJson);
     }
+    addAuthHeaders(builder);
     builder.withBody(artifactContents::getInput);
     return HttpRequests.execute(builder.build(), httpRequestConfig);
   }
@@ -606,6 +660,7 @@ public abstract class AppFabricTestBase {
     if (ownerPrincipal != null) {
       builder.addHeader(AbstractAppFabricHttpHandler.PRINCIPAL_HEADER, ownerPrincipal);
     }
+    addAuthHeaders(builder);
     builder.withBody(artifactJar);
 
     HttpResponse response = HttpRequests.execute(builder.build(), httpRequestConfig);
@@ -623,6 +678,7 @@ public abstract class AppFabricTestBase {
       AppRequest<?> appRequest) throws Exception {
     requestBuilder.addHeader(Constants.Gateway.API_KEY, "api-key-example");
     requestBuilder.addHeader(HttpHeaderNames.CONTENT_TYPE.toString(), MediaType.APPLICATION_JSON);
+    addAuthHeaders(requestBuilder);
     requestBuilder.withBody(GSON.toJson(appRequest));
     return HttpRequests.execute(requestBuilder.build(), httpRequestConfig);
   }

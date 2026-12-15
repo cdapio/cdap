@@ -37,7 +37,6 @@ import io.cdap.cdap.proto.id.ProgramId;
 import io.cdap.cdap.proto.profile.Profile;
 import io.cdap.cdap.proto.provisioner.ProvisionerPropertyValue;
 import io.cdap.cdap.runtime.spi.RuntimeMonitorType;
-import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.http.NettyHttpService;
 import java.util.Collections;
 import java.util.HashMap;
@@ -609,24 +608,6 @@ public final class SystemArguments {
       throw new IllegalArgumentException(
           "Invalid runtime monitor type '" + type + "'. Only URL runtime monitoring is supported.",
           e);
-    }
-  }
-
-  /**
-   * Returns {@code true} if the program run described by {@code programOptions} should use a
-   * run-scoped {@code RUNTIME} token and matching remote container configuration. Expects
-   * {@code programOptions} to carry dispatch-resolved user arguments (as produced by
-   * {@link #resolveScopedUserArguments}).
-   */
-  public static boolean usesRuntimeToken(CConfiguration cConf, ProgramOptions programOptions) {
-    if (!SecurityUtil.isInternalAuthEnabled(cConf)
-        || programOptions.getArguments().getOption(ProgramOptionConstants.RUNTIME_SCOPES) == null) {
-      return false;
-    }
-    try {
-      return getRuntimeMonitorType(cConf, programOptions) == RuntimeMonitorType.URL;
-    } catch (IllegalArgumentException e) {
-      return false;
     }
   }
 

@@ -16,11 +16,13 @@
 
 package io.cdap.cdap.common.http;
 
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
 import io.cdap.cdap.common.security.auth.InternalSystemContextRunner;
 import io.cdap.cdap.common.security.auth.VerifiedCaller;
 import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import java.util.Objects;
+import javax.annotation.Nullable;
 
 /**
  * Default {@link InternalSystemContextRunner} living in {@code io.cdap.cdap.common.http} so
@@ -35,7 +37,7 @@ import java.util.Objects;
 public final class DefaultInternalSystemContextRunner implements InternalSystemContextRunner {
 
   @Override
-  public <T, E extends Exception> T runAsSystem(ScopedAction<T, E> action) throws E {
+  public <T, E extends Throwable> T runAsSystem(ScopedAction<T, E> action) throws E {
     Objects.requireNonNull(action, "action");
     VerifiedCaller priorCaller = VerifiedCallerContext.get().orElse(null);
     String priorUserId = SecurityRequestContext.getUserId();
@@ -46,18 +48,59 @@ public final class DefaultInternalSystemContextRunner implements InternalSystemC
       SecurityRequestContext.resetUserDetails();
       return action.run();
     } finally {
-      if (priorCaller != null) {
-        VerifiedCallerContext.set(priorCaller);
-      } else {
-        VerifiedCallerContext.clear();
-      }
-      if (priorUserId == null && priorCredential == null && priorUserIp == null) {
-        SecurityRequestContext.resetUserDetails();
-      } else {
-        SecurityRequestContext.setUserId(priorUserId);
-        SecurityRequestContext.setUserCredential(priorCredential);
-        SecurityRequestContext.setUserIp(priorUserIp);
-      }
+      restoreContexts(priorCaller, priorUserId, priorCredential, priorUserIp);
+    }
+  }
+
+  @Override
+  public <T, E extends Throwable> T runAsExternalUser(String userId,
+      @Nullable Credential credential, ScopedAction<T, E> action) throws E {
+    Objects.requireNonNull(userId, "userId");
+    Objects.requireNonNull(action, "action");
+    String trimmedUserId = userId.trim();
+    if (trimmedUserId.isEmpty()) {
+      throw new IllegalArgumentException("userId must not be blank");
+    }
+    VerifiedCaller priorCaller = VerifiedCallerContext.get().orElse(null);
+    String priorUserId = SecurityRequestContext.getUserId();
+    Credential priorCredential = SecurityRequestContext.getUserCredential();
+    String priorUserIp = SecurityRequestContext.getUserIp();
+
+    VerifiedCaller.Builder callerBuilder = new VerifiedCaller.Builder(
+        CallerTrustTier.EXTERNAL_USER, trimmedUserId);
+    if (credential != null) {
+      callerBuilder.setCredential(credential);
+    }
+    try {
+      VerifiedCallerContext.set(callerBuilder.build());
+      SecurityRequestContext.setUserId(trimmedUserId);
+      SecurityRequestContext.setUserCredential(credential);
+      SecurityRequestContext.setUserIp(null);
+      return action.run();
+    } finally {
+      restoreContexts(priorCaller, priorUserId, priorCredential, priorUserIp);
+    }
+  }
+
+  /**
+   * Restores the saved {@link VerifiedCallerContext} and {@link SecurityRequestContext} user
+   * details unconditionally.
+   */
+  private void restoreContexts(@Nullable VerifiedCaller priorCaller,
+      @Nullable String priorUserId,
+      @Nullable Credential priorCredential,
+      @Nullable String priorUserIp) {
+    if (priorCaller != null) {
+      VerifiedCallerContext.set(priorCaller);
+    } else {
+      VerifiedCallerContext.clear();
+    }
+    if (priorUserId == null && priorCredential == null && priorUserIp == null) {
+      SecurityRequestContext.resetUserDetails();
+    } else {
+      SecurityRequestContext.setUserId(priorUserId);
+      SecurityRequestContext.setUserCredential(priorCredential);
+      SecurityRequestContext.setUserIp(priorUserIp);
     }
   }
 }

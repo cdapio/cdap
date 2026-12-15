@@ -16,24 +16,27 @@
 
 package io.cdap.cdap.gateway.router.handlers;
 
-import com.google.common.util.concurrent.SettableFuture;
+import com.google.common.cache.Cache;
+import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonPrimitive;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
-import io.cdap.cdap.common.conf.Constants.Security.Encryption;
-import io.cdap.cdap.common.conf.SConfiguration;
-import io.cdap.cdap.common.encryption.AeadCipher;
+import io.cdap.cdap.common.encryption.CredentialCipherService;
+import io.cdap.cdap.common.http.HttpRequestTargetValidator;
+import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.logging.AuditLogEntry;
 import io.cdap.cdap.common.utils.Networks;
 import io.cdap.cdap.proto.security.Credential;
+import io.cdap.cdap.security.auth.AccessToken;
+import io.cdap.cdap.security.auth.AuthenticationMode;
+import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.UserIdentity;
+import io.cdap.cdap.security.auth.UserIdentityExtractionException;
 import io.cdap.cdap.security.auth.UserIdentityExtractionResponse;
 import io.cdap.cdap.security.auth.UserIdentityExtractionState;
 import io.cdap.cdap.security.auth.UserIdentityExtractor;
 import io.cdap.cdap.security.auth.UserIdentityPair;
-import io.cdap.cdap.security.server.GrantAccessToken;
 import io.cdap.cdap.security.spi.encryption.CipherException;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -44,6 +47,7 @@ import io.netty.channel.ChannelInboundHandler;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.DefaultHttpHeaders;
+import io.netty.handler.codec.http.HttpContent;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpRequest;
@@ -51,84 +55,191 @@ import io.netty.handler.codec.http.HttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
+import io.netty.handler.codec.http.LastHttpContent;
 import io.netty.util.ReferenceCountUtil;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
-import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
-import java.util.regex.PatternSyntaxException;
 import javax.annotation.Nullable;
-import org.apache.twill.common.Cancellable;
-import org.apache.twill.common.Threads;
-import org.apache.twill.discovery.Discoverable;
-import org.apache.twill.discovery.DiscoveryServiceClient;
-import org.apache.twill.discovery.ServiceDiscovered;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * A {@link ChannelInboundHandler} for inspecting authentication access token for all incoming HTTP
- * requests to the router.
+ * A {@link ChannelInboundHandler} for authenticating all incoming HTTP requests at the Router
+ * perimeter in both {@code PROXY} and {@code MANAGED} authentication modes.
  */
 public class AuthenticationHandler extends ChannelInboundHandlerAdapter {
 
   private static final Logger LOG = LoggerFactory.getLogger(AuthenticationHandler.class);
   private static final Logger AUDIT_LOGGER = LoggerFactory.getLogger(
       Constants.Router.AUDIT_LOGGER_NAME);
+  private static final long PROXY_MINTED_EXTERNAL_TOKEN_TTL_MS = TimeUnit.MINUTES.toMillis(5L);
+  public static final long PROXY_MINTED_EXTERNAL_TOKEN_CACHE_TTL_MS =
+      TimeUnit.MINUTES.toMillis(4L);
+  public static final long PROXY_MINTED_EXTERNAL_TOKEN_CACHE_MAX_SIZE = 10_000L;
+  private static final String STATIC_UNAUTHORIZED_BODY =
+      "{\"error\":\"unauthorized\",\"error_description\":\"Authentication failed\"}";
+  private static final String STATIC_BAD_REQUEST_BODY =
+      "{\"error\":\"bad_request\",\"error_description\":\"Malformed request target\"}";
+  private static final String STATIC_MALFORMED_CONTENT_BODY =
+      "{\"error\":\"bad_request\",\"error_description\":\"Malformed request content\"}";
+  private static final String STATIC_SERVICE_UNAVAILABLE_BODY =
+      "{\"error\":\"service_unavailable\",\"error_description\":\"Authentication service unavailable\"}";
 
-  private final CConfiguration cConf;
-  private final SConfiguration sConf;
   private final String realm;
+  @Nullable
   private final Pattern bypassPattern;
   private final boolean auditLogEnabled;
-  private final List<String> authServerURLs;
-  private final DiscoveryServiceClient discoveryServiceClient;
+  private final AuthenticationMode authenticationMode;
+  private final boolean internalAuthEnabled;
+  @Nullable
+  private final String proxyUserIdHeader;
   private final UserIdentityExtractor userIdentityExtractor;
-  private final AeadCipher userCredentialAeadCipher;
+  private final CredentialCipherService credentialCipherService;
+  @Nullable
+  private final TokenManager tokenManager;
+  @Nullable
+  private final Codec<AccessToken> accessTokenCodec;
+  private final Supplier<JsonArray> authServerUrlsSupplier;
+  @Nullable
+  private final Cache<String, String> proxyMintedTokenCache;
+  private final HttpRequestTargetValidator targetValidator =
+      new HttpRequestTargetValidator();
+  @Nullable
+  private HttpRequest currentRequest;
+  private boolean closing;
 
-  public AuthenticationHandler(CConfiguration cConf, SConfiguration sConf,
-      DiscoveryServiceClient discoveryServiceClient,
+  /**
+   * Constructs a hardened {@link AuthenticationHandler} sharing Router-wide discovery, bypass
+   * regex, and bearer-less {@code PROXY} token cache resources.
+   *
+   * @param cConf cluster configuration
+   * @param userIdentityExtractor configured identity extractor
+   * @param credentialCipherService unified AEAD credential cipher service
+   * @param tokenManager optional token manager for minting short-lived external tokens in
+   *     bearer-less {@code PROXY} mode
+   * @param accessTokenCodec optional exposed access token codec
+   * @param authServerUrlsSupplier non-blocking supplier of {@code auth_uri} entries for
+   *     {@code MANAGED} mode
+   * @param proxyMintedTokenCache optional shared cache of signed external tokens keyed by username
+   *     (non-null in {@code PROXY} mode)
+   * @param bypassPattern optional precompiled bypass path regex
+   */
+  public AuthenticationHandler(CConfiguration cConf,
       UserIdentityExtractor userIdentityExtractor,
-      AeadCipher userCredentialAeadCipher) {
-    this.cConf = cConf;
-    this.sConf = sConf;
+      CredentialCipherService credentialCipherService,
+      @Nullable TokenManager tokenManager,
+      @Nullable Codec<AccessToken> accessTokenCodec,
+      Supplier<JsonArray> authServerUrlsSupplier,
+      @Nullable Cache<String, String> proxyMintedTokenCache,
+      @Nullable Pattern bypassPattern) {
+    Objects.requireNonNull(cConf, "cConf");
     this.realm = cConf.get(Constants.Security.CFG_REALM);
-    this.bypassPattern = createBypassPattern(cConf);
+    this.bypassPattern = bypassPattern;
     this.auditLogEnabled = cConf.getBoolean(Constants.Router.ROUTER_AUDIT_LOG_ENABLED);
-    this.authServerURLs = getConfiguredAuthServerURLs(cConf);
-    this.discoveryServiceClient = discoveryServiceClient;
-    this.userIdentityExtractor = userIdentityExtractor;
-    this.userCredentialAeadCipher = userCredentialAeadCipher;
+    this.authenticationMode = cConf.getEnum(Constants.Security.Authentication.MODE,
+        AuthenticationMode.MANAGED);
+    this.internalAuthEnabled = cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, false);
+    String rawProxyHeader =
+        cConf.getTrimmed(Constants.Security.Authentication.PROXY_USER_ID_HEADER);
+    this.proxyUserIdHeader = (rawProxyHeader == null || rawProxyHeader.isEmpty())
+        ? null : rawProxyHeader;
+    this.userIdentityExtractor = Objects.requireNonNull(userIdentityExtractor,
+        "userIdentityExtractor");
+    this.credentialCipherService = Objects.requireNonNull(credentialCipherService,
+        "credentialCipherService");
+    this.tokenManager = tokenManager;
+    this.accessTokenCodec = accessTokenCodec;
+    this.authServerUrlsSupplier = Objects.requireNonNull(authServerUrlsSupplier,
+        "authServerUrlsSupplier");
+    this.proxyMintedTokenCache = proxyMintedTokenCache;
   }
 
   @Override
   public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+    if (closing) {
+      ReferenceCountUtil.release(msg);
+      return;
+    }
     if (!(msg instanceof HttpRequest)) {
+      if (msg instanceof HttpContent) {
+        HttpContent content = (HttpContent) msg;
+        if (content.decoderResult().isFailure()) {
+          closing = true;
+          ReferenceCountUtil.release(msg);
+          HttpRequest activeRequest = currentRequest;
+          currentRequest = null;
+          if (ctx.channel().isActive()) {
+            writeStaticErrorAndClose(ctx, activeRequest, HttpResponseStatus.BAD_REQUEST,
+                STATIC_MALFORMED_CONTENT_BODY, null);
+          }
+          return;
+        }
+        if (msg instanceof LastHttpContent) {
+          currentRequest = null;
+        }
+      }
       ctx.fireChannelRead(msg);
       return;
     }
 
     HttpRequest request = (HttpRequest) msg;
+    currentRequest = null;
+    if (request.decoderResult().isFailure()) {
+      sendStaticErrorAndClose(ctx, request, HttpResponseStatus.BAD_REQUEST,
+          STATIC_BAD_REQUEST_BODY, null);
+      return;
+    }
+    String canonicalPath = targetValidator.extractCanonicalPath(request.uri());
+    if (canonicalPath == null) {
+      sendStaticErrorAndClose(ctx, request, HttpResponseStatus.BAD_REQUEST,
+          STATIC_BAD_REQUEST_BODY, null);
+      return;
+    }
 
-    // Pass if security is bypassed or it has valid access token, process to the next handler
-    if (isBypassed(request)) {
+    // Bypass check requires the raw URI path (without query/fragment) to match the canonical path
+    // identically so encoded slashes (%2F) or dot-segments cannot create auth/routing divergence.
+    String rawPath = extractRawPath(request.uri());
+    if (isBypassed(rawPath, canonicalPath)) {
+      stripInboundIdentityHeaders(request);
+      currentRequest = (msg instanceof LastHttpContent) ? null : request;
       ctx.fireChannelRead(msg);
       return;
     }
-    UserIdentityExtractionResponse extractionResponse = userIdentityExtractor.extract(request);
+
+    UserIdentityExtractionResponse extractionResponse;
+    try {
+      extractionResponse = userIdentityExtractor.extract(request);
+    } catch (UserIdentityExtractionException | RuntimeException e) {
+      LOG.debug("User identity extraction failed: {}", e.getMessage());
+      extractionResponse = new UserIdentityExtractionResponse(
+          UserIdentityExtractionState.ERROR_INVALID_TOKEN, "Authentication failed");
+    }
+    if (extractionResponse == null) {
+      extractionResponse = new UserIdentityExtractionResponse(
+          UserIdentityExtractionState.ERROR_INVALID_TOKEN, "Authentication failed");
+    }
     if (extractionResponse.success()) {
       UserIdentityPair userIdentityPair = extractionResponse.getIdentityPair();
-      // User identity extraction succeeded, so set some header properties and allow the call through
-      request.headers().remove(HttpHeaderNames.AUTHORIZATION);
+      stripInboundIdentityHeaders(request);
 
-      Credential credential = getUserCredential(userIdentityPair);
+      Credential credential;
+      try {
+        credential = getUserCredential(userIdentityPair);
+      } catch (IOException | RuntimeException e) {
+        LOG.debug("Failed to protect or mint user credential at Router: {}", e.getMessage());
+        sendStaticErrorAndClose(ctx, request, HttpResponseStatus.SERVICE_UNAVAILABLE,
+            STATIC_SERVICE_UNAVAILABLE_BODY, null);
+        return;
+      }
 
-      // For backwards compatibility, we continue propagating credentials by default. This may change in the future.
-      if (cConf.getBoolean(Constants.Security.Authentication.PROPAGATE_USER_CREDENTIAL, true)
-          && credential != null) {
+      if (credential != null) {
         request.headers().set(Constants.Security.Headers.RUNTIME_TOKEN,
             String.format("%s %s", credential.getType().getQualifiedName(), credential.getValue()));
       }
@@ -138,137 +249,202 @@ public class AuthenticationHandler extends ChannelInboundHandlerAdapter {
       if (clientIP != null) {
         request.headers().set(Constants.Security.Headers.USER_IP, clientIP);
       }
+      currentRequest = (msg instanceof LastHttpContent) ? null : request;
       ctx.fireChannelRead(msg);
       return;
     }
 
-    // Response with failure, plus optionally audit log
-    try {
-      HttpHeaders headers = new DefaultHttpHeaders();
-      JsonObject jsonObject = new JsonObject();
-      if (extractionResponse.getState()
-          .equals(UserIdentityExtractionState.ERROR_MISSING_CREDENTIAL)) {
-        headers.add(HttpHeaderNames.WWW_AUTHENTICATE, String.format("Bearer realm=\"%s\"", realm));
-        LOG.debug("Authentication failed due to missing credentials");
-      } else {
-        String shortError = extractionResponse.getState().toString();
-        String errorDescription = extractionResponse.getErrorDescription();
-        headers.add(HttpHeaderNames.WWW_AUTHENTICATE,
-            String.format("Bearer realm=\"%s\" error=\"%s\" error_description=\"%s\"", realm,
-                shortError,
-                errorDescription));
-        jsonObject.addProperty("error", shortError);
-        jsonObject.addProperty("error_description", errorDescription);
-        LOG.debug("Authentication failed due to error {}, reason={};", shortError,
-            errorDescription);
-      }
-
-      jsonObject.add("auth_uri", getAuthenticationURLs());
-
-      ByteBuf content = Unpooled.copiedBuffer(jsonObject.toString(), StandardCharsets.UTF_8);
-      HttpResponse response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1,
-          HttpResponseStatus.UNAUTHORIZED, content);
-      HttpUtil.setContentLength(response, content.readableBytes());
-      HttpUtil.setKeepAlive(response, false);
-      response.headers().setAll(headers);
-      response.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/json;charset=UTF-8");
-
-      auditLogIfNeeded(request, response, ctx.channel());
-
-      ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE);
-    } finally {
-      ReferenceCountUtil.release(msg);
+    // Reject with 401 without blocking the Netty event loop or leaking internal details.
+    if (authenticationMode == AuthenticationMode.PROXY) {
+      LOG.debug("PROXY mode authentication failed: state={}", extractionResponse.getState());
+      sendStaticErrorAndClose(ctx, request, HttpResponseStatus.UNAUTHORIZED,
+          STATIC_UNAUTHORIZED_BODY, null);
+      return;
     }
+
+    // MANAGED mode 401 with non-blocking cached auth_uri.
+    HttpHeaders headers = new DefaultHttpHeaders();
+    JsonObject jsonObject = new JsonObject();
+    if (extractionResponse.getState()
+        .equals(UserIdentityExtractionState.ERROR_MISSING_CREDENTIAL)) {
+      headers.add(HttpHeaderNames.WWW_AUTHENTICATE, String.format("Bearer realm=\"%s\"", realm));
+      LOG.debug("Authentication failed due to missing credentials");
+    } else {
+      String shortError = extractionResponse.getState().toString();
+      headers.add(HttpHeaderNames.WWW_AUTHENTICATE,
+          String.format("Bearer realm=\"%s\" error=\"%s\"", realm, shortError));
+      jsonObject.addProperty("error", shortError);
+      jsonObject.addProperty("error_description", "Authentication failed");
+      LOG.debug("Authentication failed due to state {}", shortError);
+    }
+    jsonObject.add("auth_uri", authServerUrlsSupplier.get());
+    sendStaticErrorAndClose(ctx, request, HttpResponseStatus.UNAUTHORIZED,
+        jsonObject.toString(), headers);
   }
 
   /**
-   * Checks if the given request bypass access token validation.
+   * Strips spoofable identity headers before auditing, sends a static JSON error response,
+   * releases the inbound request, and closes the channel.
    */
-  private boolean isBypassed(HttpRequest request) {
-    return bypassPattern != null && bypassPattern.matcher(request.uri()).matches();
-  }
-
-  /**
-   * Gets a {@link JsonArray} of url strings to the authentication server instances.
-   */
-  private JsonArray getAuthenticationURLs() {
-    // If the auth server urls are known via configuration, just use it
-    final JsonArray result = new JsonArray();
-
-    if (!authServerURLs.isEmpty()) {
-      for (String url : authServerURLs) {
-        result.add(new JsonPrimitive(url));
-      }
-      return result;
-    }
-
-    // Use service discovery to get URLs of the auth servers
-    final String protocol = getProtocol(cConf);
-    final int port = getPort(cConf);
-
-    ServiceDiscovered serviceDiscovered = discoveryServiceClient.discover(
-        Constants.Service.EXTERNAL_AUTHENTICATION);
-    addAuthServerUrls(serviceDiscovered, protocol, port, result);
-    if (result.size() > 0) {
-      return result;
-    }
-
-    // For bootstrapping, the service discovery takes time to fill in the cache from ZK, hence use a callback
-    // and a timed future to get the result
-    final SettableFuture<JsonArray> future = SettableFuture.create();
-    Cancellable cancellable = serviceDiscovered.watchChanges(
-        new ServiceDiscovered.ChangeListener() {
-          @Override
-          public void onChange(ServiceDiscovered serviceDiscovered) {
-            addAuthServerUrls(serviceDiscovered, protocol, port, result);
-            if (result.size() > 0) {
-              future.set(result);
-            }
-          }
-        }, Threads.SAME_THREAD_EXECUTOR);
+  private void sendStaticErrorAndClose(ChannelHandlerContext ctx, HttpRequest request,
+      HttpResponseStatus status, String jsonBody, @Nullable HttpHeaders extraHeaders) {
+    closing = true;
+    currentRequest = null;
     try {
-      return future.get(2, TimeUnit.SECONDS);
-    } catch (TimeoutException e) {
-      LOG.warn("No authentication server detected via service discovery");
-      return result;
-    } catch (Exception e) {
-      // There shouldn't be other exception, hence just returning
-      return result;
+      stripInboundIdentityHeaders(request);
+      writeStaticErrorAndClose(ctx, request, status, jsonBody, extraHeaders);
     } finally {
-      cancellable.cancel();
+      ReferenceCountUtil.release(request);
     }
   }
 
   /**
-   * Get user credential from {@link UserIdentityPair} and return it in encrypted form if enabled.
+   * Writes a static JSON error response, emits an audit log entry when {@code auditRequest} is
+   * present, and closes the channel.
+   */
+  private void writeStaticErrorAndClose(ChannelHandlerContext ctx,
+      @Nullable HttpRequest auditRequest, HttpResponseStatus status, String jsonBody,
+      @Nullable HttpHeaders extraHeaders) {
+    ByteBuf content = Unpooled.copiedBuffer(jsonBody, StandardCharsets.UTF_8);
+    HttpResponse response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, status, content);
+    HttpUtil.setContentLength(response, content.readableBytes());
+    HttpUtil.setKeepAlive(response, false);
+    if (extraHeaders != null) {
+      response.headers().setAll(extraHeaders);
+    }
+    response.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/json;charset=UTF-8");
+    if (auditRequest != null) {
+      auditLogIfNeeded(auditRequest, response, ctx.channel());
+    }
+    ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE);
+  }
+
+  /**
+   * Unconditionally removes all reserved internal security headers and any configured proxy user
+   * identity header before emitting verified headers, auditing errors, or forwarding bypassed
+   * requests.
+   */
+  private void stripInboundIdentityHeaders(HttpRequest request) {
+    HttpHeaders headers = request.headers();
+    for (String reservedHeader : Constants.Security.Headers.RESERVED_INTERNAL_HEADERS) {
+      headers.remove(reservedHeader);
+    }
+    if (proxyUserIdHeader != null) {
+      headers.remove(proxyUserIdHeader);
+    }
+  }
+
+  /**
+   * Strips query string and fragment from {@code rawUri} without percent-decoding so bypass regex
+   * evaluation matches the exact raw path segment boundaries used by netty-http routing.
+   */
+  private String extractRawPath(String rawUri) {
+    int queryIdx = rawUri.indexOf('?');
+    int fragIdx = rawUri.indexOf('#');
+    int endIdx = rawUri.length();
+    if (queryIdx >= 0 && queryIdx < endIdx) {
+      endIdx = queryIdx;
+    }
+    if (fragIdx >= 0 && fragIdx < endIdx) {
+      endIdx = fragIdx;
+    }
+    return rawUri.substring(0, endIdx);
+  }
+
+  /**
+   * Checks if the request path is already canonical (no encoded-slash or dot-segment divergence)
+   * and matches {@code router.bypass.auth.regex}.
+   */
+  private boolean isBypassed(String rawPath, String canonicalPath) {
+    return bypassPattern != null
+        && rawPath.equals(canonicalPath)
+        && bypassPattern.matcher(rawPath).matches();
+  }
+
+  /**
+   * Builds the outbound {@link Credential} from {@link UserIdentityPair}, enforcing user-bound
+   * AEAD wrapping with an authenticated TTL via {@link CredentialCipherService} (failing closed if
+   * encryption is disabled) and minting short-lived signed {@code EXTERNAL} tokens for bearer-less
+   * trusted proxies when internal auth is enabled.
    */
   @Nullable
   private Credential getUserCredential(UserIdentityPair userIdentityPair)
-      throws CipherException {
+      throws CipherException, IOException {
     String userCredential = userIdentityPair.getUserCredential();
     UserIdentity userIdentity = userIdentityPair.getUserIdentity();
     if (userIdentity.getIdentifierType() == UserIdentity.IdentifierType.INTERNAL) {
+      if (userCredential == null || userCredential.isEmpty()) {
+        throw new IllegalStateException("Verified INTERNAL identity is missing its signed token");
+      }
       return new Credential(userCredential, Credential.CredentialType.INTERNAL);
     }
-    if (userCredential == null
-        || !sConf.getBoolean(Constants.Security.Authentication.USER_CREDENTIAL_ENCRYPTION_ENABLED,
-        false)) {
-      return new Credential(userCredential, Credential.CredentialType.EXTERNAL);
+
+    String username = userIdentity.getUsername();
+    String plaintextCredential = userCredential;
+    long wrapTtlMs;
+    if (plaintextCredential == null || plaintextCredential.isEmpty()) {
+      if (authenticationMode != AuthenticationMode.PROXY || !internalAuthEnabled) {
+        return null;
+      }
+      if (tokenManager == null || accessTokenCodec == null) {
+        throw new IllegalStateException(
+            "Token signing components are required to mint proxy external tokens");
+      }
+      plaintextCredential = getOrMintProxyExternalToken(username);
+      wrapTtlMs = PROXY_MINTED_EXTERNAL_TOKEN_TTL_MS;
+    } else {
+      long remainingMs = userIdentity.getExpireTimestamp() - System.currentTimeMillis();
+      if (remainingMs <= 0L) {
+        throw new CipherException("External user credential has expired");
+      }
+      wrapTtlMs = Math.min(remainingMs, PROXY_MINTED_EXTERNAL_TOKEN_TTL_MS);
     }
-    String encryptedCredential = userCredentialAeadCipher
-        .encryptToBase64(userCredential,
-            Encryption.USER_CREDENTIAL_ENCRYPTION_ASSOCIATED_DATA.getBytes());
-    return new Credential(encryptedCredential, Credential.CredentialType.EXTERNAL_ENCRYPTED);
+
+    if (!credentialCipherService.isEncryptionEnabled()) {
+      throw new CipherException("User credential AEAD encryption must be enabled at the Router");
+    }
+    return credentialCipherService.wrapExternalCredential(username, plaintextCredential, wrapTtlMs);
   }
 
-  private void addAuthServerUrls(Iterable<Discoverable> discoverables, String protocol, int port,
-      JsonArray result) {
-    for (Discoverable discoverable : discoverables) {
-      String url = String.format("%s://%s:%d/%s", protocol,
-          discoverable.getSocketAddress().getHostName(), port,
-          GrantAccessToken.Paths.GET_TOKEN);
-      result.add(new JsonPrimitive(url));
+  /**
+   * Atomically returns a cached short-lived signed {@code EXTERNAL} token for {@code username},
+   * minting and caching a fresh token on cache miss so repeated bearer-less {@code PROXY} requests
+   * share a stable credential digest in downstream authorization caches.
+   */
+  private String getOrMintProxyExternalToken(String username) throws IOException {
+    if (proxyMintedTokenCache == null) {
+      return mintProxyExternalToken(username);
     }
+    try {
+      return proxyMintedTokenCache.get(username, () -> mintProxyExternalToken(username));
+    } catch (ExecutionException e) {
+      Throwable cause = e.getCause();
+      if (cause instanceof IOException) {
+        throw (IOException) cause;
+      }
+      if (cause instanceof RuntimeException) {
+        throw (RuntimeException) cause;
+      }
+      throw new IOException("Failed to mint signed external token", cause);
+    } catch (UncheckedExecutionException e) {
+      Throwable cause = e.getCause();
+      if (cause instanceof RuntimeException) {
+        throw (RuntimeException) cause;
+      }
+      throw new IOException("Failed to mint signed external token", cause);
+    }
+  }
+
+  /**
+   * Mints a short-lived signed {@code EXTERNAL} access token for {@code username}.
+   */
+  private String mintProxyExternalToken(String username) throws IOException {
+    long now = System.currentTimeMillis();
+    UserIdentity externalIdentity = new UserIdentity(username,
+        UserIdentity.IdentifierType.EXTERNAL, Collections.emptyList(),
+        now, now + PROXY_MINTED_EXTERNAL_TOKEN_TTL_MS);
+    AccessToken signedToken = tokenManager.signIdentifier(externalIdentity);
+    return Base64.getEncoder().encodeToString(accessTokenCodec.encode(signedToken));
   }
 
   private void auditLogIfNeeded(HttpRequest request, HttpResponse response, Channel channel) {
@@ -280,40 +456,5 @@ public class AuthenticationHandler extends ChannelInboundHandlerAdapter {
     logEntry.setResponse(response);
 
     AUDIT_LOGGER.trace(logEntry.toString());
-  }
-
-
-  @Nullable
-  private static Pattern createBypassPattern(CConfiguration cConf) {
-    String pattern = cConf.get(Constants.Security.Router.BYPASS_AUTHENTICATION_REGEX);
-    if (pattern == null) {
-      return null;
-    }
-    try {
-      return Pattern.compile(pattern);
-    } catch (PatternSyntaxException e) {
-      throw new IllegalArgumentException(
-          "Invalid regular expression " + pattern + " for configuration "
-              + Constants.Security.Router.BYPASS_AUTHENTICATION_REGEX, e);
-    }
-  }
-
-  private static List<String> getConfiguredAuthServerURLs(CConfiguration cConf) {
-    List<String> urls = new ArrayList<>();
-    // Get it from the configuration
-    for (String url : cConf.getTrimmedStrings(Constants.Security.AUTH_SERVER_ANNOUNCE_URLS)) {
-      urls.add(url + "/" + GrantAccessToken.Paths.GET_TOKEN);
-    }
-    return Collections.unmodifiableList(urls);
-  }
-
-  private static String getProtocol(CConfiguration cConf) {
-    return cConf.getBoolean(Constants.Security.SSL.EXTERNAL_ENABLED) ? "https" : "http";
-  }
-
-  private static int getPort(CConfiguration cConf) {
-    return cConf.getBoolean(Constants.Security.SSL.EXTERNAL_ENABLED)
-        ? cConf.getInt(Constants.Security.AuthenticationServer.SSL_PORT)
-        : cConf.getInt(Constants.Security.AUTH_SERVER_BIND_PORT);
   }
 }

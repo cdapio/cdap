@@ -1,5 +1,5 @@
 /*
- * Copyright © 2025 Cask Data, Inc.
+ * Copyright © 2026 Cask Data, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you may not
  * use this file except in compliance with the License. You may obtain a copy of
@@ -14,15 +14,19 @@
  * the License.
  */
 
-package io.cdap.cdap.common.encryption;
+package io.cdap.cdap.common.security.auth;
+
+import io.cdap.cdap.proto.security.Principal;
+import java.io.IOException;
 
 /**
- * Defines the type of worker that is allowed to decrypt data for a given URI. This is written to a
- * response header to inform the requesting worker.
+ * Fail-closed {@link WorkerRoleTokenSupplier} bound in injectors that do not have a co-located
+ * worker sidecar.
  */
-public enum WorkerDecryptionScope {
-  NONE,
-  PREVIEW_RUNNER,
-  TASK_WORKER,
-  ANY_WORKER
+public final class FailingWorkerRoleTokenSupplier implements WorkerRoleTokenSupplier {
+
+  @Override
+  public Principal getRolePrincipal() throws IOException {
+    throw new IOException("Worker role token sidecar is not available in this injector");
+  }
 }

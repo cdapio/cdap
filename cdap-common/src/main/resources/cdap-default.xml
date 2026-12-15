@@ -315,9 +315,14 @@
 
   <property>
     <name>twill.security.worker.mount.secret</name>
-    <value>true</value>
+    <value>false</value>
     <description>
-      Whether to mount a secret disk in worker runnables.
+      Whether to mount a secret disk in worker runnables. Must remain false when
+      security is enabled so untrusted worker containers never receive cluster
+      signing keys. Note (CDAP-18768): when ssl.internal.enabled is true with
+      certificate verification, decouple the public internal TLS trust/CA
+      certificate from the signing-key secret disk because workers unset
+      ssl.internal.cert.path when this property is false.
     </description>
   </property>
 
@@ -2642,11 +2647,22 @@
   </property>
 
   <property>
-    <name>system.worker.messaging.topics</name>
-    <value>${metrics.topic.prefix}:${metrics.messaging.topic.num},${auditlog.event.topic}:${auditlog.event.topic.num.partitions},${preview.messaging.topic},previewlog0</value>
+    <name>system.worker.task.messaging.topics</name>
+    <value>${metrics.topic.prefix}:${metrics.messaging.topic.num}</value>
     <description>
-      Comma-separated list of system-namespace topics (or prefix:count entries) that worker
-      containers without the internal signing key may publish to when internal auth is enabled.
+      Comma-separated list of system-namespace topics (or prefix:count entries) that
+      TASK_WORKER pods may publish to using a signed TASK_WORKER role token.
+      Audit log topics are always excluded.
+    </description>
+  </property>
+
+  <property>
+    <name>system.worker.preview.messaging.topics</name>
+    <value>${metrics.topic.prefix}:${metrics.messaging.topic.num},${preview.messaging.topic},previewlog0</value>
+    <description>
+      Comma-separated list of system-namespace topics (or prefix:count entries) that
+      PREVIEW_RUNNER pods may publish to using a signed PREVIEW_RUNNER role token.
+      Audit log topics are always excluded.
     </description>
   </property>
 
@@ -3439,10 +3455,11 @@
 
   <property>
     <name>app.program.runtime.token.validation.enabled</name>
-    <value>false</value>
+    <value>${security.internal.auth.enabled}</value>
     <description>
       Enables enforcement of run-scoped runtime token validation in the Runtime Service.
-      When false, validation checks run in report-only mode.
+      Defaults to track security.internal.auth.enabled so validation is enforced whenever
+      internal authentication is enabled.
     </description>
   </property>
 
@@ -3561,14 +3578,6 @@
     <description>
       Maximum number of threads being used by runtime monitor for runtime
       monitoring
-    </description>
-  </property>
-
-  <property>
-    <name>app.program.runtime.monitor.audit.log.enabled</name>
-    <value>${security.enabled}</value>
-    <description>
-      Determine if access audit log is enabled
     </description>
   </property>
 
@@ -3926,8 +3935,30 @@
     <value>0</value>
     <description>
       Number of preview runner containers for preview execution. If it is set to
-      0, preview execution will be
-      running in the same process as the preview manager.
+      0, preview execution will be running in the same process as the preview manager.
+      Must be >= 1 in Kubernetes distributed deployments when preview and security are
+      enabled so untrusted preview code never runs inside the secret-bearing preview
+      manager process.
+    </description>
+  </property>
+
+  <property>
+    <name>preview.runner.max.active.previews.per.pod</name>
+    <value>${preview.poller.count}</value>
+    <description>
+      Maximum number of concurrent active preview requests that a single
+      PREVIEW_RUNNER pod (identified by its signed pod claim) may hold at once.
+      Defaults to preview.poller.count so local pollers do not spin on HTTP 429;
+      set to 1 alongside preview.poller.count=1 in hardened single-preview pods.
+    </description>
+  </property>
+
+  <property>
+    <name>preview.runner.lease.timeout.seconds</name>
+    <value>900</value>
+    <description>
+      Maximum lifetime in seconds for an active per-pod preview slot lease before it
+      is automatically evicted if the preview runner pod crashes without releasing it.
     </description>
   </property>
 
@@ -4828,24 +4859,33 @@
 
   <property>
     <name>security.authentication.propagate.user.credentials</name>
-    <value>false</value>
+    <value>true</value>
     <description>
-      Determines whether credentials in the Authorization header of requests are
-      propagated from the request router
-      to the rest of the backend handlers. Should be false unless the
-      authorization extension requires the end-user
-      credential to authorize users.
+      Determines whether verified user credentials are propagated from the
+      request router to backend handlers. Must be true when security is enabled.
     </description>
   </property>
 
   <property>
     <name>security.authentication.proxy.user.identity.header</name>
-    <value>CDAP-UserId</value>
+    <value></value>
     <description>
-      The header to extract the user identity from. The user identity header
-      must be provided for PROXY mode to
-      function, and CDAP requires that the header must be set on all requests to
-      the backend.
+      The header to extract the user identity from in PROXY authentication mode.
+      Must be explicitly configured and must not collide with reserved internal
+      or HTTP auth headers (CDAP-UserId, X-CDAP-Runtime-Token, CDAP-UserIP,
+      X-CDAP-Impersonation-User, X-CDAP-Task-Id, X-CDAP-Worker-Client-Token,
+      Authorization).
+    </description>
+  </property>
+
+  <property>
+    <name>security.authentication.proxy.require.credential</name>
+    <value>false</value>
+    <description>
+      When true, PROXY mode rejects external proxied requests that do not carry
+      an Authorization credential with 401 Unauthorized. When false, trusted
+      bearer-less proxies receive a short-lived Router-minted EXTERNAL token
+      when security.internal.auth.enabled is true.
     </description>
   </property>
 
@@ -5047,8 +5087,14 @@
     <name>security.enabled</name>
     <value>false</value>
     <description>
-      Determines if authentication is enabled for CDAP; if true, all
-      requests to CDAP must provide a valid access token
+      Determines if authentication is enabled for CDAP; if true, all requests to
+      CDAP must provide a valid access token and SecurityStartupValidator enforces
+      mandatory co-settings: security.internal.auth.enabled=true,
+      security.authentication.propagate.user.credentials=true, a non-NONE
+      security.encryption.user.credential.encryption.cipher.name, and in
+      Kubernetes distributed deployments twill.security.worker.mount.secret=false,
+      task.worker.pool.enable=true, user.program.launch.disabled=true, and
+      preview.runner.container.count &gt;= 1 when preview is enabled.
     </description>
   </property>
 
@@ -5254,21 +5300,12 @@
 
   <property>
     <name>security.internal.auth.enabled</name>
-    <value>false</value>
+    <value>${security.enabled}</value>
     <description>
       A security-hardening measure which enforces authenticated communication
-      between internal system services.
-    </description>
-  </property>
-
-  <property>
-    <name>security.runtime.identity.compatibility.enabled</name>
-    <value>true</value>
-    <description>
-      A backwards-compatibility setting which does not add the runtime identity
-      handler to the runtime service. This
-      setting is enabled by default for backwards compatibility but should not
-      be used for new secure deployments.
+      between internal system services. Enabled automatically whenever
+      security.enabled is true. Enabling security.internal.auth.enabled while
+      security.enabled is false is not supported and fails startup validation.
     </description>
   </property>
 

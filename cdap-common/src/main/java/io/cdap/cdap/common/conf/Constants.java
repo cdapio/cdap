@@ -467,6 +467,8 @@ public final class Constants {
     public static final String WAITING_QUEUE_CAPACITY = "preview.waiting.queue.capacity";
     public static final String WAITING_QUEUE_TIMEOUT_SECONDS = "preview.waiting.queue.timeout.seconds";
     public static final String MESSAGING_TOPIC = "preview.messaging.topic";
+    public static final String LOG_TOPIC_PREFIX = "previewlog";
+    public static final String LOG_TOPIC = LOG_TOPIC_PREFIX + "0";
     public static final String DATA_CLEANUP_INTERVAL_SECONDS = "preview.data.cleanup.interval.seconds";
     public static final String DATA_TTL_SECONDS = "preview.data.ttl.seconds";
 
@@ -483,6 +485,10 @@ public final class Constants {
     public static final String GCE_METADATA_HOST_ENV_VAR = "GCE_METADATA_HOST";
     public static final String INTERNAL_ROUTER_ENABLED = "preview.runner.internal.router.enabled";
     public static final String HTTP_COMPRESS_PAYLOAD = "preview.http.compress.payload";
+    public static final String MAX_ACTIVE_PREVIEWS_PER_POD =
+        "preview.runner.max.active.previews.per.pod";
+    public static final String RUNNER_LEASE_TIMEOUT_SECONDS =
+        "preview.runner.lease.timeout.seconds";
   }
 
   /**
@@ -629,7 +635,6 @@ public final class Constants {
     public static final String WORKER_THREADS = "system.worker.worker.threads";
     public static final String REQUEST_LIMIT = "system.worker.request.limit";
     public static final String METRIC_PREFIX = "task.worker.";
-    public static final String MESSAGING_TOPICS = "system.worker.messaging.topics";
     public static final String TASK_MESSAGING_TOPICS = "system.worker.task.messaging.topics";
     public static final String PREVIEW_MESSAGING_TOPICS = "system.worker.preview.messaging.topics";
   }
@@ -1561,8 +1566,6 @@ public final class Constants {
     public static final String MONITOR_TYPE_PREFIX = "app.program.runtime.monitor.type.";
     public static final String MONITOR_URL_AUTHENTICATOR_NAME_PREFIX =
         "app.program.runtime.monitor.url.authenticator.name.";
-    public static final String MONITOR_AUDIT_LOG_ENABLED = "app.program.runtime.monitor.audit.log.enabled";
-    public static final String MONITOR_AUDIT_LOGGER_NAME = "http-access";
     public static final String RUNTIME_TOKEN_ENABLED = "app.program.runtime.token.enabled";
     public static final String RUNTIME_TOKEN_VALIDATION_ENABLED =
         "app.program.runtime.token.validation.enabled";
@@ -1750,13 +1753,6 @@ public final class Constants {
     public static final String INTERNAL_AUTH_ENABLED = "security.internal.auth.enabled";
 
     /**
-     * This is a backwards compatibility measure which disables the usage of the
-     * RuntimeIdentityHandler.
-     */
-    public static final String RUNTIME_IDENTITY_COMPATIBILITY_ENABLED =
-        "security.runtime.identity.compatibility.enabled";
-
-    /**
      * App Fabric.
      */
     @SuppressWarnings("checkstyle:AbbreviationAsWordInName")
@@ -1861,6 +1857,50 @@ public final class Constants {
        * Per-submission secret used by Spark internal runtime HTTP servers ({@code PER_RUN_TOKEN}).
        */
       public static final String SPARK_RUNTIME_TOKEN = "security.authentication.spark.runtime.token";
+      /**
+       * Guice {@code @Named} binding key for the master-service {@code SYSTEM}
+       * {@code InternalAuthenticator}. Bound strictly in system/master service injectors.
+       */
+      public static final String SYSTEM_INTERNAL_AUTHENTICATOR = "system";
+      /**
+       * Guice {@code @Named} binding key for the untrusted worker pod role-token
+       * {@code InternalAuthenticator}.
+       */
+      public static final String WORKER_ROLE_INTERNAL_AUTHENTICATOR = "worker-role";
+      /**
+       * Guice {@code @Named} binding key for the pod-appropriate background service
+       * {@code InternalAuthenticator} ({@code SYSTEM} in master pods, worker role token in worker
+       * pods, {@code RUNTIME} in program containers).
+       */
+      public static final String SERVICE_INTERNAL_AUTHENTICATOR = "service-internal";
+      /**
+       * TTL in milliseconds for short-lived {@code TASK_DISPATCH} caller-attestation tokens
+       * carried in {@code X-CDAP-Worker-Client-Token}.
+       */
+      public static final String TASK_DISPATCH_TOKEN_TTL_MS =
+          "security.authentication.task.dispatch.token.ttl.ms";
+      /**
+       * Default TTL (60 seconds) for short-lived {@code TASK_DISPATCH} caller-attestation tokens.
+       */
+      public static final long DEFAULT_TASK_DISPATCH_TOKEN_TTL_MS = 60L * 1000L;
+      /**
+       * TTL in milliseconds for sidecar-minted worker role tokens.
+       */
+      public static final String WORKER_ROLE_TOKEN_TTL_MS =
+          "security.authentication.worker.role.token.ttl.ms";
+      /**
+       * Default TTL (5 minutes) for sidecar-minted worker role tokens.
+       */
+      public static final long DEFAULT_WORKER_ROLE_TOKEN_TTL_MS = 5L * 60L * 1000L;
+      /**
+       * TTL in milliseconds for short-lived read-only {@code TASK_DELEGATION} tokens.
+       */
+      public static final String TASK_DELEGATION_TOKEN_TTL_MS =
+          "security.authentication.task.delegation.token.ttl.ms";
+      /**
+       * Default TTL (5 minutes) for short-lived read-only {@code TASK_DELEGATION} tokens.
+       */
+      public static final long DEFAULT_TASK_DELEGATION_TOKEN_TTL_MS = 5L * 60L * 1000L;
     }
 
     /**
@@ -2097,24 +2137,6 @@ public final class Constants {
        */
       public static final String DATA_STORAGE_ENCRYPTION_PROPERTIES_PREFIX =
           "security.encryption.data.storage.encryption.properties.";
-
-      /**
-       * Associated Data for user credential encryption.
-       */
-      public static final String USER_CREDENTIAL_ENCRYPTION_ASSOCIATED_DATA
-          = "UserCredentialEncryptionAD";
-
-      /**
-       * Associated data for task worker credential encryption.
-       */
-      public static final String TASK_WORKER_ENCRYPTION_ASSOCIATED_DATA
-          = "TaskWorkerEncryptionAD";
-
-      /**
-       * Associated data for preview runner credential encryption.
-       */
-      public static final String PREVIEW_RUNNER_ENCRYPTION_ASSOCIATED_DATA
-          = "PreviewRunnerEncryptionAD";
     }
 
     /**

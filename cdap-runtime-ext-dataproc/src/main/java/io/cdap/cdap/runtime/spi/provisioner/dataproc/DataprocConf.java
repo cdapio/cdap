@@ -41,7 +41,9 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
@@ -193,7 +195,8 @@ final class DataprocConf {
   private final boolean integrityMonitoringEnabled;
 
   private final String tokenEndpoint;
-  private final int computeCredentialsMaxRetries;
+  @Nullable
+  private final ComputeEngineCredentials computeEngineCredentials;
 
   private final boolean clusterReuseEnabled;
   private final long clusterReuseThresholdMinutes;
@@ -228,7 +231,8 @@ final class DataprocConf {
       @Nullable Map<String, String> clusterLabels, List<String> networkTags,
       List<String> scopes, @Nullable String initActions,
       Map<String, String> clusterProperties, @Nullable String autoScalingPolicy, int idleTtlMinutes,
-      @Nullable String tokenEndpoint, int computeCredentialsMaxRetries, boolean secureBootEnabled,
+      @Nullable String tokenEndpoint, @Nullable ComputeEngineCredentials computeEngineCredentials,
+      boolean secureBootEnabled,
       boolean vTpmEnabled, boolean integrityMonitoringEnabled, boolean clusterReuseEnabled,
       long clusterReuseThresholdMinutes, long clusterReuseRetryDelayMs, long clusterReuseRetryMaxMs,
       long clusterReuseUpdateMaxMs, @Nullable String clusterReuseKey,
@@ -287,7 +291,7 @@ final class DataprocConf {
     this.autoScalingPolicy = autoScalingPolicy;
     this.idleTtlMinutes = idleTtlMinutes;
     this.tokenEndpoint = tokenEndpoint;
-    this.computeCredentialsMaxRetries = computeCredentialsMaxRetries;
+    this.computeEngineCredentials = computeEngineCredentials;
     this.secureBootEnabled = secureBootEnabled;
     this.vTpmEnabled = vTpmEnabled;
     this.integrityMonitoringEnabled = integrityMonitoringEnabled;
@@ -572,7 +576,10 @@ final class DataprocConf {
    */
   GoogleCredentials getComputeCredential() throws IOException {
     if (accountKey == null) {
-      return ComputeEngineCredentials.getOrCreate(tokenEndpoint, computeCredentialsMaxRetries);
+      if (computeEngineCredentials == null) {
+        throw new IOException("ComputeEngineCredentials were not initialized");
+      }
+      return computeEngineCredentials;
     }
 
     ServiceAccountCredentials credentials;
@@ -620,14 +627,32 @@ final class DataprocConf {
    * @throws IllegalArgumentException if it is an invalid config
    */
   static DataprocConf create(Map<String, String> properties) {
+    return create(properties, Collections::emptyMap);
+  }
+
+  /**
+   * Creates the conf from a property map while validating credentials using
+   * {@code tokenAuthHeadersSupplier} for remote token-endpoint requests.
+   *
+   * @param properties provisioner properties
+   * @param tokenAuthHeadersSupplier supplier of HTTP authentication headers for remote
+   *     token-endpoint calls
+   * @return validated {@link DataprocConf}
+   * @throws IllegalArgumentException if the configuration or credentials are invalid
+   */
+  static DataprocConf create(Map<String, String> properties,
+      Supplier<Map<String, String>> tokenAuthHeadersSupplier) {
+    Objects.requireNonNull(tokenAuthHeadersSupplier, "tokenAuthHeadersSupplier");
     String accountKey = getString(properties, ACCOUNT_KEY);
+    ComputeEngineCredentials computeEngineCredentials = null;
     if (accountKey == null || AUTO_DETECT.equals(accountKey)) {
       accountKey = null;
       String endPoint = getString(properties, TOKEN_ENDPOINT_KEY);
       int maxRetries = getInt(properties, COMPUTE_CREDENTIALS_MAX_RETRIES_KEY,
           COMPUTE_CREDENTIALS_MAX_RETRIES_DEFAULT);
       try {
-        ComputeEngineCredentials.getOrCreate(endPoint, maxRetries);
+        computeEngineCredentials = ComputeEngineCredentials.getOrCreate(
+            endPoint, maxRetries, tokenAuthHeadersSupplier);
       } catch (IOException e) {
         throw new IllegalArgumentException("Unable to get credentials from the environment. "
             + "Please explicitly set the account key.", e);
@@ -779,8 +804,6 @@ final class DataprocConf {
         CLUSTER_IDLE_TTL_MINUTES, CLUSTER_IDLE_TTL_MINUTES_DEFAULT);
 
     final String tokenEndpoint = getString(properties, TOKEN_ENDPOINT_KEY);
-    final int computeCredentialsMaxRetries = getInt(properties, COMPUTE_CREDENTIALS_MAX_RETRIES_KEY,
-        COMPUTE_CREDENTIALS_MAX_RETRIES_DEFAULT);
     final boolean secureBootEnabled = Boolean.parseBoolean(
         properties.getOrDefault(SECURE_BOOT_ENABLED, "false"));
     final boolean vTpmEnabled = Boolean.parseBoolean(
@@ -844,7 +867,8 @@ final class DataprocConf {
         componentGatewayEnabled, skipDelete,
         imageVersion, customImageUri, clusterMetaData, clusterLabels, networkTags,
         scopes, initActions, clusterProps, autoScalingPolicy, idleTtl,
-        tokenEndpoint, computeCredentialsMaxRetries, secureBootEnabled, vTpmEnabled, integrityMonitoringEnabled,
+        tokenEndpoint, computeEngineCredentials, secureBootEnabled, vTpmEnabled,
+        integrityMonitoringEnabled,
         clusterReuseEnabled, clusterReuseThresholdMinutes, clusterReuseRetryDelayMs,
         clusterReuseRetryMaxMs, clusterReuseUpdateMaxMs, clusterReuseKey,
         enablePredefinedAutoScaling, computeReadTimeout, computeConnectionTimeout, rootUrl,

@@ -24,7 +24,9 @@ import com.google.inject.Guice;
 import com.google.inject.Injector;
 import com.google.inject.Scopes;
 import io.cdap.cdap.api.metrics.MetricsCollectionService;
+import io.cdap.cdap.api.security.store.SecureStore;
 import io.cdap.cdap.api.security.store.SecureStoreInfo;
+import io.cdap.cdap.api.security.store.SecureStoreManager;
 import io.cdap.cdap.api.security.store.SecureStoreMetadata;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
@@ -33,31 +35,50 @@ import io.cdap.cdap.common.encryption.AeadCipher;
 import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
+import io.cdap.cdap.common.http.DefaultCallerIdentityAccessor;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.namespace.InMemoryNamespaceAdmin;
 import io.cdap.cdap.common.namespace.NamespaceAdmin;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.EndpointAuthAnnotationScanner;
+import io.cdap.cdap.common.security.auth.EndpointAuthRule;
+import io.cdap.cdap.common.security.auth.HandlerKey;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
+import io.cdap.cdap.common.security.auth.VerifiedCaller;
+import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.internal.guava.reflect.TypeToken;
 import io.cdap.cdap.proto.NamespaceMeta;
+import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.security.SecureKeyCreateRequest;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
+import io.cdap.cdap.security.auth.context.AuthenticationTestContext;
+import io.cdap.cdap.security.auth.verifier.VerifiedPrincipalResolverModule;
 import io.cdap.cdap.security.authorization.AuthorizationTestModule;
 import io.cdap.cdap.security.guice.SecureStoreServerModule;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 import io.cdap.cdap.security.spi.authorization.NoOpAccessController;
+import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.common.http.HttpRequest;
 import io.cdap.common.http.HttpRequests;
 import io.cdap.common.http.HttpResponse;
+import io.cdap.http.HttpResponder;
 import io.cdap.http.NettyHttpService;
+import io.netty.handler.codec.http.DefaultHttpRequest;
+import io.netty.handler.codec.http.HttpMethod;
+import io.netty.handler.codec.http.HttpVersion;
 import java.lang.reflect.Type;
 import java.net.InetSocketAddress;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import org.apache.hadoop.conf.Configuration;
 import org.junit.AfterClass;
 import org.junit.Assert;
@@ -98,6 +119,7 @@ public class SecureStoreTest {
       new ConfigModule(cConf, new Configuration(), sConf),
       new SecureStoreServerModule(),
       new AuthorizationTestModule(),
+      new VerifiedPrincipalResolverModule(),
       new AuthenticationContextModules().getNoOpModule(),
       new AbstractModule() {
         @Override
@@ -123,11 +145,13 @@ public class SecureStoreTest {
     Mockito.doReturn(true).when(mockService).releaseLease(Mockito.anyString(), Mockito.anyString(),
         Mockito.anyString());
 
-    httpServer = new CommonNettyHttpServiceBuilder(injector.getInstance(CConfiguration.class), "SecureStore",
-                                                   new NoOpMetricsCollectionService(), true, auditLogContexts -> {},
-                                                    injector.getInstance(AeadCipher.class))
-      .setHttpHandlers(Arrays.asList(new SecureStoreHandler(mockService, mockService),
-          new SecureStoreInternalHandler(mockService, mockService)))
+    httpServer = new CommonNettyHttpServiceBuilder(injector.getInstance(CConfiguration.class),
+        "SecureStore", new NoOpMetricsCollectionService(), ChannelAuthenticationMode.STRICT,
+        new ServiceEndpointAuthPolicy(), null, auditLogContexts -> {})
+      .setHttpHandlers(Arrays.asList(
+          new SecureStoreHandler(mockService, mockService, new DefaultCallerIdentityAccessor()),
+          new SecureStoreInternalHandler(mockService, mockService,
+              new NoOpAccessController(), new AuthenticationTestContext())))
       .build();
 
     httpServer.start();
@@ -244,6 +268,67 @@ public class SecureStoreTest {
     keys = GSON.fromJson(response.getResponseBodyAsString(), LIST_TYPE);
     Assert.assertEquals(1, keys.size());
     Assert.assertEquals(DESCRIPTION2, keys.get(0).getDescription());
+  }
+
+  @Test
+  public void testWorkerAndRuntimeCallersDeniedSystemNamespaceAndTaskDelegationDeniedList()
+      throws Exception {
+    SecureStore mockStore = Mockito.mock(SecureStore.class);
+    SecureStoreManager mockMgr = Mockito.mock(SecureStoreManager.class);
+    io.netty.handler.codec.http.HttpRequest req =
+        new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/");
+
+    VerifiedCaller[] deniedOnSystem = new VerifiedCaller[] {
+        new VerifiedCaller.Builder(CallerTrustTier.RUNTIME, "runtime")
+            .setBoundRunId(new NamespaceId("ns1").app("a").spark("s").run("r1")).build(),
+        new VerifiedCaller.Builder(CallerTrustTier.TASK_DELEGATION, "task-delegation")
+            .setBoundNamespace("ns1").setTaskId("t1").setAllowedSecureKey("k1")
+            .setDelegatedViaWorker(WorkerScope.TASK_WORKER).build(),
+        new VerifiedCaller.Builder(CallerTrustTier.EXTERNAL_USER, "alice")
+            .setBoundNamespace("ns1").setDelegatedViaWorker(WorkerScope.TASK_WORKER).build(),
+        new VerifiedCaller.Builder(CallerTrustTier.EXTERNAL_USER, "alice")
+            .setBoundNamespace("ns1").setDelegatedViaWorker(WorkerScope.PREVIEW_RUNNER).build()
+    };
+
+    for (VerifiedCaller caller : deniedOnSystem) {
+      SecureStoreHandler handler = new SecureStoreHandler(mockStore, mockMgr,
+          () -> Optional.of(caller));
+      try {
+        handler.get(req, Mockito.mock(HttpResponder.class), "system", "oauth-secret");
+        Assert.fail("Expected UnauthorizedException on system get for " + caller.getTrustTier());
+      } catch (UnauthorizedException expected) {
+        // expected
+      }
+      try {
+        handler.getMetadata(req, Mockito.mock(HttpResponder.class), "system", "oauth-secret");
+        Assert.fail("Expected UnauthorizedException on system getMetadata for "
+            + caller.getTrustTier());
+      } catch (UnauthorizedException expected) {
+        // expected
+      }
+      try {
+        handler.list(req, Mockito.mock(HttpResponder.class), "system");
+        Assert.fail("Expected UnauthorizedException on system list for " + caller.getTrustTier());
+      } catch (UnauthorizedException expected) {
+        // expected
+      }
+    }
+
+    // Verify @EndpointAuth scanned rule for list excludes TASK_DELEGATION and allowSystemNamespace=false
+    ServiceEndpointAuthPolicy policy = new ServiceEndpointAuthPolicy().mergeWithAnnotations(
+        new EndpointAuthAnnotationScanner().scanHandlers(Collections.singletonList(
+            new SecureStoreHandler(mockStore, mockMgr, new DefaultCallerIdentityAccessor()))));
+    EndpointAuthRule listRule = policy.resolve(
+        new HandlerKey(SecureStoreHandler.class, "list", "GET"),
+        "/v3/namespaces/ns1/securekeys");
+    Assert.assertFalse("SecureStoreHandler#list must not set allowSystemNamespace",
+        listRule.isAllowSystemNamespace());
+    VerifiedCaller taskDelegation = new VerifiedCaller.Builder(
+        CallerTrustTier.TASK_DELEGATION, "task-delegation")
+        .setBoundNamespace("ns1").setTaskId("t1").setAllowedSecureKey("k1")
+        .setDelegatedViaWorker(WorkerScope.TASK_WORKER).build();
+    Assert.assertFalse("SecureStoreHandler#list must deny TASK_DELEGATION",
+        listRule.isAllowed(taskDelegation));
   }
 
   public HttpResponse create(String key, SecureKeyCreateRequest keyCreateRequest) throws Exception {

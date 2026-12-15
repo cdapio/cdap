@@ -22,6 +22,7 @@ import com.google.inject.multibindings.Multibinder;
 import com.google.inject.name.Names;
 import io.cdap.cdap.app.store.preview.PreviewStore;
 import io.cdap.cdap.common.conf.CConfiguration;
+import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.Constants.MessagingSystem;
 import io.cdap.cdap.data.runtime.DataSetsModules;
 import io.cdap.cdap.data2.datafabric.dataset.RemoteDatasetFramework;
@@ -83,7 +84,9 @@ public class PreviewManagerModule extends PrivateModule {
     Multibinder<HttpHandler> handlerBinder = Multibinder.newSetBinder(binder(), HttpHandler.class);
     handlerBinder.addBinding().to(PreviewHttpHandler.class);
     handlerBinder.addBinding().to(PreviewErrorClassificationHttpHandler.class);
-    handlerBinder.addBinding().to(PreviewHttpHandlerInternal.class);
+    if (distributedRunner) {
+      handlerBinder.addBinding().to(PreviewHttpHandlerInternal.class);
+    }
 
     if (!cConf.getBoolean(MessagingSystem.MESSAGING_SERVICE_ENABLED)) {
       // Add these handlers only if messaging service endpoint doesn't exist and preview runners need to
@@ -93,7 +96,7 @@ public class PreviewManagerModule extends PrivateModule {
       handlerBinder.addBinding().to(FetchHandler.class);
     }
 
-    CommonHandlers.add(handlerBinder);
+    CommonHandlers.add(handlerBinder, Constants.Service.PREVIEW_HTTP);
 
     bind(PreviewHttpServer.class);
     expose(PreviewHttpServer.class);

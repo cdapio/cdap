@@ -19,11 +19,15 @@ package io.cdap.cdap.internal.app.worker.sidecar;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Configuration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.encryption.TestAesGcmCipherCryptor;
 import io.cdap.cdap.internal.app.runtime.distributed.MockMasterEnvironment;
 import io.cdap.cdap.master.environment.MasterEnvironments;
+import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.tools.AuthenticationTool;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Rule;
 import org.junit.Test;
@@ -37,6 +41,11 @@ public class ArtifactLocalizerTwillRunnableTest {
   @Rule
   public TemporaryFolder temporaryFolder = new TemporaryFolder();
 
+  @After
+  public void tearDown() {
+    MasterEnvironments.setMasterEnvironment(null);
+  }
+
   @Test
   public void testDoInitialize() throws Exception {
     ArtifactLocalizerTwillRunnable artifactLocalizerTwillRunnable =
@@ -46,13 +55,8 @@ public class ArtifactLocalizerTwillRunnableTest {
 
   @Test
   public void testDoInitializeWithInternalAuth() throws Exception {
-    CConfiguration cConf = CConfiguration.create();
     File keyFile = new File(temporaryFolder.newFolder(), "keyfile");
-    cConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
-    cConf.setInt(Constants.ArtifactLocalizer.PORT, 0);
-    cConf.setBoolean(Constants.Security.SSL.INTERNAL_ENABLED, false);
-    cConf.set(Constants.CFG_LOCAL_DATA_DIR, temporaryFolder.newFolder().getAbsolutePath());
-    cConf.set(Constants.Security.CFG_FILE_BASED_KEYFILE_PATH, keyFile.getAbsolutePath());
+    CConfiguration cConf = createSecuredSidecarConfig(keyFile);
     new AuthenticationTool().generateKeyFile(cConf, keyFile.toPath());
 
     ArtifactLocalizerTwillRunnable artifactLocalizerTwillRunnable = createRunnable(cConf);
@@ -66,13 +70,8 @@ public class ArtifactLocalizerTwillRunnableTest {
 
   @Test
   public void testDoInitializeWithInternalAuthMissingKeyFileFails() throws Exception {
-    CConfiguration cConf = CConfiguration.create();
     File missingKeyFile = new File(temporaryFolder.newFolder(), "missing-keyfile");
-    cConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
-    cConf.setInt(Constants.ArtifactLocalizer.PORT, 0);
-    cConf.setBoolean(Constants.Security.SSL.INTERNAL_ENABLED, false);
-    cConf.set(Constants.CFG_LOCAL_DATA_DIR, temporaryFolder.newFolder().getAbsolutePath());
-    cConf.set(Constants.Security.CFG_FILE_BASED_KEYFILE_PATH, missingKeyFile.getAbsolutePath());
+    CConfiguration cConf = createSecuredSidecarConfig(missingKeyFile);
 
     ArtifactLocalizerTwillRunnable artifactLocalizerTwillRunnable = createRunnable(cConf);
     try {
@@ -80,7 +79,72 @@ public class ArtifactLocalizerTwillRunnableTest {
       Assert.fail("Expected doInitialize to fail when key file is missing");
     } catch (RuntimeException expected) {
       Assert.assertFalse(missingKeyFile.exists());
+      Assert.assertFalse("Expected keyfile load failure rather than startup config validation",
+          expected instanceof IllegalStateException);
     }
+  }
+
+  @Test
+  public void testDoInitializeWithInternalAuthMissingWorkerRoleFails() throws Exception {
+    File keyFile = new File(temporaryFolder.newFolder(), "keyfile");
+    CConfiguration cConf = createSecuredSidecarConfig(keyFile);
+    cConf.unset(Constants.Security.Authentication.SIDECAR_WORKER_ROLE);
+    new AuthenticationTool().generateKeyFile(cConf, keyFile.toPath());
+
+    ArtifactLocalizerTwillRunnable artifactLocalizerTwillRunnable = createRunnable(cConf);
+    try {
+      artifactLocalizerTwillRunnable.doInitialize();
+      Assert.fail("Expected doInitialize to fail when sidecar worker role is unset");
+    } catch (IllegalStateException expected) {
+      Assert.assertTrue(expected.getMessage()
+          .contains(Constants.Security.Authentication.SIDECAR_WORKER_ROLE));
+    }
+  }
+
+  @Test
+  public void testDoInitializeWithInternalAuthWithoutSecurityEnabledFails() throws Exception {
+    File keyFile = new File(temporaryFolder.newFolder(), "keyfile");
+    CConfiguration cConf = CConfiguration.create();
+    cConf.setBoolean(Constants.Security.ENABLED, false);
+    cConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
+    cConf.set(Constants.Security.Authentication.SIDECAR_WORKER_ROLE,
+        UserIdentity.IdentifierType.TASK_WORKER.name());
+    cConf.setInt(Constants.ArtifactLocalizer.PORT, 0);
+    cConf.setBoolean(Constants.Security.SSL.INTERNAL_ENABLED, false);
+    cConf.set(Constants.CFG_LOCAL_DATA_DIR, temporaryFolder.newFolder().getAbsolutePath());
+    cConf.set(Constants.Security.CFG_FILE_BASED_KEYFILE_PATH, keyFile.getAbsolutePath());
+    new AuthenticationTool().generateKeyFile(cConf, keyFile.toPath());
+
+    ArtifactLocalizerTwillRunnable artifactLocalizerTwillRunnable = createRunnable(cConf);
+    try {
+      artifactLocalizerTwillRunnable.doInitialize();
+      Assert.fail("Expected doInitialize to fail when internal auth is enabled without security");
+    } catch (IllegalStateException expected) {
+      Assert.assertTrue(expected.getMessage().contains(Constants.Security.INTERNAL_AUTH_ENABLED));
+    }
+  }
+
+  /**
+   * Builds a valid secured distributed sidecar configuration satisfying startup validation
+   * invariants so tests exercise real keyfile and sidecar initialization.
+   */
+  private CConfiguration createSecuredSidecarConfig(File keyFile) throws IOException {
+    CConfiguration cConf = CConfiguration.create();
+    cConf.setBoolean(Constants.Security.ENABLED, true);
+    cConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
+    cConf.set(Constants.Security.Encryption.USER_CREDENTIAL_ENCRYPTION_CIPHER_NAME,
+        TestAesGcmCipherCryptor.NAME);
+    cConf.setBoolean(Constants.Twill.Security.WORKER_MOUNT_SECRET, false);
+    cConf.setBoolean(Constants.AppFabric.USER_PROGRAM_LAUNCH_DISABLED, true);
+    cConf.setBoolean(Constants.TaskWorker.POOL_ENABLE, true);
+    cConf.setInt(Constants.Preview.CONTAINER_COUNT, 1);
+    cConf.set(Constants.Security.Authentication.SIDECAR_WORKER_ROLE,
+        UserIdentity.IdentifierType.TASK_WORKER.name());
+    cConf.setInt(Constants.ArtifactLocalizer.PORT, 0);
+    cConf.setBoolean(Constants.Security.SSL.INTERNAL_ENABLED, false);
+    cConf.set(Constants.CFG_LOCAL_DATA_DIR, temporaryFolder.newFolder().getAbsolutePath());
+    cConf.set(Constants.Security.CFG_FILE_BASED_KEYFILE_PATH, keyFile.getAbsolutePath());
+    return cConf;
   }
 
   private ArtifactLocalizerTwillRunnable createRunnable(CConfiguration cConf) throws Exception {

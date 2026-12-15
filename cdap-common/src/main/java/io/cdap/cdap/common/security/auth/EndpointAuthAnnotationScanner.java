@@ -174,6 +174,9 @@ public final class EndpointAuthAnnotationScanner {
     if (annotation.workerDelegation().length > 0) {
       builder.allowWorkerWrappedTaskDelegation(annotation.workerDelegation());
     }
+    if (annotation.allowSystemNamespace()) {
+      builder.allowSystemNamespace();
+    }
     return builder.build();
   }
 

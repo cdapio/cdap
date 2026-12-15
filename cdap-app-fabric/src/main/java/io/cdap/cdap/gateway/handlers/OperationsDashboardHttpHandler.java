@@ -17,6 +17,8 @@
 package io.cdap.cdap.gateway.handlers;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Strings;
+import com.google.common.collect.Iterables;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.inject.Inject;
@@ -35,20 +37,27 @@ import io.cdap.cdap.internal.app.runtime.schedule.TimeSchedulerService;
 import io.cdap.cdap.internal.app.runtime.schedule.TriggeringScheduleInfoAdapter;
 import io.cdap.cdap.internal.app.store.RunRecordDetail;
 import io.cdap.cdap.proto.ScheduledRuntime;
+import io.cdap.cdap.proto.id.EntityId;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.ProgramId;
 import io.cdap.cdap.proto.id.ProgramRunId;
 import io.cdap.cdap.proto.ops.DashboardProgramRunRecord;
+import io.cdap.cdap.proto.security.StandardPermission;
 import io.cdap.cdap.reporting.ProgramHeartbeatService;
 import io.cdap.cdap.scheduler.Scheduler;
+import io.cdap.cdap.security.spi.authorization.ContextAccessEnforcer;
 import io.cdap.http.HttpResponder;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -79,14 +88,25 @@ public class OperationsDashboardHttpHandler extends AbstractAppFabricHttpHandler
   private final ProgramHeartbeatService programHeartbeatService;
   private final Scheduler scheduler;
   private final TimeSchedulerService timeSchedulerService;
+  private final ContextAccessEnforcer contextAccessEnforcer;
 
-
+  /**
+   * Constructs an {@link OperationsDashboardHttpHandler}.
+   *
+   * @param programHeartbeatService heartbeat service scanning program run records
+   * @param scheduler schedule store
+   * @param timeSchedulerService time scheduler computing upcoming runtimes
+   * @param contextAccessEnforcer RBAC enforcer authorizing namespace dashboard reads
+   */
   @Inject
   public OperationsDashboardHttpHandler(ProgramHeartbeatService programHeartbeatService,
-      Scheduler scheduler, TimeSchedulerService timeSchedulerService) {
+      Scheduler scheduler, TimeSchedulerService timeSchedulerService,
+      ContextAccessEnforcer contextAccessEnforcer) {
     this.programHeartbeatService = programHeartbeatService;
     this.scheduler = scheduler;
     this.timeSchedulerService = timeSchedulerService;
+    this.contextAccessEnforcer = Objects.requireNonNull(contextAccessEnforcer,
+        "contextAccessEnforcer");
   }
 
   @GET
@@ -104,6 +124,20 @@ public class OperationsDashboardHttpHandler extends AbstractAppFabricHttpHandler
     if (namespaces.isEmpty()) {
       throw new BadRequestException(
           "'namespace' cannot be empty, please provide at least one namespace.");
+    }
+    Set<NamespaceId> namespaceIds = new LinkedHashSet<>();
+    for (String ns : namespaces) {
+      if (Strings.nullToEmpty(ns).trim().isEmpty()) {
+        throw new BadRequestException("Namespace name cannot be null or empty.");
+      }
+      try {
+        namespaceIds.add(new NamespaceId(ns));
+      } catch (IllegalArgumentException e) {
+        throw new BadRequestException("Invalid namespace: " + ns, e);
+      }
+    }
+    for (NamespaceId namespaceId : namespaceIds) {
+      contextAccessEnforcer.enforce(namespaceId, StandardPermission.GET);
     }
     long endTimeSecs = startTimeSecs + durationTimeSecs;
 
@@ -140,41 +174,80 @@ public class OperationsDashboardHttpHandler extends AbstractAppFabricHttpHandler
     // Sort result by start time.
     runRecordMetas = runRecordMetas.stream()
         .sorted(Comparator.comparingLong(RunRecordDetail::getStartTs))
-        .collect(java.util.stream.Collectors.toList());
+        .collect(Collectors.toList());
+
+    List<ProgramSchedule> timeSchedules = endTimeSecs > currentTimeInSeconds
+        ? getTimeSchedules(namespaceIds)
+        : Collections.emptyList();
+
+    // Batch-filter returned run records and schedules by per-program visibility so callers with
+    // only namespace-level GET cannot enumerate runs or schedules of hidden applications.
+    Set<ProgramId> candidatePrograms = new HashSet<>();
+    for (RunRecordDetail runRecordMeta : runRecordMetas) {
+      candidatePrograms.add(runRecordMeta.getProgramRunId().getParent());
+    }
+    for (ProgramSchedule programSchedule : timeSchedules) {
+      candidatePrograms.add(programSchedule.getProgramId());
+    }
+    Set<? extends EntityId> visiblePrograms = filterVisibleEntities(candidatePrograms);
 
     List<DashboardProgramRunRecord> result = new ArrayList<>();
     for (RunRecordDetail runRecordMeta : runRecordMetas) {
-      result.add(OperationsDashboardHttpHandler.runRecordToDashboardRecord(runRecordMeta));
+      if (visiblePrograms.contains(runRecordMeta.getProgramRunId().getParent())) {
+        result.add(OperationsDashboardHttpHandler.runRecordToDashboardRecord(runRecordMeta));
+      }
     }
 
-    Set<NamespaceId> namespaceIds = namespaces.stream().map(NamespaceId::new)
-        .collect(Collectors.toSet());
     // if the end time is in the future, also add scheduled program runs to the result
     // if start time in query is earlier than current time, use currentTime as start when querying future schedules
     long scheduleStartTimeSeconds =
         startTimeSecs > currentTimeInSeconds ? startTimeSecs : currentTimeInSeconds;
     if (endTimeSecs > currentTimeInSeconds) {
       // end time is exclusive
-      result.addAll(getAllScheduledRuns(namespaceIds, scheduleStartTimeSeconds, endTimeSecs + 1));
+      result.addAll(getAllScheduledRuns(
+          timeSchedules, visiblePrograms, scheduleStartTimeSeconds, endTimeSecs + 1));
     }
     responder.sendJson(HttpResponseStatus.OK, GSON.toJson(result));
   }
 
   /**
-   * Gets all the scheduled program run in the given time range from the given namespaces.
+   * Filters {@code candidates} through {@link ContextAccessEnforcer#isVisible(Set)} in bounded
+   * batches matching {@link Constants.Security.Authorization#VISIBLE_BATCH_SIZE}.
+   */
+  private Set<? extends EntityId> filterVisibleEntities(Set<? extends EntityId> candidates) {
+    if (candidates.isEmpty()) {
+      return Collections.emptySet();
+    }
+    if (candidates.size() <= Constants.Security.Authorization.VISIBLE_BATCH_SIZE) {
+      return contextAccessEnforcer.isVisible(candidates);
+    }
+    Set<EntityId> visible = new HashSet<>();
+    for (List<? extends EntityId> batch : Iterables.partition(
+        candidates, Constants.Security.Authorization.VISIBLE_BATCH_SIZE)) {
+      visible.addAll(contextAccessEnforcer.isVisible(new HashSet<>(batch)));
+    }
+    return visible;
+  }
+
+  /**
+   * Gets all the scheduled program runs in the given time range for visible schedules.
    *
-   * @param namespaceIds the namespaces to get the program runs from
+   * @param timeSchedules enabled time schedules in the requested namespaces
+   * @param visiblePrograms subset of program IDs visible to the current caller
    * @param startTimeSecs the start of the time range in seconds (inclusive, i.e. scheduled time
    *     larger or equal to the start will be returned)
    * @param endTimeSecs the end of the time range in seconds (exclusive, i.e. scheduled time
    *     smaller than the end will be returned)
    * @return a list of dashboard program run records with scheduled time as start time
    */
-  private List<DashboardProgramRunRecord> getAllScheduledRuns(Set<NamespaceId> namespaceIds,
-      long startTimeSecs, long endTimeSecs) throws Exception {
+  private List<DashboardProgramRunRecord> getAllScheduledRuns(List<ProgramSchedule> timeSchedules,
+      Set<? extends EntityId> visiblePrograms, long startTimeSecs, long endTimeSecs)
+      throws Exception {
     List<DashboardProgramRunRecord> result = new ArrayList<>();
-    // get enabled time schedules from all given namespaces
-    for (ProgramSchedule programSchedule : getTimeSchedules(namespaceIds)) {
+    for (ProgramSchedule programSchedule : timeSchedules) {
+      if (!visiblePrograms.contains(programSchedule.getProgramId())) {
+        continue;
+      }
       try {
         result.addAll(getScheduledDashboardRecords(programSchedule, startTimeSecs, endTimeSecs));
       } catch (Exception e) {
