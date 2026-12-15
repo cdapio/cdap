@@ -26,6 +26,8 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.namespace.NamespaceAdmin;
 import io.cdap.cdap.common.security.AuditDetail;
 import io.cdap.cdap.common.security.AuditPolicy;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
 import io.cdap.cdap.gateway.handlers.util.AbstractAppFabricHttpHandler;
 import io.cdap.cdap.proto.NamespaceMeta;
 import io.cdap.cdap.proto.id.NamespaceId;
@@ -67,6 +69,8 @@ public class NamespaceHttpHandler extends AbstractAppFabricHttpHandler {
    */
   @GET
   @Path("/namespaces")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void getAllNamespaces(HttpRequest request, HttpResponder responder) throws Exception {
     // return keytab URI without version
     responder.sendJson(HttpResponseStatus.OK,
@@ -85,6 +89,8 @@ public class NamespaceHttpHandler extends AbstractAppFabricHttpHandler {
    */
   @GET
   @Path("/namespaces/{namespace-id}")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void getNamespace(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId) throws Exception {
     // return keytab URI without version

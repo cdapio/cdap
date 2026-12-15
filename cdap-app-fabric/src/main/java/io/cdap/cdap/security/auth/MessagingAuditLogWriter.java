@@ -21,6 +21,7 @@ import com.google.inject.Inject;
 import io.cdap.cdap.api.auditlogging.AuditLogWriter;
 import io.cdap.cdap.api.messaging.TopicNotFoundException;
 import io.cdap.cdap.api.retry.RetryableException;
+import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.service.Retries;
@@ -99,7 +100,7 @@ public class MessagingAuditLogWriter implements AuditLogWriter {
           // Refer to property `messaging.system.topics`.
           throw new RetryableException(e);
         }
-      }, retryStrategy, Retries.ALWAYS_TRUE);
+      }, retryStrategy, t -> !(t instanceof AccessException));
     } catch (Exception e) {
       throw new RuntimeException("Failed to publish audit log event to TMS.", e);
     }

@@ -35,6 +35,7 @@ import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.security.HttpsEnabler;
 import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
 import io.cdap.cdap.common.service.RetryOnStartFailureService;
 import io.cdap.cdap.common.service.RetryStrategies;
 import io.cdap.cdap.common.service.RetryStrategy;
@@ -56,6 +57,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -79,6 +81,7 @@ public class LogBufferService extends AbstractIdleService {
   private final List<CheckpointManager<LogBufferFileOffset>> checkpointManagers = new ArrayList<>();
   private final CommonNettyHttpServiceFactory commonNettyHttpServiceFactory;
   private final TransactionRunner txRunner;
+  private final InternalCallAuthorizer internalCallAuthorizer;
 
   private Cancellable cancellable;
   private NettyHttpService httpService;
@@ -89,7 +92,8 @@ public class LogBufferService extends AbstractIdleService {
       @Named(Constants.LogSaver.LOG_SAVER_HANDLER) Set<HttpHandler> handlers,
       Provider<AppenderContext> contextProvider,
       CommonNettyHttpServiceFactory commonNettyHttpServiceFactory,
-      TransactionRunner txRunner) {
+      TransactionRunner txRunner,
+      InternalCallAuthorizer internalCallAuthorizer) {
     this.cConf = cConf;
     this.sConf = sConf;
     this.handlers = handlers;
@@ -97,6 +101,8 @@ public class LogBufferService extends AbstractIdleService {
     this.discoveryService = discoveryService;
     this.commonNettyHttpServiceFactory = commonNettyHttpServiceFactory;
     this.txRunner = txRunner;
+    this.internalCallAuthorizer = Objects.requireNonNull(internalCallAuthorizer,
+        "internalCallAuthorizer");
   }
 
   @Override
@@ -124,7 +130,8 @@ public class LogBufferService extends AbstractIdleService {
 
     // create and start http service
     Set<HttpHandler> handlers = new HashSet<>(this.handlers);
-    handlers.add(new LogBufferHandler(concurrentWriter));
+    int numPartitions = cConf.getInt(Constants.Logging.NUM_PARTITIONS);
+    handlers.add(new LogBufferHandler(concurrentWriter, internalCallAuthorizer, numPartitions));
     NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(
             Constants.Service.LOGSAVER, ChannelAuthenticationMode.STRICT)
         .setHttpHandlers(handlers)

@@ -56,9 +56,9 @@ import javax.annotation.Nullable;
  * <ul>
  *   <li>1-to-1 binding between wire {@link Credential.CredentialType} and signed
  *       {@link UserIdentity.IdentifierType}.</li>
- *   <li>Central legacy v2 {@code (INTERNAL, "runtime")} guard: never granted
- *       {@link CallerTrustTier#SYSTEM} anywhere; accepted only on endpoints that explicitly opt in
- *       during upgrade cutover.</li>
+ *   <li>Unconditionally rejects legacy {@code (INTERNAL, "runtime")} tokens everywhere; remote
+ *       runtimes must authenticate with run-bound {@link UserIdentity.IdentifierType#RUNTIME}
+ *       tokens.</li>
  *   <li>{@code w1:} worker envelope unwrapping and verbatim UTF-8 user-bound AEAD credential
  *       verification, keeping the encrypted user credential on
  *       {@link VerifiedCaller#getCredential()}.</li>
@@ -131,6 +131,9 @@ public final class StrictCredentialVerifier implements CredentialVerifier {
           "Caller %s denied by endpoint rule %s", caller, rule));
     }
     enforceBoundNamespaceOnPath(caller, request, rule);
+    if (rule.isRequireBoundApplication() && caller.getTrustTier() == CallerTrustTier.RUNTIME) {
+      enforceBoundApplicationOnPath(caller, request, rule.isAllowSystemNamespace());
+    }
     return caller;
   }
 
@@ -192,6 +195,72 @@ public final class StrictCredentialVerifier implements CredentialVerifier {
         return;
       }
       fromIndex = end;
+    }
+  }
+
+  /**
+   * Enforces that a {@link CallerTrustTier#RUNTIME} caller matches its bound
+   * {@link ProgramRunId#getApplication()} against every target {@code /apps/<app>} segment in both
+   * the undecoded raw path and the normalized path. When {@code allowSystemNamespace} is enabled
+   * for a system-service route prefix ({@code /namespaces/system/apps/<sysApp>/.../methods/...}),
+   * only that hosting system-service {@code /apps/} segment before {@code /methods/} is exempted.
+   */
+  private void enforceBoundApplicationOnPath(VerifiedCaller caller, AuthenticationRequest request,
+      boolean allowSystemNamespace) throws UnauthorizedException {
+    ProgramRunId boundRun = caller.getBoundRunId().orElse(null);
+    if (boundRun == null || boundRun.getApplication().isEmpty()) {
+      throw new UnauthorizedException("Runtime caller is missing bound application identity");
+    }
+    String boundApp = boundRun.getApplication();
+    String rawPath = request.getRawPath();
+    enforceBoundApplicationSegments(rawPath, boundApp, allowSystemNamespace);
+
+    String normalizedPath = request.getNormalizedPath();
+    if (!normalizedPath.equals(rawPath)) {
+      enforceBoundApplicationSegments(normalizedPath, boundApp, allowSystemNamespace);
+    }
+  }
+
+  /**
+   * Validates every target {@code /apps/<app>} segment in {@code path} against {@code boundApp},
+   * failing closed if no target {@code /apps/} segment is present.
+   */
+  private void enforceBoundApplicationSegments(String path, String boundApp,
+      boolean allowSystemNamespace) throws UnauthorizedException {
+    String marker = "/apps/";
+    String systemNsPrefix = "/namespaces/" + NamespaceId.SYSTEM.getNamespace();
+    int methodsIdx = path.indexOf("/methods/");
+    int matchedAppSegments = 0;
+    int fromIndex = 0;
+    while (fromIndex < path.length()) {
+      int idx = path.indexOf(marker, fromIndex);
+      if (idx < 0) {
+        break;
+      }
+      int start = idx + marker.length();
+      int end = path.indexOf('/', start);
+      String segment = end < 0 ? path.substring(start) : path.substring(start, end);
+      boolean isHostSystemServiceApp = allowSystemNamespace
+          && methodsIdx > idx
+          && idx >= systemNsPrefix.length()
+          && path.regionMatches(idx - systemNsPrefix.length(), systemNsPrefix, 0,
+              systemNsPrefix.length());
+      if (!isHostSystemServiceApp) {
+        if (segment.isEmpty() || !boundApp.equals(segment)) {
+          throw new UnauthorizedException(String.format(
+              "Cross-application segment '%s' after '/apps/' denied for runtime bound to '%s'",
+              segment, boundApp));
+        }
+        matchedAppSegments++;
+      }
+      if (end < 0) {
+        break;
+      }
+      fromIndex = end;
+    }
+    if (matchedAppSegments == 0) {
+      throw new UnauthorizedException(
+          "Missing target '/apps/<app>' segment for runtime bound to '" + boundApp + "'");
     }
   }
 

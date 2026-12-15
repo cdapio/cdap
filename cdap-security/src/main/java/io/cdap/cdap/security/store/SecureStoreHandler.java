@@ -28,8 +28,14 @@ import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.security.AuditDetail;
 import io.cdap.cdap.common.security.AuditPolicy;
+import io.cdap.cdap.common.security.auth.CallerIdentityAccessor;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
+import io.cdap.cdap.common.security.auth.WorkerScope;
+import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.SecureKeyId;
 import io.cdap.cdap.proto.security.SecureKeyCreateRequest;
+import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HttpResponder;
 import io.netty.buffer.ByteBuf;
@@ -44,6 +50,7 @@ import java.io.InputStreamReader;
 import java.io.Reader;
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
+import java.util.Objects;
 import javax.ws.rs.DELETE;
 import javax.ws.rs.GET;
 import javax.ws.rs.PUT;
@@ -62,11 +69,18 @@ public class SecureStoreHandler extends AbstractHttpHandler {
 
   private final SecureStore secureStore;
   private final SecureStoreManager secureStoreManager;
+  private final CallerIdentityAccessor callerIdentityAccessor;
 
+  /**
+   * Creates a {@link SecureStoreHandler} with explicit {@link CallerIdentityAccessor}.
+   */
   @Inject
-  public SecureStoreHandler(SecureStore secureStore, SecureStoreManager secureStoreManager) {
-    this.secureStore = secureStore;
-    this.secureStoreManager = secureStoreManager;
+  public SecureStoreHandler(SecureStore secureStore, SecureStoreManager secureStoreManager,
+      CallerIdentityAccessor callerIdentityAccessor) {
+    this.secureStore = Objects.requireNonNull(secureStore, "secureStore");
+    this.secureStoreManager = Objects.requireNonNull(secureStoreManager, "secureStoreManager");
+    this.callerIdentityAccessor = Objects.requireNonNull(callerIdentityAccessor,
+        "callerIdentityAccessor");
   }
 
   @Path("/{key-name}")
@@ -111,28 +125,58 @@ public class SecureStoreHandler extends AbstractHttpHandler {
 
   @Path("/{key-name}")
   @GET
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME},
+      workerExternal = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER},
+      workerDelegation = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER})
   public void get(HttpRequest httpRequest, HttpResponder httpResponder,
       @PathParam("namespace-id") String namespace,
       @PathParam("key-name") String name) throws Exception {
-    SecureKeyId secureKeyId = new SecureKeyId(namespace, name);
+    rejectBoundSystemNamespaceAccess(namespace);
     httpResponder.sendByteArray(HttpResponseStatus.OK, secureStore.getData(namespace, name),
         new DefaultHttpHeaders().set(HttpHeaderNames.CONTENT_TYPE, "text/plain;charset=utf-8"));
   }
 
   @Path("/{key-name}/metadata")
   @GET
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME},
+      workerExternal = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER},
+      workerDelegation = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER})
   public void getMetadata(HttpRequest httpRequest, HttpResponder httpResponder,
       @PathParam("namespace-id") String namespace,
       @PathParam("key-name") String name) throws Exception {
+    rejectBoundSystemNamespaceAccess(namespace);
     SecureStoreMetadata metadata = secureStore.getMetadata(namespace, name);
     httpResponder.sendJson(HttpResponseStatus.OK, GSON.toJson(metadata));
   }
 
   @Path("/")
   @GET
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME},
+      workerExternal = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER})
   public void list(HttpRequest httpRequest, HttpResponder httpResponder,
       @PathParam("namespace-id") String namespace) throws Exception {
+    rejectBoundSystemNamespaceAccess(namespace);
     httpResponder.sendJson(HttpResponseStatus.OK, GSON.toJson(secureStore.list(namespace)));
+  }
+
+  /**
+   * Prevents {@link CallerTrustTier#RUNTIME}, {@link CallerTrustTier#TASK_DELEGATION}, and
+   * worker-delegated callers from reading secrets in the {@code system} namespace directly over
+   * {@code secure.store.service}, regardless of whether external RBAC authorization is enabled.
+   */
+  private void rejectBoundSystemNamespaceAccess(String namespace) throws UnauthorizedException {
+    if (NamespaceId.SYSTEM.getNamespace().equals(namespace)
+        && callerIdentityAccessor.getVerifiedCaller()
+            .map(caller -> caller.getTrustTier() == CallerTrustTier.RUNTIME
+                || caller.getTrustTier() == CallerTrustTier.TASK_DELEGATION
+                || caller.isDelegatedViaWorker())
+            .orElse(false)) {
+      throw new UnauthorizedException(
+          "Worker and runtime callers cannot directly access system-namespace secure keys");
+    }
   }
 
   private SecureKeyCreateRequest parseBody(FullHttpRequest request) throws IOException {

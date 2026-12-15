@@ -32,6 +32,7 @@ import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
+import io.cdap.cdap.common.http.DefaultCallerIdentityAccessor;
 import io.cdap.cdap.common.internal.remote.DefaultInternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.DefaultRemoteTaskExecutorFactory;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
@@ -156,7 +157,8 @@ public class RemoteSourceControlOperationRunnerTest extends SourceControlTestBas
       .setHttpHandlers(
         new TaskWorkerHttpHandlerInternal(cConf, discoveryService, discoveryService, className -> {
         }, new NoOpMetricsCollectionService(), request -> HttpResponseStatus.OK),
-        new SecureStoreHandler(fileSecureStoreService, fileSecureStoreService)
+        new SecureStoreHandler(fileSecureStoreService, fileSecureStoreService,
+            new DefaultCallerIdentityAccessor())
       )
       .setChannelPipelineModifier(new ChannelPipelineModifier() {
         @Override
