@@ -21,6 +21,7 @@ import com.google.common.base.Strings;
 import com.google.inject.Inject;
 import io.cdap.cdap.api.common.HttpErrorStatusProvider;
 import io.cdap.cdap.api.security.AccessException;
+import io.cdap.cdap.api.service.ServiceUnavailableException;
 import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.GoneException;
 import io.cdap.cdap.common.conf.CConfiguration;
@@ -296,8 +297,21 @@ public class RuntimeServiceRoutingHandler extends AbstractServiceRoutingHandler 
       throw new UnauthorizedException(String.format(
           "Runtime routing request to forbidden service '%s' is not permitted", service));
     }
-    if (ALLOWED_SERVICES.contains(service) || isSystemAppService(service)
-        || allowlist.hasService(service)) {
+    if (ALLOWED_SERVICES.contains(service) || isSystemAppService(service)) {
+      return;
+    }
+    RuntimeCallbackAllowlist.ServiceAvailability availability =
+        allowlist.checkServiceAvailability(service);
+    if (availability == RuntimeCallbackAllowlist.ServiceAvailability.ALLOWED) {
+      return;
+    }
+    if (availability == RuntimeCallbackAllowlist.ServiceAvailability.ALLOWLIST_UNAVAILABLE) {
+      if (validationReporter.isValidationEnabled()) {
+        throw new ServiceUnavailableException(Constants.Service.RUNTIME,
+            "Runtime callback allowlist extra rules have not been loaded yet");
+      }
+      LOG.debug("Extra runtime callback allowlist rules not yet loaded; permitting service '{}' "
+          + "in report-only mode", service);
       return;
     }
     throw new UnauthorizedException(String.format(
@@ -347,7 +361,15 @@ public class RuntimeServiceRoutingHandler extends AbstractServiceRoutingHandler 
     RuntimeCallbackAllowlist.MatchResult match = allowlist.match(
         canonicalServicePath, service, request.method().name(), tokenRunId,
         validated.getRuntimeScopes());
-    if (!match.isAllowed() || (!hasBody && match.requiresBodyCheck())) {
+    if (match.isAllowlistUnavailable()) {
+      if (validationReporter.isValidationEnabled()) {
+        throw new ServiceUnavailableException(Constants.Service.RUNTIME,
+            "Runtime callback allowlist extra rules have not been loaded yet");
+      }
+      LOG.debug("Extra runtime callback allowlist rules not yet loaded; forwarding request in "
+              + "report-only mode: run={}, service={}, method={}, path={}",
+          tokenRunId, service, request.method().name(), match.getLogPath());
+    } else if (!match.isAllowed() || (!hasBody && match.requiresBodyCheck())) {
       RuntimeValidationFailure failure = match.isAllowed()
           ? RuntimeValidationFailure.API_NOT_ALLOWED : match.getFailure();
       boolean enforce = validationReporter.reportFailure(

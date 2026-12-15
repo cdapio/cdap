@@ -533,6 +533,12 @@ public class RouterPathLookupTest {
     Assert.assertFalse(RouterPathLookup.endsWith(new String[]{"a", "b", "c", "d"}, "a", "b", null));
   }
 
+  @Test
+  public void testRuntimeAllowlistPaths() {
+    assertRoutingForAllMethods("/v3/runtime/allowlist/extra", RouterPathLookup.APP_FABRIC_HTTP);
+    assertRoutingForAllMethods("/v3Internal/runtime/allowlist/extra", RouterPathLookup.DONT_ROUTE);
+  }
+
   private void assertRouting(String path, RouteDestination destination) {
     for (HttpMethod method : ImmutableList.of(HttpMethod.GET, HttpMethod.POST, HttpMethod.DELETE)) {
       HttpRequest httpRequest = new DefaultHttpRequest(VERSION, method, path);
