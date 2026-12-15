@@ -180,6 +180,7 @@ public class RuntimeClientServiceTest {
     Injector injector = Guice.createInjector(
         new ConfigModule(cConf),
         new IOModule(),
+        RemoteAuthenticatorModules.getNoOpModule(),
         new LocalLocationModule(),
         new MessagingServerRuntimeModule().getInMemoryModules(),
         new AuthenticationContextModules().getNoOpModule(),

@@ -82,6 +82,8 @@ import io.cdap.cdap.gateway.handlers.ProgramLifecycleHttpHandlerInternal;
 import io.cdap.cdap.gateway.handlers.ProgramRuntimeHttpHandler;
 import io.cdap.cdap.gateway.handlers.ProgramScheduleHttpHandler;
 import io.cdap.cdap.gateway.handlers.ProvisionerHttpHandler;
+import io.cdap.cdap.gateway.handlers.RuntimeCallbackAllowlistHttpHandler;
+import io.cdap.cdap.gateway.handlers.RuntimeCallbackAllowlistHttpHandlerInternal;
 import io.cdap.cdap.gateway.handlers.SourceControlManagementHttpHandler;
 import io.cdap.cdap.gateway.handlers.TransactionHttpHandler;
 import io.cdap.cdap.gateway.handlers.UsageHandler;
@@ -543,6 +545,8 @@ public final class AppFabricServiceRuntimeModule extends RuntimeModule {
         handlerBinder.addBinding().to(AppLifecycleHttpHandlerInternal.class);
         handlerBinder.addBinding().to(ProgramLifecycleHttpHandler.class);
         handlerBinder.addBinding().to(ProgramLifecycleHttpHandlerInternal.class);
+        handlerBinder.addBinding().to(RuntimeCallbackAllowlistHttpHandler.class);
+        handlerBinder.addBinding().to(RuntimeCallbackAllowlistHttpHandlerInternal.class);
         handlerBinder.addBinding().to(WorkflowHttpHandler.class);
 
         if (!cConf.getBoolean(MessagingSystem.MESSAGING_SERVICE_ENABLED)) {

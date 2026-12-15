@@ -17,6 +17,7 @@
 package io.cdap.cdap.internal.app.runtime.monitor;
 
 import com.google.common.base.Strings;
+import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.hash.Hashing;
 import com.google.common.util.concurrent.Service;
@@ -460,11 +461,11 @@ public class RuntimeServiceRoutingTest {
 
         CConfiguration allowlistConf = CConfiguration.create();
         allowlistConf.setBoolean(Constants.RuntimeMonitor.RUNTIME_TOKEN_VALIDATION_ENABLED, true);
-        allowlistConf.set(Constants.RuntimeMonitor.RUNTIME_TOKEN_ALLOWLIST_EXTRA_RULES,
-            "[{\"service\":\"capture\",\"methods\":[\"GET\",\"POST\"],\"pathTemplate\":\"/echo\"},"
-                + "{\"service\":\"nonexistent-service\",\"methods\":[\"GET\"],"
-                + "\"pathTemplate\":\"/echo\"}]");
-        RuntimeCallbackAllowlist allowlist = new RuntimeCallbackAllowlist(allowlistConf);
+        String extraRules = "[{\"service\":\"capture\",\"methods\":[\"GET\",\"POST\"],"
+            + "\"pathTemplate\":\"/echo\"},{\"service\":\"nonexistent-service\","
+            + "\"methods\":[\"GET\"],\"pathTemplate\":\"/echo\"}]";
+        RuntimeCallbackAllowlist allowlist = new RuntimeCallbackAllowlist(
+            allowlistConf, () -> extraRules, Ticker.systemTicker(), Mockito.mock(Logger.class));
         RuntimeValidationReporter validationReporter = new RuntimeValidationReporter(
             allowlistConf, new NoOpMetricsCollectionService());
 
