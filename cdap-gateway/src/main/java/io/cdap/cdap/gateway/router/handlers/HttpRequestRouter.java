@@ -22,7 +22,10 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.discovery.EndpointStrategy;
 import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.http.Channels;
+import io.cdap.cdap.common.service.ServiceDiscoverable;
 import io.cdap.cdap.gateway.router.RouterServiceLookup;
+import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.proto.id.ProgramId;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.channel.Channel;
@@ -40,6 +43,7 @@ import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpClientCodec;
+import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
@@ -127,9 +131,9 @@ public class HttpRequestRouter extends ChannelDuplexHandler {
           }
         };
 
-        currentMessageSender = getMessageSender(
-            httpRequestChannel, getDiscoverable(request)
-        );
+        Discoverable destination = getDiscoverable(request);
+        stripCredentialsIfUserService(destination, request);
+        currentMessageSender = getMessageSender(httpRequestChannel, destination);
       }
 
       if (inflightRequests == 1 && currentMessageSender != null) {
@@ -249,6 +253,28 @@ public class HttpRequestRouter extends ChannelDuplexHandler {
           "No discoverable found for request " + getRequestLine(httpRequest));
     }
     return discoverable;
+  }
+
+  /**
+   * Strips control-plane credentials when forwarding to non-{@code system} user program HTTP
+   * services so user code cannot harvest caller AEAD-wrapped credentials or bearer tokens.
+   */
+  private void stripCredentialsIfUserService(Discoverable destination, HttpRequest request) {
+    String serviceName = destination.getName();
+    if (!ServiceDiscoverable.isUserService(serviceName)) {
+      return;
+    }
+    boolean isSystemNamespace = false;
+    try {
+      ProgramId programId = ServiceDiscoverable.getId(serviceName);
+      isSystemNamespace = NamespaceId.SYSTEM.equals(programId.getNamespaceId());
+    } catch (RuntimeException e) {
+      // Fail closed on unparseable user-service discoverable names.
+    }
+    if (!isSystemNamespace) {
+      request.headers().remove(Constants.Security.Headers.RUNTIME_TOKEN);
+      request.headers().remove(HttpHeaderNames.AUTHORIZATION);
+    }
   }
 
   /**
