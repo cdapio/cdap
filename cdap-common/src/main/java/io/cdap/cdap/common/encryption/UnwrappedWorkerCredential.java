@@ -21,7 +21,7 @@ import io.cdap.cdap.proto.security.Credential;
 import java.util.Objects;
 
 /**
- * Immutable result of unwrapping and verifying a Layer-2 {@code w1:} worker credential envelope.
+ * Immutable result of unwrapping and verifying a {@code w1:} worker credential envelope.
  */
 public final class UnwrappedWorkerCredential {
 
@@ -35,7 +35,7 @@ public final class UnwrappedWorkerCredential {
    * Creates an {@link UnwrappedWorkerCredential}.
    *
    * @param workerScope verified worker scope from the envelope header and AEAD AD
-   * @param innerCredential inner Layer-1 credential (ciphertext or signed token)
+   * @param innerCredential inner credential (encrypted external credential or signed token)
    * @param expiryEpochMs verified expiry timestamp in epoch milliseconds
    * @param namespace bound namespace from the envelope payload
    * @param taskId bound task/poller ID from the envelope payload
@@ -59,9 +59,9 @@ public final class UnwrappedWorkerCredential {
   }
 
   /**
-   * Returns the inner Layer-1 credential (remains encrypted for {@code EXTERNAL_ENCRYPTED}).
+   * Returns the inner credential (remains encrypted for {@code EXTERNAL_ENCRYPTED}).
    *
-   * @return inner Layer-1 credential
+   * @return inner credential
    */
   public Credential getInnerCredential() {
     return innerCredential;

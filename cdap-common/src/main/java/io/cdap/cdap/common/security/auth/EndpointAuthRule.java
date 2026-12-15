@@ -32,7 +32,7 @@ public final class EndpointAuthRule {
   private final Set<WorkerScope> allowedWorkerExternalScopes;
   private final Set<WorkerScope> allowedWorkerTaskDelegationScopes;
   private final boolean runtimeTokenIdentityDerivation;
-  private final boolean legacyRuntimeTokenAllowed;
+  private final boolean allowSystemNamespace;
 
   private EndpointAuthRule(Builder builder) {
     this.allowAnonymous = builder.allowAnonymous;
@@ -46,7 +46,7 @@ public final class EndpointAuthRule {
         ? Collections.emptySet()
         : Collections.unmodifiableSet(EnumSet.copyOf(builder.allowedWorkerTaskDelegationScopes));
     this.runtimeTokenIdentityDerivation = builder.runtimeTokenIdentityDerivation;
-    this.legacyRuntimeTokenAllowed = builder.legacyRuntimeTokenAllowed;
+    this.allowSystemNamespace = builder.allowSystemNamespace;
   }
 
   /**
@@ -99,13 +99,14 @@ public final class EndpointAuthRule {
   }
 
   /**
-   * Returns {@code true} when legacy v2 {@code (INTERNAL, "runtime")} tokens are accepted on this
-   * endpoint during upgrade cutover (scoped strictly to {@code RuntimeServer}).
+   * Returns {@code true} when namespace-bound callers may access {@code /namespaces/system/...}
+   * on this endpoint in addition to their own bound namespace (for example, shared read-only
+   * system artifact or system service routes).
    *
-   * @return {@code true} if legacy v2 runtime tokens are accepted
+   * @return {@code true} if {@code /namespaces/system/...} is allowed for namespace-bound callers
    */
-  public boolean isLegacyRuntimeTokenAllowed() {
-    return legacyRuntimeTokenAllowed;
+  public boolean isAllowSystemNamespace() {
+    return allowSystemNamespace;
   }
 
   /**
@@ -150,7 +151,7 @@ public final class EndpointAuthRule {
     EndpointAuthRule that = (EndpointAuthRule) o;
     return allowAnonymous == that.allowAnonymous
         && runtimeTokenIdentityDerivation == that.runtimeTokenIdentityDerivation
-        && legacyRuntimeTokenAllowed == that.legacyRuntimeTokenAllowed
+        && allowSystemNamespace == that.allowSystemNamespace
         && allowedDirectTiers.equals(that.allowedDirectTiers)
         && allowedWorkerExternalScopes.equals(that.allowedWorkerExternalScopes)
         && allowedWorkerTaskDelegationScopes.equals(that.allowedWorkerTaskDelegationScopes);
@@ -160,7 +161,7 @@ public final class EndpointAuthRule {
   public int hashCode() {
     return Objects.hash(allowAnonymous, allowedDirectTiers, allowedWorkerExternalScopes,
         allowedWorkerTaskDelegationScopes, runtimeTokenIdentityDerivation,
-        legacyRuntimeTokenAllowed);
+        allowSystemNamespace);
   }
 
   @Override
@@ -171,7 +172,7 @@ public final class EndpointAuthRule {
         + ", allowedWorkerExternalScopes=" + allowedWorkerExternalScopes
         + ", allowedWorkerTaskDelegationScopes=" + allowedWorkerTaskDelegationScopes
         + ", runtimeTokenIdentityDerivation=" + runtimeTokenIdentityDerivation
-        + ", legacyRuntimeTokenAllowed=" + legacyRuntimeTokenAllowed
+        + ", allowSystemNamespace=" + allowSystemNamespace
         + '}';
   }
 
@@ -188,7 +189,7 @@ public final class EndpointAuthRule {
     private final EnumSet<WorkerScope> allowedWorkerTaskDelegationScopes =
         EnumSet.noneOf(WorkerScope.class);
     private boolean runtimeTokenIdentityDerivation;
-    private boolean legacyRuntimeTokenAllowed;
+    private boolean allowSystemNamespace;
 
     /**
      * Marks this endpoint as permitting unauthenticated access ({@link CallerTrustTier#ANONYMOUS}).
@@ -261,14 +262,24 @@ public final class EndpointAuthRule {
     }
 
     /**
-     * Enables runtime token identity derivation (scoped strictly to {@code RuntimeServer}).
+     * Enables run-bound {@code RUNTIME} token identity derivation (scoped strictly to
+     * {@code RuntimeServer}).
      *
-     * @param allowLegacyV2 whether legacy v2 {@code (INTERNAL, "runtime")} tokens are also accepted
      * @return this builder
      */
-    public Builder enableRuntimeTokenIdentityDerivation(boolean allowLegacyV2) {
+    public Builder enableRuntimeTokenIdentityDerivation() {
       this.runtimeTokenIdentityDerivation = true;
-      this.legacyRuntimeTokenAllowed = allowLegacyV2;
+      return this;
+    }
+
+    /**
+     * Marks this endpoint as permitting namespace-bound callers to target
+     * {@code /namespaces/system/...} in addition to their own bound namespace.
+     *
+     * @return this builder
+     */
+    public Builder allowSystemNamespace() {
+      this.allowSystemNamespace = true;
       return this;
     }
 
