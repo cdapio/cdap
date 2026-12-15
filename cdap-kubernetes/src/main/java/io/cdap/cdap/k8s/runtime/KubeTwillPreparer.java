@@ -1234,7 +1234,8 @@ class KubeTwillPreparer implements DependentTwillPreparer, StatefulTwillPreparer
     List<V1Volume> volumes = new ArrayList<>();
     volumes.add(podInfoVolume);
     volumes.add(workDirVolume);
-    List<V1Volume> secretVolumes = podInfo.getVolumes().stream().filter(v -> v.getSecret() != null)
+    List<V1Volume> secretVolumes = podInfo.getVolumes().stream()
+        .filter(this::isSecretVolume)
         .collect(Collectors.toList());
     String configMapName = CONFIGMAP_NAME_PREFIX + twillRunId.getId();
     if (isSystemNamespace(cdapRuntimeNamespace)) {
@@ -1274,14 +1275,14 @@ class KubeTwillPreparer implements DependentTwillPreparer, StatefulTwillPreparer
     initContainerEnvirons.put(JAVA_OPTS_KEY, masterEnvContext.getConfigurations()
         .getOrDefault(FILE_LOCALIZER_JVM_OPTS, FILE_LOCALIZER_DEFAULT_JVM_OPTS));
 
+    Set<String> secretVolumeNames = secretVolumes.stream().map(V1Volume::getName)
+        .collect(Collectors.toSet());
     List<V1VolumeMount> volumeMounts = new ArrayList<>();
     if (isSystemNamespace(cdapRuntimeNamespace)) {
       // Add volume mounts to the container. Add those from the current pod to mount cdap and hadoop conf.
       volumeMounts.addAll(podInfo.getContainerVolumeMounts());
     } else {
-      // For user programs, mount secrets.
-      Set<String> secretVolumeNames = secretVolumes.stream().map(V1Volume::getName)
-          .collect(Collectors.toSet());
+      // For user programs, include host secret mounts only on the trusted init container below.
       podInfo.getContainerVolumeMounts().stream()
           .filter(m -> secretVolumeNames.contains(m.getName())).forEach(volumeMounts::add);
     }
@@ -1314,14 +1315,24 @@ class KubeTwillPreparer implements DependentTwillPreparer, StatefulTwillPreparer
           workloadIdentityEnvVar.getValue());
     }
 
-    // Mount all volumes including cdap-secret for init container as it runs system/trusted code.
+    // Mount all volumes including host secrets for the init container, as it runs trusted
+    // localization code before any application container starts.
     final List<V1VolumeMount> initContainerVolumeMounts = new ArrayList<>(volumeMounts);
-    // Mount all except cdap-secret for main container by default. If requested, cdap-secret will
-    // get mounted later.
+    // Strip all host secret volumes (both cdap-security and any custom secret volumes such as
+    // cdap-se-vol-*) from application containers by default. Trusted runnables that opt in via
+    // withSecretDisk receive their secret disks and non-duplicate host secret mounts in
+    // addSecreteVolMountIfNeeded.
     final List<V1VolumeMount> containerVolumeMounts =
         volumeMounts.stream()
-            .filter(v -> !v.getName().equals(KubeMasterEnvironment.SECURITY_CONFIG_NAME))
+            .filter(v -> !secretVolumeNames.contains(v.getName()))
             .collect(Collectors.toList());
+    final List<V1VolumeMount> hostSecretVolumeMounts =
+        isSystemNamespace(cdapRuntimeNamespace)
+            ? volumeMounts.stream()
+                .filter(v -> secretVolumeNames.contains(v.getName())
+                    && !v.getName().equals(KubeMasterEnvironment.SECURITY_CONFIG_NAME))
+                .collect(Collectors.toList())
+            : Collections.emptyList();
 
     V1PodSpecBuilder podSpecBuilder = new V1PodSpecBuilder();
     if (schedulerQueue != null) {
@@ -1348,14 +1359,15 @@ class KubeTwillPreparer implements DependentTwillPreparer, StatefulTwillPreparer
                     mainRuntimeSpec.getName()), containerArgs.stream())
                 .toArray(String[]::new)))
         .withContainers(createContainers(runtimeSpecs, workDir, containerVolumeMounts,
-            containerArgs))
+            hostSecretVolumeMounts, containerArgs))
         .withSecurityContext(podInfo.getSecurityContext())
         .withRestartPolicy(restartPolicy)
         .build();
   }
 
   private List<V1Container> createContainers(Map<String, RuntimeSpecification> runtimeSpecs,
-      String workDir, List<V1VolumeMount> volumeMounts, List<String> args) {
+      String workDir, List<V1VolumeMount> volumeMounts,
+      List<V1VolumeMount> hostSecretVolumeMounts, List<String> args) {
     // Setup the container environment. Inherit everything from the current pod except workload identity env vars.
     Map<String, String> environs = podInfo.getContainerEnvironments().stream()
         .filter(
@@ -1379,7 +1391,7 @@ class KubeTwillPreparer implements DependentTwillPreparer, StatefulTwillPreparer
 
     List<V1VolumeMount> mounts;
 
-    mounts = addSecreteVolMountIfNeeded(mainRuntimeSpec, volumeMounts);
+    mounts = addSecreteVolMountIfNeeded(mainRuntimeSpec, volumeMounts, hostSecretVolumeMounts);
     containers.add(createContainer(mainRuntimeSpec.getName(), podInfo.getContainerImage(),
         podInfo.getImagePullPolicy(),
         workDir,
@@ -1406,7 +1418,7 @@ class KubeTwillPreparer implements DependentTwillPreparer, StatefulTwillPreparer
         V1EnvVar workloadIdentityEnvVar = WorkloadIdentityUtil.generateWorkloadIdentityEnvVar();
         envs.put(workloadIdentityEnvVar.getName(), workloadIdentityEnvVar.getValue());
       }
-      mounts = addSecreteVolMountIfNeeded(spec, volumeMounts);
+      mounts = addSecreteVolMountIfNeeded(spec, volumeMounts, hostSecretVolumeMounts);
       containers.add(
           createContainer(name, podInfo.getContainerImage(), podInfo.getImagePullPolicy(), workDir,
               createResourceRequirements(spec.getResourceSpecification()),
@@ -1559,7 +1571,7 @@ class KubeTwillPreparer implements DependentTwillPreparer, StatefulTwillPreparer
    * @param namespace a namespace ID
    */
   private boolean isSystemNamespace(String namespace) {
-    return "system".equals(namespace);
+    return KubeMasterEnvironment.SYSTEM_NAMESPACE.equals(namespace);
   }
 
   /**
@@ -1621,16 +1633,55 @@ class KubeTwillPreparer implements DependentTwillPreparer, StatefulTwillPreparer
     return new V1VolumeMount().name(cleanse(disk.getName(), 254)).mountPath(disk.getMountPath());
   }
 
+  /**
+   * Returns {@code true} if {@code volume} is backed by a Kubernetes secret (directly or via a
+   * projected volume source) or uses a reserved master security volume name.
+   */
+  private boolean isSecretVolume(V1Volume volume) {
+    if (volume.getSecret() != null || isMasterSecurityVolumeName(volume.getName())) {
+      return true;
+    }
+    return volume.getProjected() != null
+        && volume.getProjected().getSources() != null
+        && volume.getProjected().getSources().stream().anyMatch(s -> s.getSecret() != null);
+  }
+
+  /**
+   * Returns {@code true} if {@code volumeName} names a master internal-authentication secret
+   * volume ({@code cdap-security} or {@code cdap-se-vol-*}).
+   */
+  private boolean isMasterSecurityVolumeName(@Nullable String volumeName) {
+    return KubeMasterEnvironment.SECURITY_CONFIG_NAME.equals(volumeName)
+        || (volumeName != null && volumeName.startsWith("cdap-se-vol-"));
+  }
+
   private List<V1VolumeMount> addSecreteVolMountIfNeeded(RuntimeSpecification runtimeSpec,
-      List<V1VolumeMount> mounts) {
+      List<V1VolumeMount> mounts, List<V1VolumeMount> hostSecretVolumeMounts) {
     List<V1VolumeMount> updatedMounts = new ArrayList<>(mounts);
-    // Add secret disks as secret volume mounts
+    // Add explicitly declared secret disks for runnables opting in via withSecretDisk.
+    // Master security volumes and host secret mounts (such as cdap-se-vol-*) are restricted
+    // strictly to system-namespace runnables that explicitly mount cdap-security (e.g.
+    // ArtifactLocalizer sidecar, TaskWorkerManager, SystemWorker, and system programs).
+    boolean systemNamespace = isSystemNamespace(cdapRuntimeNamespace);
     if (secretDiskRunnables.containsKey(runtimeSpec.getName())) {
+      Set<String> mountedSecretNames = new HashSet<>();
       for (SecretDisk secretDisk : secretDiskRunnables.get(runtimeSpec.getName())
           .getSecretDisks()) {
         String secretName = secretDisk.getName();
+        if (!systemNamespace && isMasterSecurityVolumeName(secretName)) {
+          continue;
+        }
         String mountPath = secretDisk.getPath();
+        mountedSecretNames.add(secretName);
         updatedMounts.add(new V1VolumeMount().name(secretName).mountPath(mountPath).readOnly(true));
+      }
+      if (systemNamespace
+          && mountedSecretNames.contains(KubeMasterEnvironment.SECURITY_CONFIG_NAME)) {
+        for (V1VolumeMount hostSecretMount : hostSecretVolumeMounts) {
+          if (!mountedSecretNames.contains(hostSecretMount.getName())) {
+            updatedMounts.add(hostSecretMount);
+          }
+        }
       }
     }
     return updatedMounts;

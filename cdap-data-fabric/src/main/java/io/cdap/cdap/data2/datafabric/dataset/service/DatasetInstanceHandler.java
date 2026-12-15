@@ -17,7 +17,6 @@
 package io.cdap.cdap.data2.datafabric.dataset.service;
 
 import com.google.gson.Gson;
-import com.google.inject.Inject;
 import io.cdap.cdap.common.DatasetAlreadyExistsException;
 import io.cdap.cdap.common.DatasetTypeNotFoundException;
 import io.cdap.cdap.common.HandlerException;
@@ -25,11 +24,15 @@ import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.security.AuditDetail;
 import io.cdap.cdap.common.security.AuditPolicy;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
+import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.data2.datafabric.dataset.DatasetServiceClient;
 import io.cdap.cdap.internal.guava.reflect.TypeToken;
 import io.cdap.cdap.proto.DatasetInstanceConfiguration;
 import io.cdap.cdap.proto.DatasetMeta;
 import io.cdap.cdap.proto.id.DatasetId;
+import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HttpResponder;
 import io.netty.buffer.ByteBuf;
@@ -55,27 +58,37 @@ import org.slf4j.LoggerFactory;
 /**
  * Handles dataset instance management calls.
  */
-// todo: do we want to make it authenticated? or do we treat it always as "internal" piece?
 @Path(Constants.Gateway.API_VERSION_3 + "/namespaces/{namespace-id}")
 public class DatasetInstanceHandler extends AbstractHttpHandler {
 
   private static final Logger LOG = LoggerFactory.getLogger(DatasetInstanceHandler.class);
 
   private final DatasetInstanceService instanceService;
+  private final DatasetImpersonationEnforcer impersonationEnforcer;
   private static final Gson GSON = new Gson();
 
-  @Inject
-  public DatasetInstanceHandler(DatasetInstanceService instanceService) {
+  /**
+   * Constructs a {@link DatasetInstanceHandler}.
+   *
+   * @param instanceService delegate managing dataset instances
+   * @param impersonationEnforcer enforcer gating {@code SYSTEM}-only impersonation headers and
+   *     binding the impersonated user context
+   */
+  DatasetInstanceHandler(DatasetInstanceService instanceService,
+      DatasetImpersonationEnforcer impersonationEnforcer) {
     this.instanceService = instanceService;
+    this.impersonationEnforcer = impersonationEnforcer;
   }
 
   @GET
   @Path("/data/datasets/")
   public void list(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId) throws Exception {
+    impersonationEnforcer.rejectImpersonation(request);
+    NamespaceId ns = ConversionHelpers.toNamespaceId(namespaceId);
     logCallReceived(request);
     responder.sendJson(HttpResponseStatus.OK, GSON.toJson(ConversionHelpers.spec2Summary(
-        instanceService.list(ConversionHelpers.toNamespaceId(namespaceId)))));
+        instanceService.list(ns))));
     logCallResponded(request);
   }
 
@@ -83,10 +96,11 @@ public class DatasetInstanceHandler extends AbstractHttpHandler {
   @Path("/data/datasets/")
   public void listWithSpecifiedProperties(FullHttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId) throws Exception {
+    impersonationEnforcer.rejectImpersonation(request);
+    NamespaceId ns = ConversionHelpers.toNamespaceId(namespaceId);
     logCallReceived(request);
     responder.sendJson(HttpResponseStatus.OK, GSON.toJson(ConversionHelpers.spec2Summary(
-        instanceService.list(ConversionHelpers.toNamespaceId(namespaceId),
-            getDatasetProperties(request)))));
+        instanceService.list(ns, getDatasetProperties(request)))));
     logCallResponded(request);
   }
 
@@ -99,13 +113,18 @@ public class DatasetInstanceHandler extends AbstractHttpHandler {
    */
   @GET
   @Path("/data/datasets/{name}")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME},
+      workerExternal = {WorkerScope.PREVIEW_RUNNER},
+      workerDelegation = {WorkerScope.PREVIEW_RUNNER})
   public void get(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("name") String name) throws Exception {
+    DatasetId instance = ConversionHelpers.toDatasetInstanceId(namespaceId, name);
     logCallReceived(request);
-    responder.sendJson(HttpResponseStatus.OK,
-        GSON.toJson(instanceService.get(ConversionHelpers.toDatasetInstanceId(namespaceId, name)),
-            DatasetMeta.class));
+    DatasetMeta meta = impersonationEnforcer.executeWithImpersonation(request,
+        () -> instanceService.get(instance));
+    responder.sendJson(HttpResponseStatus.OK, GSON.toJson(meta, DatasetMeta.class));
     logCallResponded(request);
   }
 
@@ -118,14 +137,18 @@ public class DatasetInstanceHandler extends AbstractHttpHandler {
   @PUT
   @Path("/data/datasets/{name}")
   @AuditPolicy(AuditDetail.REQUEST_BODY)
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void create(FullHttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("name") String name) throws Exception {
+    ConversionHelpers.toDatasetInstanceId(namespaceId, name);
     logCallReceived(request);
     DatasetInstanceConfiguration creationProperties = ConversionHelpers.getInstanceConfiguration(
         request);
     try {
-      instanceService.create(namespaceId, name, creationProperties);
+      impersonationEnforcer.runWithImpersonation(request,
+          () -> instanceService.create(namespaceId, name, creationProperties));
       responder.sendStatus(HttpResponseStatus.OK);
     } catch (DatasetAlreadyExistsException e) {
       responder.sendString(HttpResponseStatus.CONFLICT, e.getMessage());
@@ -141,15 +164,20 @@ public class DatasetInstanceHandler extends AbstractHttpHandler {
 
   @GET
   @Path("/data/datasets/{name}/properties")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME},
+      workerExternal = {WorkerScope.PREVIEW_RUNNER},
+      workerDelegation = {WorkerScope.PREVIEW_RUNNER})
   public void getProperties(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("name") String name) throws Exception {
-    logCallReceived(request);
     DatasetId instance = ConversionHelpers.toDatasetInstanceId(namespaceId, name);
+    logCallReceived(request);
+    Map<String, String> properties = impersonationEnforcer.executeWithImpersonation(request,
+        () -> instanceService.getOriginalProperties(instance));
     responder.sendJson(HttpResponseStatus.OK,
-        GSON.toJson(instanceService.getOriginalProperties(instance),
-            new TypeToken<Map<String, String>>() {
-            }.getType()));
+        GSON.toJson(properties, new TypeToken<Map<String, String>>() {
+        }.getType()));
     logCallResponded(request);
   }
 
@@ -162,13 +190,16 @@ public class DatasetInstanceHandler extends AbstractHttpHandler {
   @PUT
   @Path("/data/datasets/{name}/properties")
   @AuditPolicy(AuditDetail.REQUEST_BODY)
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void update(FullHttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("name") String name) throws Exception {
-    logCallReceived(request);
     DatasetId instance = ConversionHelpers.toDatasetInstanceId(namespaceId, name);
+    logCallReceived(request);
     Map<String, String> properties = ConversionHelpers.getProperties(request);
-    instanceService.update(instance, properties);
+    impersonationEnforcer.runWithImpersonation(request,
+        () -> instanceService.update(instance, properties));
     responder.sendStatus(HttpResponseStatus.OK);
     logCallResponded(request);
   }
@@ -181,12 +212,14 @@ public class DatasetInstanceHandler extends AbstractHttpHandler {
    */
   @DELETE
   @Path("/data/datasets/{name}")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void drop(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("name") String name) throws Exception {
-    logCallReceived(request);
     DatasetId instance = ConversionHelpers.toDatasetInstanceId(namespaceId, name);
-    instanceService.drop(instance);
+    logCallReceived(request);
+    impersonationEnforcer.runWithImpersonation(request, () -> instanceService.drop(instance));
     responder.sendStatus(HttpResponseStatus.OK);
     logCallResponded(request);
   }
@@ -195,8 +228,10 @@ public class DatasetInstanceHandler extends AbstractHttpHandler {
   @Path("/data/datasets")
   public void dropAll(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId) throws Exception {
+    impersonationEnforcer.rejectImpersonation(request);
+    NamespaceId ns = ConversionHelpers.toNamespaceId(namespaceId);
     logCallReceived(request);
-    instanceService.dropAll(ConversionHelpers.toNamespaceId(namespaceId));
+    instanceService.dropAll(ns);
     responder.sendStatus(HttpResponseStatus.OK);
     logCallResponded(request);
   }
@@ -210,15 +245,18 @@ public class DatasetInstanceHandler extends AbstractHttpHandler {
    */
   @POST
   @Path("/data/datasets/{name}/admin/{method}")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME})
   public void executeAdmin(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("name") String name,
       @PathParam("method") String method) throws Exception {
-    logCallReceived(request);
     DatasetId instance = ConversionHelpers.toDatasetInstanceId(namespaceId, name);
+    logCallReceived(request);
     try {
       responder.sendJson(HttpResponseStatus.OK,
-          GSON.toJson(instanceService.executeAdmin(instance, method)));
+          GSON.toJson(impersonationEnforcer.executeWithImpersonation(request,
+              () -> instanceService.executeAdmin(instance, method))));
     } catch (HandlerException e) {
       responder.sendStatus(e.getFailureStatus());
     }
@@ -237,7 +275,6 @@ public class DatasetInstanceHandler extends AbstractHttpHandler {
   public void executeDataOp(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("name") String name, @PathParam("method") String method) {
-    // todo: execute data operation
     responder.sendStatus(HttpResponseStatus.NOT_IMPLEMENTED);
   }
 

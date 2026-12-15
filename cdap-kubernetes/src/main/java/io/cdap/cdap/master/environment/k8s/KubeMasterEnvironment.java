@@ -29,6 +29,7 @@ import io.cdap.cdap.k8s.discovery.KubeEndpointsDiscoveryService;
 import io.cdap.cdap.k8s.runtime.KubeTwillRunnerService;
 import io.cdap.cdap.k8s.util.KubeUtil;
 import io.cdap.cdap.k8s.util.WorkloadIdentityUtil;
+import io.cdap.cdap.master.spi.MasterOptionConstants;
 import io.cdap.cdap.master.spi.environment.MasterEnvironment;
 import io.cdap.cdap.master.spi.environment.MasterEnvironmentContext;
 import io.cdap.cdap.master.spi.environment.MasterEnvironmentRunnable;
@@ -120,6 +121,7 @@ public class KubeMasterEnvironment implements MasterEnvironment {
   private static final Logger LOG = LoggerFactory.getLogger(KubeMasterEnvironment.class);
 
   public static final String SECURITY_CONFIG_NAME = "cdap-security";
+  public static final String SYSTEM_NAMESPACE = "system";
   // Contains the list of configuration / secret names coming from the Pod information, which are
   // needed to propagate to deployments created via the KubeTwillRunnerService
   private static final Set<String> CONFIG_NAMES = ImmutableSet.of("cdap-conf", "hadoop-conf",
@@ -760,6 +762,17 @@ public class KubeMasterEnvironment implements MasterEnvironment {
   }
 
   /**
+   * Returns {@code true} strictly when the Spark submission explicitly belongs to the CDAP
+   * {@code system} namespace. User-namespace Spark driver and executor pods must never mount host
+   * master secrets.
+   */
+  private boolean isSystemSparkSubmit(SparkSubmitContext sparkSubmitContext) {
+    Map<String, String> config = sparkSubmitContext.getConfig();
+    return config != null
+        && SYSTEM_NAMESPACE.equals(config.get(MasterOptionConstants.RUNTIME_NAMESPACE));
+  }
+
+  /**
    * Adds secrets from the host pod as volume and volume mounts.
    * TODO(CDAP-19400): Remove this logic when decoupling privileged and unprivileged workflows.
    *
@@ -831,8 +844,9 @@ public class KubeMasterEnvironment implements MasterEnvironment {
             .mountPath(CDAP_LOCALIZE_FILES_PATH).readOnly(true));
       }
 
-      // TODO(CDAP-19400): Remove this logic when decoupling privileged and unprivileged workflows.
-      mountHostSecretVolumes(podInfo, driverPodSpec);
+      if (isSystemSparkSubmit(sparkSubmitContext)) {
+        mountHostSecretVolumes(podInfo, driverPodSpec);
+      }
 
       if (workloadIdentityEnabled) {
         setupWorkloadIdentityForPodSpecIfExists(sparkSubmitContext, driverPodSpec,
@@ -863,8 +877,9 @@ public class KubeMasterEnvironment implements MasterEnvironment {
           .mountPath(CDAP_LOCALIZE_FILES_PATH).readOnly(true));
     }
 
-    // TODO(CDAP-19400): Remove this logic when decoupling privileged and unprivileged workflows.
-    mountHostSecretVolumes(podInfo, executorPodSpec);
+    if (isSystemSparkSubmit(sparkSubmitContext)) {
+      mountHostSecretVolumes(podInfo, executorPodSpec);
+    }
 
     if (workloadIdentityEnabled) {
       setupWorkloadIdentityForPodSpecIfExists(sparkSubmitContext, executorPodSpec,

@@ -55,6 +55,8 @@ import io.cdap.cdap.data2.audit.AuditModule;
 import io.cdap.cdap.data2.metadata.writer.FieldLineageWriter;
 import io.cdap.cdap.data2.metadata.writer.LineageWriter;
 import io.cdap.cdap.data2.metadata.writer.MessagingLineageWriter;
+import io.cdap.cdap.data2.metadata.writer.MetadataServiceClient;
+import io.cdap.cdap.data2.metadata.writer.NoOpMetadataServiceClient;
 import io.cdap.cdap.data2.registry.MessagingUsageWriter;
 import io.cdap.cdap.data2.registry.UsageWriter;
 import io.cdap.cdap.internal.app.program.MessagingProgramStatePublisher;
@@ -155,6 +157,13 @@ public class DistributedProgramContainerModule extends AbstractModule {
         bind(UsageWriter.class).to(MessagingUsageWriter.class);
         // Overrides the metadata store to be no-op (programs never access it directly)
         bind(MetadataStorage.class).to(NoopMetadataStorage.class);
+        // Only on-premise system-namespace programs hold system internal credentials on managed
+        // master environments; isolated and user-namespace program containers emit metadata
+        // through TMS and never write directly to metadata-internals over HTTP.
+        if (clusterMode != ClusterMode.ON_PREMISE
+            || !NamespaceId.SYSTEM.equals(programRunId.getNamespaceId())) {
+          bind(MetadataServiceClient.class).to(NoOpMetadataServiceClient.class);
+        }
       }
     }));
   }
@@ -241,12 +250,24 @@ public class DistributedProgramContainerModule extends AbstractModule {
   }
 
   private void addOnPremiseModules(List<Module> modules) {
-    CoreSecurityModule coreSecurityModule = CoreSecurityRuntimeModule.getDistributedModule(cConf);
-    modules.add(new AuthenticationContextModules().getMasterModule());
-    modules.add(coreSecurityModule);
-
-    // If MasterEnvironment is not available, assuming it is the old hadoop stack with ZK, Kafka
+    // If MasterEnvironment is not available, assuming it is the Hadoop/YARN stack with ZK & Kafka
+    // where native user programs continue using the master/Kerberos security module when enabled.
     MasterEnvironment masterEnv = MasterEnvironments.getMasterEnvironment();
+    boolean isSystemNamespace = NamespaceId.SYSTEM.equals(programRunId.getNamespaceId());
+    CoreSecurityModule coreSecurityModule = null;
+    if (isSystemNamespace || masterEnv == null) {
+      coreSecurityModule = CoreSecurityRuntimeModule.getDistributedModule(cConf);
+      modules.add(new AuthenticationContextModules().getMasterModule());
+      modules.add(coreSecurityModule);
+    } else {
+      AuthenticationContextModules authModules = new AuthenticationContextModules();
+      String principal = programOpts.getArguments().getOption(ProgramOptionConstants.PRINCIPAL);
+      if (principal == null) {
+        modules.add(authModules.getProgramContainerModule(cConf));
+      } else {
+        modules.add(authModules.getProgramContainerModule(cConf, principal));
+      }
+    }
 
     if (masterEnv == null) {
       modules.add(new ZkClientModule());
@@ -256,7 +277,7 @@ public class DistributedProgramContainerModule extends AbstractModule {
       return;
     }
 
-    if (coreSecurityModule.requiresZKClient()) {
+    if (coreSecurityModule != null && coreSecurityModule.requiresZKClient()) {
       modules.add(new ZkClientModule());
     }
 

@@ -180,13 +180,10 @@ public class DatasetInstanceService {
    *     current user does not have any privileges on the #instance
    */
   DatasetMeta get(final DatasetId instance) throws Exception {
-    // ensure user has correct privileges before getting the meta if the dataset is not a system dataset
-    if (!DatasetsUtil.isSystemDatasetInUserNamespace(instance)) {
-      LOG.trace("Authorizing GET for dataset {}", instance.getDataset());
-      accessEnforcer.enforce(instance, authenticationContext.getPrincipal(),
-          StandardPermission.GET);
-      LOG.trace("Authorized GET for dataset {}", instance.getDataset());
-    }
+    LOG.trace("Authorizing GET for dataset {}", instance.getDataset());
+    accessEnforcer.enforce(instance, authenticationContext.getPrincipal(),
+        StandardPermission.GET);
+    LOG.trace("Authorized GET for dataset {}", instance.getDataset());
     // Application Deployment first makes a call to the dataset service to check if the instance already exists with
     // a different type. To make sure that that call responds with the right exceptions if necessary, first fetch the
     // meta from the cache and throw appropriate exceptions if necessary.
@@ -252,10 +249,8 @@ public class DatasetInstanceService {
    */
   Map<String, String> getOriginalProperties(DatasetId instance) throws Exception {
     // Only return the properties if authorization succeeds
-    if (!DatasetsUtil.isSystemDatasetInUserNamespace(instance)) {
-      accessEnforcer.enforce(instance, authenticationContext.getPrincipal(),
-          StandardPermission.GET);
-    }
+    accessEnforcer.enforce(instance, authenticationContext.getPrincipal(),
+        StandardPermission.GET);
     DatasetSpecification spec = instanceManager.get(instance);
     if (spec == null) {
       throw new NotFoundException(instance);
@@ -286,14 +281,12 @@ public class DatasetInstanceService {
     // need to enforce on the principal id if impersonation is involved
     KerberosPrincipalId effectiveOwner = SecurityUtil.getEffectiveOwner(ownerAdmin, namespace,
         ownerPrincipal);
-    if (DatasetsUtil.isUserDataset(datasetId)) {
-      LOG.trace("Authorizing impersonation for dataset {}", name);
-      if (effectiveOwner != null) {
-        accessEnforcer.enforce(effectiveOwner, requestingUser, AccessPermission.SET_OWNER);
-      }
-      accessEnforcer.enforce(datasetId, requestingUser, StandardPermission.CREATE);
-      LOG.trace("Authorized impersonation for dataset {}", name);
+    LOG.trace("Authorizing creation for dataset {}", name);
+    if (effectiveOwner != null) {
+      accessEnforcer.enforce(effectiveOwner, requestingUser, AccessPermission.SET_OWNER);
     }
+    accessEnforcer.enforce(datasetId, requestingUser, StandardPermission.CREATE);
+    LOG.trace("Authorized creation for dataset {}", name);
 
     LOG.trace("Ensuring existence of namespace {} for dataset {}", namespace, name);
     ensureNamespaceExists(namespace);
@@ -306,9 +299,10 @@ public class DatasetInstanceService {
     }
     LOG.trace("Retrieved instance metadata from MDS for dataset {}", name);
 
-    // for creation, we need enforcement for dataset type for user dataset, but bypass for system datasets
+    // For system-namespace dataset creation (already authorized above as a system caller),
+    // bypass dataset-type enforcement; for user namespaces, enforce access on the dataset type.
     DatasetTypeMeta typeMeta = getTypeInfo(namespace, props.getTypeName(),
-        !DatasetsUtil.isUserDataset(datasetId));
+        NamespaceId.SYSTEM.equals(namespace));
     if (typeMeta == null) {
       // Type not found in the instance's namespace and the system namespace. Bail out.
       throw new DatasetTypeNotFoundException(
@@ -377,9 +371,7 @@ public class DatasetInstanceService {
   void update(DatasetId instance, Map<String, String> properties) throws Exception {
     ensureNamespaceExists(instance.getParent());
     Principal requestingUser = authenticationContext.getPrincipal();
-    if (!DatasetsUtil.isSystemDatasetInUserNamespace(instance)) {
-      accessEnforcer.enforce(instance, requestingUser, StandardPermission.UPDATE);
-    }
+    accessEnforcer.enforce(instance, requestingUser, StandardPermission.UPDATE);
     DatasetSpecification existing = instanceManager.get(instance);
     if (existing == null) {
       throw new DatasetNotFoundException(instance);
@@ -421,9 +413,7 @@ public class DatasetInstanceService {
    */
   void drop(DatasetId datasetId) throws Exception {
     Principal requestingUser = authenticationContext.getPrincipal();
-    if (!DatasetsUtil.isSystemDatasetInUserNamespace(datasetId)) {
-      accessEnforcer.enforce(datasetId, requestingUser, StandardPermission.DELETE);
-    }
+    accessEnforcer.enforce(datasetId, requestingUser, StandardPermission.DELETE);
     ensureNamespaceExists(datasetId.getParent());
     DatasetSpecification spec = instanceManager.get(datasetId);
     if (spec == null) {
@@ -443,13 +433,14 @@ public class DatasetInstanceService {
   void dropAll(NamespaceId namespaceId) throws Exception {
     ensureNamespaceExists(namespaceId);
     Principal requestingUser = authenticationContext.getPrincipal();
+    if (NamespaceId.SYSTEM.equals(namespaceId)) {
+      accessEnforcer.enforce(namespaceId, requestingUser, StandardPermission.DELETE);
+    }
 
     Map<DatasetId, DatasetSpecification> datasets = new HashMap<>();
     for (DatasetSpecification spec : instanceManager.getAll(namespaceId)) {
       DatasetId datasetId = namespaceId.dataset(spec.getName());
-      if (DatasetsUtil.isUserDataset(datasetId)) {
-        accessEnforcer.enforce(datasetId, requestingUser, StandardPermission.DELETE);
-      }
+      accessEnforcer.enforce(datasetId, requestingUser, StandardPermission.DELETE);
       datasets.put(datasetId, spec);
     }
 
@@ -485,17 +476,12 @@ public class DatasetInstanceService {
     Principal principal = authenticationContext.getPrincipal();
     switch (method) {
       case "exists":
-        // ensure the user has some privilege on the dataset datasetId if it is not system dataset
-        if (!DatasetsUtil.isSystemDatasetInUserNamespace(datasetId)) {
-          accessEnforcer.enforce(datasetId, principal, StandardPermission.GET);
-        }
+        accessEnforcer.enforce(datasetId, principal, StandardPermission.GET);
         ensureNotCustomType(datasetId, instanceManager.get(datasetId));
         result = opExecutorClient.exists(datasetId);
         break;
       case "truncate":
-        if (!DatasetsUtil.isSystemDatasetInUserNamespace(datasetId)) {
-          accessEnforcer.enforce(datasetId, principal, StandardPermission.DELETE);
-        }
+        accessEnforcer.enforce(datasetId, principal, StandardPermission.DELETE);
         DatasetSpecification specToTruncate = instanceManager.get(datasetId);
         if (specToTruncate == null) {
           throw new DatasetNotFoundException(datasetId);
@@ -505,9 +491,7 @@ public class DatasetInstanceService {
         publishAudit(datasetId, AuditType.TRUNCATE);
         break;
       case "upgrade":
-        if (!DatasetsUtil.isSystemDatasetInUserNamespace(datasetId)) {
-          accessEnforcer.enforce(datasetId, principal, StandardPermission.UPDATE);
-        }
+        accessEnforcer.enforce(datasetId, principal, StandardPermission.UPDATE);
         DatasetSpecification specToUpgrade = instanceManager.get(datasetId);
         if (specToUpgrade == null) {
           throw new DatasetNotFoundException(datasetId);

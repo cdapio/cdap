@@ -188,7 +188,7 @@ public class PreferencesClient {
 
     String res = Boolean.toString(resolved);
     URL url = config.resolveNamespacedURLV3(application.getParent(),
-        String.format("/apps/%s/preferences?resolved=%s",
+        String.format("apps/%s/preferences?resolved=%s",
             application.getApplication(), res));
     HttpResponse response = restClient.execute(HttpMethod.GET, url, config.getAccessToken(),
         HttpURLConnection.HTTP_NOT_FOUND);
@@ -213,7 +213,7 @@ public class PreferencesClient {
       throws IOException, UnauthenticatedException, NotFoundException, UnauthorizedException {
 
     URL url = config.resolveNamespacedURLV3(application.getParent(),
-        String.format("/apps/%s/preferences", application.getApplication()));
+        String.format("apps/%s/preferences", application.getApplication()));
     HttpResponse response = restClient.execute(HttpMethod.PUT, url, GSON.toJson(preferences), null,
         config.getAccessToken(), HttpURLConnection.HTTP_NOT_FOUND);
     if (response.getResponseCode() == HttpURLConnection.HTTP_NOT_FOUND) {
@@ -234,7 +234,7 @@ public class PreferencesClient {
       throws IOException, UnauthenticatedException, NotFoundException, UnauthorizedException {
 
     URL url = config.resolveNamespacedURLV3(application.getParent(),
-        String.format("/apps/%s/preferences", application.getApplication()));
+        String.format("apps/%s/preferences", application.getApplication()));
     HttpResponse response = restClient.execute(HttpMethod.DELETE, url, config.getAccessToken(),
         HttpURLConnection.HTTP_NOT_FOUND);
     if (response.getResponseCode() == HttpURLConnection.HTTP_NOT_FOUND) {
@@ -258,7 +258,7 @@ public class PreferencesClient {
 
     String res = Boolean.toString(resolved);
     URL url = config.resolveNamespacedURLV3(program.getNamespaceId(),
-        String.format("/apps/%s/%s/%s/preferences?resolved=%s",
+        String.format("apps/%s/%s/%s/preferences?resolved=%s",
             program.getApplication(),
             program.getType().getCategoryName(),
             program.getProgram(), res));
@@ -284,7 +284,7 @@ public class PreferencesClient {
   public void setProgramPreferences(ProgramId program, Map<String, String> preferences)
       throws IOException, UnauthenticatedException, ProgramNotFoundException, UnauthorizedException {
     URL url = config.resolveNamespacedURLV3(program.getNamespaceId(),
-        String.format("/apps/%s/%s/%s/preferences",
+        String.format("apps/%s/%s/%s/preferences",
             program.getApplication(),
             program.getType().getCategoryName(), program.getProgram()));
     HttpResponse response = restClient.execute(HttpMethod.PUT, url, GSON.toJson(preferences), null,
@@ -307,7 +307,7 @@ public class PreferencesClient {
       throws IOException, UnauthenticatedException, ProgramNotFoundException, UnauthorizedException {
 
     URL url = config.resolveNamespacedURLV3(program.getNamespaceId(),
-        String.format("/apps/%s/%s/%s/preferences",
+        String.format("apps/%s/%s/%s/preferences",
             program.getApplication(),
             program.getType().getCategoryName(), program.getProgram()));
     HttpResponse response = restClient.execute(HttpMethod.DELETE, url, config.getAccessToken(),
