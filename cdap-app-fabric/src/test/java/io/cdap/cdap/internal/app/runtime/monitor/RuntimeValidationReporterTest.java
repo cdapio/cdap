@@ -113,49 +113,49 @@ public class RuntimeValidationReporterTest {
         CConfiguration.create(), metricsService, logger, now::get);
     ProgramRunId runId = NamespaceId.DEFAULT.app("app", "1.0").spark("s").run(RunIds.generate());
 
-    // First LEGACY_TOKEN emits WARN and DEBUG
-    reporter.reportFailure(RuntimeValidationFailure.LEGACY_TOKEN, runId,
+    // First MISSING_SCOPES emits WARN and DEBUG
+    reporter.reportFailure(RuntimeValidationFailure.MISSING_SCOPES, runId,
         Constants.Service.RUNTIME, "GET", "/a");
-    // Second LEGACY_TOKEN within 10s emits DEBUG only, not WARN
+    // Second MISSING_SCOPES within 10s emits DEBUG only, not WARN
     now.addAndGet(5_000L);
-    reporter.reportFailure(RuntimeValidationFailure.LEGACY_TOKEN, runId,
+    reporter.reportFailure(RuntimeValidationFailure.MISSING_SCOPES, runId,
         Constants.Service.RUNTIME, "GET", "/b");
     // Different reason (URL_MISMATCH) has its own independent rate limiter, so it emits WARN
     reporter.reportFailure(RuntimeValidationFailure.URL_MISMATCH, runId,
         Constants.Service.APP_FABRIC_HTTP, "POST", "/c");
-    // After 10s since first LEGACY_TOKEN, LEGACY_TOKEN emits WARN again
+    // After 10s since first MISSING_SCOPES, MISSING_SCOPES emits WARN again
     now.addAndGet(RuntimeValidationReporter.WARN_RATE_LIMIT_MILLIS);
-    reporter.reportFailure(RuntimeValidationFailure.LEGACY_TOKEN, runId,
+    reporter.reportFailure(RuntimeValidationFailure.MISSING_SCOPES, runId,
         Constants.Service.RUNTIME, "GET", "/d");
 
     // DEBUG always logs with exact fields (4 calls)
     Mockito.verify(logger).debug(Mockito.anyString(),
-        Mockito.eq("legacy_token"), Mockito.eq(runId), Mockito.eq(Constants.Service.RUNTIME),
+        Mockito.eq("missing_scopes"), Mockito.eq(runId), Mockito.eq(Constants.Service.RUNTIME),
         Mockito.eq("GET"), Mockito.eq("/a"), Mockito.eq(false));
     Mockito.verify(logger).debug(Mockito.anyString(),
-        Mockito.eq("legacy_token"), Mockito.eq(runId), Mockito.eq(Constants.Service.RUNTIME),
+        Mockito.eq("missing_scopes"), Mockito.eq(runId), Mockito.eq(Constants.Service.RUNTIME),
         Mockito.eq("GET"), Mockito.eq("/b"), Mockito.eq(false));
     Mockito.verify(logger).debug(Mockito.anyString(),
         Mockito.eq("url_mismatch"), Mockito.eq(runId),
         Mockito.eq(Constants.Service.APP_FABRIC_HTTP), Mockito.eq("POST"), Mockito.eq("/c"),
         Mockito.eq(false));
     Mockito.verify(logger).debug(Mockito.anyString(),
-        Mockito.eq("legacy_token"), Mockito.eq(runId), Mockito.eq(Constants.Service.RUNTIME),
+        Mockito.eq("missing_scopes"), Mockito.eq(runId), Mockito.eq(Constants.Service.RUNTIME),
         Mockito.eq("GET"), Mockito.eq("/d"), Mockito.eq(false));
 
     // WARN logs 3 times (/a, /c, /d), skipping rate-limited /b
     Mockito.verify(logger).warn(Mockito.isNull(Marker.class), Mockito.anyString(),
-        Mockito.eq("legacy_token"), Mockito.eq(runId), Mockito.eq(Constants.Service.RUNTIME),
+        Mockito.eq("missing_scopes"), Mockito.eq(runId), Mockito.eq(Constants.Service.RUNTIME),
         Mockito.eq("GET"), Mockito.eq("/a"), Mockito.eq(false));
     Mockito.verify(logger, Mockito.never()).warn(Mockito.isNull(Marker.class), Mockito.anyString(),
-        Mockito.eq("legacy_token"), Mockito.eq(runId), Mockito.eq(Constants.Service.RUNTIME),
+        Mockito.eq("missing_scopes"), Mockito.eq(runId), Mockito.eq(Constants.Service.RUNTIME),
         Mockito.eq("GET"), Mockito.eq("/b"), Mockito.eq(false));
     Mockito.verify(logger).warn(Mockito.isNull(Marker.class), Mockito.anyString(),
         Mockito.eq("url_mismatch"), Mockito.eq(runId),
         Mockito.eq(Constants.Service.APP_FABRIC_HTTP), Mockito.eq("POST"), Mockito.eq("/c"),
         Mockito.eq(false));
     Mockito.verify(logger).warn(Mockito.isNull(Marker.class), Mockito.anyString(),
-        Mockito.eq("legacy_token"), Mockito.eq(runId), Mockito.eq(Constants.Service.RUNTIME),
+        Mockito.eq("missing_scopes"), Mockito.eq(runId), Mockito.eq(Constants.Service.RUNTIME),
         Mockito.eq("GET"), Mockito.eq("/d"), Mockito.eq(false));
   }
 

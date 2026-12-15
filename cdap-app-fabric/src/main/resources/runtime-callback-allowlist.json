@@ -91,5 +91,11 @@
     "pathTemplate": "/v3/namespaces/{namespace}/data/datasets/{name}",
     "namespaceRule": "RUN",
     "bodyRule": "DATASET_DELETE"
+  },
+  {
+    "service": "log.saver",
+    "methods": ["POST"],
+    "pathTemplate": "/v1/logs/partitions/{partition}/publish",
+    "namespaceRule": "NONE"
   }
 ]
