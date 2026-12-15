@@ -19,7 +19,6 @@ package io.cdap.cdap.app.runtime.spark;
 import com.google.common.collect.ImmutableSet;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.service.Services;
@@ -81,8 +80,7 @@ public class SparkTransactionHandlerTest {
     txClient = new InMemoryTxSystemClient(txManager);
 
     httpServiceFactory = new CommonNettyHttpServiceFactory(CConfiguration.create(),
-        new NoOpMetricsCollectionService(), auditLogContexts -> { }, new NoOpAeadCipher(),
-        Collections.emptyMap());
+        new NoOpMetricsCollectionService(), auditLogContexts -> { }, Collections.emptyMap());
     sparkTxHandler = new SparkTransactionHandler(txClient);
     httpService = new SparkDriverHttpService("test", InetAddress.getLoopbackAddress().getCanonicalHostName(),
                                              httpServiceFactory, null, sparkTxHandler);
@@ -247,8 +245,7 @@ public class SparkTransactionHandlerTest {
     secureConf.setBoolean(Constants.Security.ENABLED, true);
     secureConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
     CommonNettyHttpServiceFactory secureFactory = new CommonNettyHttpServiceFactory(secureConf,
-        new NoOpMetricsCollectionService(), auditLogContexts -> { }, new NoOpAeadCipher(),
-        Collections.emptyMap());
+        new NoOpMetricsCollectionService(), auditLogContexts -> { }, Collections.emptyMap());
 
     SparkTransactionHandler secureHandler = new SparkTransactionHandler(txClient);
     String secretToken = "spark-driver-per-run-secret";

@@ -95,8 +95,7 @@ public class DatasetService extends AbstractService {
     DatasetInstanceHandler datasetInstanceHandler = new DatasetInstanceHandler(
         datasetInstanceService, impersonationEnforcer);
     CommonNettyHttpServiceBuilder builder = commonNettyHttpServiceFactory.builder(
-        Constants.Service.DATASET_MANAGER, authenticationMode)
-        .setResolvedHandlerAuthEnabled(cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED));
+        Constants.Service.DATASET_MANAGER, authenticationMode);
     if (LOG.isTraceEnabled()) {
       builder.addChannelPipelineModifier(new ChannelPipelineModifier() {
         @Override

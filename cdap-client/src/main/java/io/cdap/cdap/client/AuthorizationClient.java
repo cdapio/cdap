@@ -106,7 +106,7 @@ public class AuthorizationClient implements AccessController {
       throws AccessException {
     GrantRequest grantRequest = new GrantRequest(authorizable, principal, permissions);
 
-    URL url = resolveUrl(AUTHORIZATION_BASE + "/privileges/grant");
+    URL url = resolveUrl(AUTHORIZATION_BASE + "privileges/grant");
     HttpRequest request = HttpRequest.post(url).withBody(GSON.toJson(grantRequest)).build();
     executePrivilegeRequest(request);
   }
@@ -124,7 +124,7 @@ public class AuthorizationClient implements AccessController {
   }
 
   private void revoke(RevokeRequest revokeRequest) throws AccessException {
-    URL url = resolveUrl(AUTHORIZATION_BASE + "/privileges/revoke");
+    URL url = resolveUrl(AUTHORIZATION_BASE + "privileges/revoke");
     HttpRequest request = HttpRequest.post(url).withBody(GSON.toJson(revokeRequest)).build();
     executePrivilegeRequest(request);
   }

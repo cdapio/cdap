@@ -23,30 +23,18 @@ import io.cdap.cdap.proto.security.Principal;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import javax.annotation.Nullable;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * Authentication context for untrusted worker pods ({@code TaskWorker} and {@code PreviewRunner}).
  *
  * <p>Propagates the active request's wrapped credential from {@link SecurityRequestContext} when
  * present; otherwise acquires a signed worker role token from the co-located sidecar via
- * {@link WorkerRoleTokenSupplier}.
+ * {@link WorkerRoleTokenSupplier}. Fails closed if neither a request credential nor a sidecar
+ * role token is available.
  */
 public class WorkerAuthenticationContext implements AuthenticationContext {
-
-  private static final Logger LOG = LoggerFactory.getLogger(WorkerAuthenticationContext.class);
-
-  /**
-   * Legacy placeholder retained temporarily until legacy worker paths are removed.
-   */
-  public static final String EMPTY_WORKER_CREDENTIAL = "empty-worker-user-credential";
-
-  private static final Principal EMPTY_PRINCIPAL = new Principal("empty-worker-user-id",
-      Principal.PrincipalType.USER,
-      new Credential(EMPTY_WORKER_CREDENTIAL,
-          Credential.CredentialType.INTERNAL));
 
   @Nullable
   private volatile WorkerRoleTokenSupplier workerRoleTokenSupplier;
@@ -73,9 +61,10 @@ public class WorkerAuthenticationContext implements AuthenticationContext {
       try {
         return supplier.getRolePrincipal();
       } catch (IOException e) {
-        LOG.debug("Sidecar worker role token unavailable: {}", e.getMessage());
+        throw new UncheckedIOException("Worker role token unavailable", e);
       }
     }
-    return EMPTY_PRINCIPAL;
+    throw new IllegalStateException(
+        "No request credential or WorkerRoleTokenSupplier is available in worker context");
   }
 }

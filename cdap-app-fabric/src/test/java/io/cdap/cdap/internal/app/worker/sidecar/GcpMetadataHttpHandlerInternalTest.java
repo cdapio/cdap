@@ -23,7 +23,6 @@ import io.cdap.cdap.common.ServiceException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.discovery.URIScheme;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
 import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.NoOpInternalAuthenticator;
@@ -31,6 +30,8 @@ import io.cdap.cdap.common.internal.remote.NoOpRemoteAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
 import io.cdap.cdap.common.namespace.InMemoryNamespaceAdmin;
 import io.cdap.cdap.common.namespace.NamespaceAdmin;
 import io.cdap.cdap.common.utils.GcpMetadataTaskContextUtil;
@@ -120,7 +121,8 @@ public class GcpMetadataHttpHandlerInternalTest {
     RemoteClientFactory remoteClientFactory =
         new RemoteClientFactory(discoveryService, new NoOpInternalAuthenticator());
     httpService = new CommonNettyHttpServiceBuilder(cConf, "test",
-        new NoOpMetricsCollectionService(), true, auditLogContexts -> {}, new NoOpAeadCipher())
+        new NoOpMetricsCollectionService(), ChannelAuthenticationMode.STRICT,
+        new ServiceEndpointAuthPolicy(), null, auditLogContexts -> {})
         // GcpMetadataTaskContextUtil connects to the loopback address.
         .setHost(InetAddress.getLoopbackAddress().getHostName())
         .setHttpHandlers(
@@ -948,7 +950,8 @@ public class GcpMetadataHttpHandlerInternalTest {
   private static NettyHttpService startService(CConfiguration cConf,
       GcpMetadataHttpHandlerInternal handler) throws Exception {
     NettyHttpService service = new CommonNettyHttpServiceBuilder(cConf, "test",
-        new NoOpMetricsCollectionService(), true, auditLogContexts -> {}, new NoOpAeadCipher())
+        new NoOpMetricsCollectionService(), ChannelAuthenticationMode.STRICT,
+        new ServiceEndpointAuthPolicy(), null, auditLogContexts -> {})
         .setHttpHandlers(handler)
         .setChannelPipelineModifier(new ChannelPipelineModifier() {
           @Override
