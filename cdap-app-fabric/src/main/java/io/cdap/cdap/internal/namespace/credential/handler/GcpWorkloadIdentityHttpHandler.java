@@ -21,6 +21,7 @@ import com.google.gson.JsonSyntaxException;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import io.cdap.cdap.api.metrics.MetricsCollectionService;
+import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.common.AlreadyExistsException;
 import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.NamespaceNotFoundException;
@@ -28,6 +29,7 @@ import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.conf.Constants.Gateway;
 import io.cdap.cdap.common.conf.Constants.Metrics.WorkloadIdentity;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
+import io.cdap.cdap.common.security.auth.InternalSystemContextRunner;
 import io.cdap.cdap.internal.credential.CredentialIdentityManager;
 import io.cdap.cdap.internal.namespace.credential.GcpWorkloadIdentityUtil;
 import io.cdap.cdap.proto.NamespaceMeta;
@@ -38,9 +40,8 @@ import io.cdap.cdap.proto.credential.NamespaceWorkloadIdentity;
 import io.cdap.cdap.proto.id.CredentialIdentityId;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.security.NamespacePermission;
-import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
+import io.cdap.cdap.proto.security.StandardPermission;
 import io.cdap.cdap.security.spi.authorization.ContextAccessEnforcer;
-import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HttpHandler;
 import io.cdap.http.HttpResponder;
@@ -53,7 +54,7 @@ import java.io.InputStreamReader;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
-import java.util.Optional;
+import java.util.Objects;
 import javax.ws.rs.DELETE;
 import javax.ws.rs.GET;
 import javax.ws.rs.POST;
@@ -75,18 +76,21 @@ public class GcpWorkloadIdentityHttpHandler extends AbstractHttpHandler {
   private final CredentialIdentityManager credentialIdentityManager;
   private final NamespaceCredentialProvider credentialProvider;
   private final MetricsCollectionService metricsCollectionService;
+  private final InternalSystemContextRunner systemContextRunner;
 
   @Inject
   GcpWorkloadIdentityHttpHandler(ContextAccessEnforcer accessEnforcer,
       NamespaceQueryAdmin namespaceQueryAdmin,
       CredentialIdentityManager credentialIdentityManager,
       NamespaceCredentialProvider credentialProvider,
-      MetricsCollectionService metricsCollectionService) {
+      MetricsCollectionService metricsCollectionService,
+      InternalSystemContextRunner systemContextRunner) {
     this.accessEnforcer = accessEnforcer;
     this.namespaceQueryAdmin = namespaceQueryAdmin;
     this.credentialIdentityManager = credentialIdentityManager;
     this.credentialProvider = credentialProvider;
     this.metricsCollectionService = metricsCollectionService;
+    this.systemContextRunner = Objects.requireNonNull(systemContextRunner, "systemContextRunner");
   }
 
   /**
@@ -102,13 +106,12 @@ public class GcpWorkloadIdentityHttpHandler extends AbstractHttpHandler {
   @Path("/namespaces/{namespace-id}/credentials/workloadIdentity/validate")
   public void validateIdentity(FullHttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespace) throws Exception {
-    accessEnforcer.enforce(new NamespaceId(namespace), NamespacePermission.PROVISION_CREDENTIAL);
+    NamespaceId namespaceId = parseNamespaceId(namespace);
+    accessEnforcer.enforce(namespaceId, NamespacePermission.PROVISION_CREDENTIAL);
     NamespaceWorkloadIdentity namespaceWorkloadIdentity =
         deserializeRequestContent(request, NamespaceWorkloadIdentity.class);
-    switchToInternalUser();
     try {
-      credentialProvider
-          .validateIdentity(namespace, namespaceWorkloadIdentity.getServiceAccount());
+      credentialProvider.validateIdentity(namespace, namespaceWorkloadIdentity.getServiceAccount());
     } catch (IdentityValidationException e) {
       throw new BadRequestException(String.format("Identity validation failed with error: %s",
           e.getCause() == null ? e.getMessage() : e.getCause().getMessage()), e);
@@ -130,17 +133,17 @@ public class GcpWorkloadIdentityHttpHandler extends AbstractHttpHandler {
   @Path("/namespaces/{namespace-id}/credentials/workloadIdentity")
   public void getIdentity(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespace) throws Exception {
-    NamespaceMeta namespaceMeta = getNamespaceMeta(namespace);
+    NamespaceId namespaceId = parseNamespaceId(namespace);
+    accessEnforcer.enforce(namespaceId, StandardPermission.GET);
+    NamespaceMeta namespaceMeta = getNamespaceMeta(namespaceId);
     CredentialIdentityId credentialIdentityId = createIdentityIdOrPropagate(
         NamespaceId.SYSTEM.getNamespace(),
         GcpWorkloadIdentityUtil.getWorkloadIdentityName(namespaceMeta.getNamespaceId()));
-    switchToInternalUser();
-    Optional<CredentialIdentity> identity = credentialIdentityManager.get(credentialIdentityId);
-    if (!identity.isPresent()) {
-      throw new NotFoundException("Namespace identity not found.");
-    }
+    CredentialIdentity identity = systemContextRunner.runAsSystem(
+        () -> credentialIdentityManager.get(credentialIdentityId))
+        .orElseThrow(() -> new NotFoundException("Namespace identity not found."));
     NamespaceWorkloadIdentity workloadIdentity =
-        new NamespaceWorkloadIdentity(identity.get().getSecureValue());
+        new NamespaceWorkloadIdentity(identity.getSecureValue());
     responder.sendJson(HttpResponseStatus.OK, GSON.toJson(workloadIdentity));
   }
 
@@ -159,23 +162,27 @@ public class GcpWorkloadIdentityHttpHandler extends AbstractHttpHandler {
   @Path("/namespaces/{namespace-id}/credentials/workloadIdentity")
   public void createIdentity(FullHttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespace) throws Exception {
-    accessEnforcer.enforce(new NamespaceId(namespace), NamespacePermission.SET_SERVICE_ACCOUNT);
+    NamespaceId namespaceId = parseNamespaceId(namespace);
+    accessEnforcer.enforce(namespaceId, NamespacePermission.SET_SERVICE_ACCOUNT);
     NamespaceWorkloadIdentity namespaceWorkloadIdentity =
         deserializeRequestContent(request, NamespaceWorkloadIdentity.class);
-    NamespaceMeta namespaceMeta = getNamespaceMeta(namespace);
+    NamespaceMeta namespaceMeta = getNamespaceMeta(namespaceId);
     CredentialIdentityId credentialIdentityId = createIdentityIdOrPropagate(
         NamespaceId.SYSTEM.getNamespace(),
         GcpWorkloadIdentityUtil.getWorkloadIdentityName(namespaceMeta.getNamespaceId()));
-    switchToInternalUser();
-    Optional<CredentialIdentity> identity = credentialIdentityManager.get(credentialIdentityId);
     CredentialIdentity credentialIdentity = new CredentialIdentity(
         NamespaceId.SYSTEM.getNamespace(), GcpWorkloadIdentityUtil.SYSTEM_PROFILE_NAME,
         namespaceMeta.getIdentity(), namespaceWorkloadIdentity.getServiceAccount());
-    if (identity.isPresent()) {
-      credentialIdentityManager.update(credentialIdentityId, credentialIdentity);
-    } else {
-      credentialIdentityManager.create(credentialIdentityId, credentialIdentity);
-    }
+    systemContextRunner.runAsSystem(() -> {
+      CredentialIdentity existing = credentialIdentityManager.get(credentialIdentityId)
+          .orElse(null);
+      if (existing != null) {
+        credentialIdentityManager.update(credentialIdentityId, credentialIdentity);
+      } else {
+        credentialIdentityManager.create(credentialIdentityId, credentialIdentity);
+      }
+      return null;
+    });
     responder.sendStatus(HttpResponseStatus.OK);
     emitNamespaceWorkloadIdentityCountMetric();
   }
@@ -194,35 +201,48 @@ public class GcpWorkloadIdentityHttpHandler extends AbstractHttpHandler {
   @Path("/namespaces/{namespace-id}/credentials/workloadIdentity")
   public void deleteIdentity(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespace) throws Exception {
-    accessEnforcer.enforce(new NamespaceId(namespace), NamespacePermission.UNSET_SERVICE_ACCOUNT);
-    NamespaceMeta namespaceMeta = getNamespaceMeta(namespace);
+    NamespaceId namespaceId = parseNamespaceId(namespace);
+    accessEnforcer.enforce(namespaceId, NamespacePermission.UNSET_SERVICE_ACCOUNT);
+    NamespaceMeta namespaceMeta = getNamespaceMeta(namespaceId);
     CredentialIdentityId credentialIdentityId = createIdentityIdOrPropagate(
         NamespaceId.SYSTEM.getNamespace(),
         GcpWorkloadIdentityUtil.getWorkloadIdentityName(namespaceMeta.getNamespaceId()));
-    switchToInternalUser();
-    credentialIdentityManager.delete(credentialIdentityId);
+    systemContextRunner.runAsSystem(() -> {
+      credentialIdentityManager.delete(credentialIdentityId);
+      return null;
+    });
     responder.sendStatus(HttpResponseStatus.OK);
     emitNamespaceWorkloadIdentityCountMetric();
   }
 
-  private NamespaceMeta getNamespaceMeta(String namespace) throws Exception {
-    if (NamespaceId.SYSTEM.getNamespace().equals(namespace)) {
-      return NamespaceMeta.SYSTEM;
-    }
+  /**
+   * Parses {@code namespace} into a {@link NamespaceId}, translating malformed identifiers into
+   * HTTP 400.
+   */
+  private NamespaceId parseNamespaceId(String namespace) throws BadRequestException {
     try {
-      return namespaceQueryAdmin.get(new NamespaceId(namespace));
-    } catch (Exception e) {
-      Throwable cause = e.getCause();
-      if (cause instanceof NamespaceNotFoundException || cause instanceof UnauthorizedException) {
-        throw (Exception) cause;
-      }
-      throw new IOException(String.format("Failed to get namespace '%s' metadata",
-          namespace), e);
+      return new NamespaceId(namespace);
+    } catch (IllegalArgumentException e) {
+      throw new BadRequestException("Invalid namespace: " + namespace, e);
     }
   }
 
-  private void switchToInternalUser() {
-    SecurityRequestContext.resetUserDetails();
+  private NamespaceMeta getNamespaceMeta(NamespaceId namespaceId) throws Exception {
+    if (NamespaceId.SYSTEM.equals(namespaceId)) {
+      return NamespaceMeta.SYSTEM;
+    }
+    try {
+      return namespaceQueryAdmin.get(namespaceId);
+    } catch (NamespaceNotFoundException | AccessException e) {
+      throw e;
+    } catch (Exception e) {
+      Throwable cause = e.getCause();
+      if (cause instanceof NamespaceNotFoundException || cause instanceof AccessException) {
+        throw (Exception) cause;
+      }
+      throw new IOException(String.format("Failed to get namespace '%s' metadata",
+          namespaceId.getNamespace()), e);
+    }
   }
 
   private CredentialIdentityId createIdentityIdOrPropagate(String namespace, String name)

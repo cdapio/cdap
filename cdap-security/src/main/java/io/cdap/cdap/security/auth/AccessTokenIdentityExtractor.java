@@ -22,6 +22,8 @@ import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpRequest;
 import java.io.IOException;
 import java.util.Base64;
+import java.util.List;
+import java.util.Objects;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -37,15 +39,12 @@ public class AccessTokenIdentityExtractor implements UserIdentityExtractor {
 
   private final TokenValidator tokenValidator;
   private final Codec<AccessToken> accessTokenCodec;
-  private final Codec<UserIdentity> userIdentityCodec;
 
   @Inject
   public AccessTokenIdentityExtractor(TokenValidator tokenValidator,
-      Codec<AccessToken> accessTokenCodec,
-      Codec<UserIdentity> userIdentityCodec) {
-    this.tokenValidator = tokenValidator;
-    this.accessTokenCodec = accessTokenCodec;
-    this.userIdentityCodec = userIdentityCodec;
+      Codec<AccessToken> accessTokenCodec) {
+    this.tokenValidator = Objects.requireNonNull(tokenValidator, "tokenValidator");
+    this.accessTokenCodec = Objects.requireNonNull(accessTokenCodec, "accessTokenCodec");
   }
 
   /**
@@ -60,47 +59,70 @@ public class AccessTokenIdentityExtractor implements UserIdentityExtractor {
   @Override
   public UserIdentityExtractionResponse extract(HttpRequest request)
       throws UserIdentityExtractionException {
-    String auth = request.headers().get(HttpHeaderNames.AUTHORIZATION);
+    List<String> authHeaders = request.headers().getAll(HttpHeaderNames.AUTHORIZATION);
+    if (authHeaders.size() > 1) {
+      return new UserIdentityExtractionResponse(UserIdentityExtractionState.ERROR_INVALID_TOKEN,
+          "Duplicate authorization header");
+    }
+    String auth = authHeaders.isEmpty() ? null : authHeaders.get(0);
     String accessToken = null;
     if (auth != null) {
-      int idx = auth.trim().indexOf(' ');
+      String trimmed = auth.trim();
+      int idx = trimmed.indexOf(' ');
       if (idx < 0) {
         return new UserIdentityExtractionResponse(
             UserIdentityExtractionState.ERROR_MISSING_CREDENTIAL,
             "No access token found");
       }
 
-      accessToken = auth.substring(idx + 1).trim();
+      accessToken = trimmed.substring(idx + 1).trim();
     }
-    if (accessToken == null || accessToken.length() == 0) {
+    if (accessToken == null || accessToken.isEmpty()) {
       return new UserIdentityExtractionResponse(
           UserIdentityExtractionState.ERROR_MISSING_CREDENTIAL,
           "No access token found");
     }
-    TokenState state = tokenValidator.validate(accessToken);
 
-    if (!state.isValid()) {
-      return new UserIdentityExtractionResponse(UserIdentityExtractionState.ERROR_INVALID_TOKEN,
-          String.format("Failed to validate access token with reason: %s",
-              state));
-    }
-
-    byte[] decodedAccessToken = Base64.getDecoder().decode(accessToken);
-    try {
-      AccessToken accessTokenObj = accessTokenCodec.decode(decodedAccessToken);
-      UserIdentity userIdentityObj = accessTokenObj.getIdentifier();
-      if (userIdentityObj.getIdentifierType() == UserIdentity.IdentifierType.RUNTIME) {
+    AccessToken accessTokenObj;
+    if (tokenValidator instanceof AccessTokenValidator) {
+      AccessTokenValidator.ValidatedToken validated =
+          ((AccessTokenValidator) tokenValidator).validateAndDecode(accessToken);
+      if (!validated.getState().isValid() || validated.getAccessToken() == null) {
         return new UserIdentityExtractionResponse(UserIdentityExtractionState.ERROR_INVALID_TOKEN,
-            "Runtime access tokens cannot be used for user authentication");
+            "Invalid access token");
       }
-      byte[] encodedAccessTokenIdentifier = userIdentityCodec.encode(userIdentityObj);
-      UserIdentityPair pair = new UserIdentityPair(accessToken, userIdentityObj);
-      return new UserIdentityExtractionResponse(pair);
-    } catch (IOException e) {
-      // This shouldn't happen in normal case, since the token is already validated
-      LOG.warn("Exception raised when getting token information from a validated token", e);
-      throw new UserIdentityExtractionException("Failed to decode access token due to codec error",
-          e);
+      accessTokenObj = validated.getAccessToken();
+    } else {
+      TokenState state = tokenValidator.validate(accessToken);
+      if (!state.isValid()) {
+        return new UserIdentityExtractionResponse(UserIdentityExtractionState.ERROR_INVALID_TOKEN,
+            "Invalid access token");
+      }
+      try {
+        byte[] decodedAccessToken = Base64.getDecoder().decode(accessToken);
+        accessTokenObj = accessTokenCodec.decode(decodedAccessToken);
+      } catch (IOException | IllegalArgumentException e) {
+        LOG.debug("Failed to decode validated access token: {}", e.getMessage());
+        return new UserIdentityExtractionResponse(UserIdentityExtractionState.ERROR_INVALID_TOKEN,
+            "Invalid access token");
+      }
     }
+
+    UserIdentity userIdentityObj = accessTokenObj.getIdentifier();
+    if (userIdentityObj == null
+        || userIdentityObj.getIdentifierType() != UserIdentity.IdentifierType.EXTERNAL) {
+      LOG.debug("Rejected non-EXTERNAL token type {} at MANAGED edge",
+          userIdentityObj == null ? null : userIdentityObj.getIdentifierType());
+      return new UserIdentityExtractionResponse(UserIdentityExtractionState.ERROR_INVALID_TOKEN,
+          "Invalid access token type");
+    }
+    String username = userIdentityObj.getUsername();
+    if (username == null || username.trim().isEmpty()) {
+      LOG.debug("Rejected EXTERNAL access token with blank username at MANAGED edge");
+      return new UserIdentityExtractionResponse(UserIdentityExtractionState.ERROR_INVALID_TOKEN,
+          "Invalid access token username");
+    }
+    UserIdentityPair pair = new UserIdentityPair(accessToken, userIdentityObj);
+    return new UserIdentityExtractionResponse(pair);
   }
 }

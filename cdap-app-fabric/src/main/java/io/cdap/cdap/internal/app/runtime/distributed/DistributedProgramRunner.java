@@ -64,8 +64,10 @@ import io.cdap.cdap.logging.context.LoggingContextHelper;
 import io.cdap.cdap.master.spi.twill.SecretDisk;
 import io.cdap.cdap.master.spi.twill.SecureTwillPreparer;
 import io.cdap.cdap.master.spi.twill.SecurityContext;
+import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.ProgramRunId;
 import io.cdap.cdap.security.impersonation.Impersonator;
+import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.cdap.security.store.SecureStoreUtils;
 import java.io.File;
 import java.io.IOException;
@@ -423,6 +425,17 @@ public abstract class DistributedProgramRunner implements ProgramRunner, Program
   @VisibleForTesting
   void setTwillConfigs(TwillPreparer twillPreparer, Program program, ProgramOptions options,
       Map<String, RunnableDefinition> twillRunnables) {
+    ClusterMode clusterMode = ProgramRunners.getClusterMode(options);
+    if (twillPreparer instanceof SecureTwillPreparer
+        && clusterMode == ClusterMode.ON_PREMISE
+        && !NamespaceId.SYSTEM.equals(program.getId().getNamespaceId())
+        && !options.getArguments().hasOption(ProgramOptionConstants.PEER_NAME)
+        && SecurityUtil.isInternalAuthEnabled(cConf)) {
+      throw new IllegalStateException(String.format(
+          "In-cluster ON_PREMISE execution of non-system program %s is disabled when internal "
+              + "authentication is enabled; configure an isolated runtime profile instead.",
+          program.getId()));
+    }
     Map<String, String> twillConfigs = new HashMap<>();
     if (DistributedProgramRunner.this instanceof LongRunningDistributedProgramRunner) {
       twillConfigs.put(Configs.Keys.YARN_ATTEMPT_FAILURES_VALIDITY_INTERVAL,
@@ -452,8 +465,11 @@ public abstract class DistributedProgramRunner implements ProgramRunner, Program
           transformLogLevels(runnableDefinition.getLogLevels()));
       twillPreparer.withConfiguration(runnable, runnableDefinition.getTwillRunnableConfigs());
 
-      // Add cdap-security.xml if using secrets, and set the runnable identity.
-      if (twillPreparer instanceof SecureTwillPreparer) {
+      // Mount master secret disk and system security identity strictly for NamespaceId.SYSTEM
+      // programs; non-system pods on SecureTwillPreparer must use the isolated user identity and
+      // never inherit the master ServiceAccount or master signing keys.
+      if (twillPreparer instanceof SecureTwillPreparer
+          && NamespaceId.SYSTEM.equals(program.getId().getNamespaceId())) {
         String twillSystemIdentity = cConf.get(Constants.Twill.Security.IDENTITY_SYSTEM);
         if (twillSystemIdentity != null) {
           SecurityContext securityContext = new SecurityContext.Builder()
@@ -465,6 +481,19 @@ public abstract class DistributedProgramRunner implements ProgramRunner, Program
         String securityPath = cConf.get(Constants.Twill.Security.MASTER_SECRET_DISK_PATH);
         twillPreparer = ((SecureTwillPreparer) twillPreparer)
             .withSecretDisk(runnable, new SecretDisk(securityName, securityPath));
+      } else if (twillPreparer instanceof SecureTwillPreparer) {
+        String twillUserIdentity = cConf.getTrimmed(Constants.Twill.Security.IDENTITY_USER);
+        if (twillUserIdentity != null && !twillUserIdentity.isEmpty()) {
+          SecurityContext securityContext = new SecurityContext.Builder()
+              .withIdentity(twillUserIdentity).build();
+          twillPreparer = ((SecureTwillPreparer) twillPreparer).withSecurityContext(runnable,
+              securityContext);
+        } else if (SecurityUtil.isInternalAuthEnabled(cConf)) {
+          throw new IllegalStateException(String.format(
+              "Cannot launch non-system program %s on SecureTwillPreparer without %s configured "
+                  + "when internal authentication is enabled.",
+              program.getId(), Constants.Twill.Security.IDENTITY_USER));
+        }
       }
     }
   }
@@ -592,9 +621,9 @@ public abstract class DistributedProgramRunner implements ProgramRunner, Program
       // Disable transaction support
       result.setBoolean(Constants.Transaction.TX_ENABLED, false);
 
-      // Disable remote authorization enforcement in the container when using a run-scoped
-      // runtime token.
-      if (SystemArguments.usesRuntimeToken(cConf, programOptions)) {
+      // Disable remote authorization enforcement in the isolated container when internal auth is
+      // enabled; callbacks are enforced server-side using the run-bound RUNTIME token.
+      if (SecurityUtil.isInternalAuthEnabled(cConf)) {
         result.setBoolean(Constants.Security.Authorization.ENABLED, false);
       }
 

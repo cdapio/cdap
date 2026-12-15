@@ -30,13 +30,13 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.discovery.ResolvingDiscoverable;
 import io.cdap.cdap.common.discovery.URIScheme;
-import io.cdap.cdap.common.encryption.EncryptionExemptionHook;
 import io.cdap.cdap.common.feature.DefaultFeatureFlagsProvider;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.logging.LoggingContextAccessor;
 import io.cdap.cdap.common.logging.ServiceLoggingContext;
 import io.cdap.cdap.common.metrics.MetricsReporterHook;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.features.Feature;
 import io.cdap.cdap.internal.app.runtime.artifact.StagedArtifactCleanupService;
@@ -174,17 +174,11 @@ public class AppFabricServer extends AbstractIdleService {
       .map(name -> new AuditLogSetterHook(cConf, name))
       .collect(Collectors.toList());
 
-    // Create encryption exemption handler hooks
-    List<EncryptionExemptionHook> encryptionHandlerHooks = handlerHookNames.stream()
-        .map(name -> new EncryptionExemptionHook())
-        .collect(Collectors.toList());
-
     handlerHooks.addAll(auditHandlerHooks);
-    handlerHooks.addAll(encryptionHandlerHooks);
 
     // Run http service on random port
     NettyHttpService.Builder httpServiceBuilder = commonNettyHttpServiceFactory
-        .builder(Constants.Service.APP_FABRIC_HTTP)
+        .builder(Constants.Service.APP_FABRIC_HTTP, ChannelAuthenticationMode.STRICT)
         .setHost(hostname.getCanonicalHostName())
         .setHandlerHooks(handlerHooks)
         .setHttpHandlers(handlers)

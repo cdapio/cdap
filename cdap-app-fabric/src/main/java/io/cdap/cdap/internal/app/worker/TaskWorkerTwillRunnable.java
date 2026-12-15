@@ -51,14 +51,14 @@ import io.cdap.cdap.messaging.guice.client.TaskWorkerMessagingClientModule;
 import io.cdap.cdap.metrics.guice.MetricsClientRuntimeModule;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
-import io.cdap.cdap.security.guice.CoreSecurityModule;
-import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import javax.annotation.Nullable;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.twill.api.AbstractTwillRunnable;
 import org.apache.twill.api.TwillContext;
@@ -89,19 +89,17 @@ public class TaskWorkerTwillRunnable extends AbstractTwillRunnable {
   static Injector createInjector(CConfiguration cConf, Configuration hConf) {
     List<Module> modules = new ArrayList<>();
 
-    CoreSecurityModule coreSecurityModule = CoreSecurityRuntimeModule.getDistributedModule(cConf);
-
     modules.add(new ConfigModule(cConf, hConf));
     modules.add(RemoteAuthenticatorModules.getDefaultModule());
     modules.add(new LocalLocationModule());
     modules.add(new IOModule());
     modules.add(new AuthenticationContextModules().getMasterWorkerModule());
-    modules.add(coreSecurityModule);
     modules.add(new TaskWorkerMessagingClientModule(cConf));
     modules.add(new SystemAppModule());
     modules.add(new MetricsClientRuntimeModule().getDistributedModules());
-    modules.add(new AuditLogWriterModule(cConf).getDistributedModules());
+    modules.add(new AuditLogWriterModule(cConf).getInMemoryModules());
     modules.add(new UserCredentialAeadEncryptionModule());
+    modules.add(new HttpServerSecurityModule(HttpServerSecurityModule.Profile.WORKER));
 
     // If MasterEnvironment is not available, assuming it is the old hadoop stack with ZK, Kafka
     MasterEnvironment masterEnv = MasterEnvironments.getMasterEnvironment();
@@ -122,11 +120,8 @@ public class TaskWorkerTwillRunnable extends AbstractTwillRunnable {
                   new SupplierProviderBridge<>(masterEnv.getDiscoveryServiceClientSupplier()));
         }
       });
-      modules.add(new RemoteLogAppenderModule());
-
-      if (coreSecurityModule.requiresZKClient()) {
-        modules.add(new ZkClientModule());
-      }
+      modules.add(new RemoteLogAppenderModule(
+          TaskWorkerTwillRunnable::isAllowedServiceLoggingContext));
     }
 
     return Guice.createInjector(modules);
@@ -211,5 +206,24 @@ public class TaskWorkerTwillRunnable extends AbstractTwillRunnable {
         TaskWorkerTwillApplication.NAME);
     LoggingContextAccessor.setLoggingContext(loggingContext);
     taskWorker = injector.getInstance(TaskWorkerService.class);
+  }
+
+  /**
+   * Returns {@code true} only for {@link ServiceLoggingContext} events emitted by the task worker
+   * service itself so user plugin or task threads cannot push disallowed contexts into
+   * {@code RemoteLogAppender}.
+   */
+  private static boolean isAllowedServiceLoggingContext(@Nullable LoggingContext context) {
+    if (!(context instanceof ServiceLoggingContext)) {
+      return false;
+    }
+    LoggingContext.SystemTag systemTag =
+        context.getSystemTagsMap().get(ServiceLoggingContext.TAG_SYSTEM_ID);
+    LoggingContext.SystemTag serviceTag =
+        context.getSystemTagsMap().get(ServiceLoggingContext.TAG_SERVICE_ID);
+    return systemTag != null
+        && NamespaceId.SYSTEM.getNamespace().equals(systemTag.getValue())
+        && serviceTag != null
+        && TaskWorkerTwillApplication.NAME.equals(serviceTag.getValue());
   }
 }

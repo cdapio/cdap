@@ -41,15 +41,16 @@ import io.cdap.cdap.app.runtime.ProgramOptions;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
-import io.cdap.cdap.common.encryption.AeadCipher;
-import io.cdap.cdap.common.http.AuthenticationChannelHandler;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
+import io.cdap.cdap.common.internal.remote.RemoteTaskExecutorFactory;
 import io.cdap.cdap.common.lang.InstantiatorFactory;
 import io.cdap.cdap.common.lang.PropertyFieldSetter;
 import io.cdap.cdap.common.logging.LoggingContext;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
 import io.cdap.cdap.data2.dataset2.DatasetFramework;
 import io.cdap.cdap.data2.metadata.writer.FieldLineageWriter;
 import io.cdap.cdap.data2.metadata.writer.MetadataPublisher;
@@ -70,6 +71,7 @@ import io.cdap.cdap.internal.lang.Reflections;
 import io.cdap.cdap.messaging.spi.MessagingService;
 import io.cdap.cdap.metadata.PreferencesFetcher;
 import io.cdap.cdap.proto.ProgramType;
+import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.security.spi.authorization.ContextAccessEnforcer;
 import io.cdap.cdap.spi.data.transaction.TransactionRunner;
 import io.cdap.http.NettyHttpService;
@@ -115,7 +117,8 @@ public class ServiceHttpServer extends AbstractServiceHttpServer<HttpServiceHand
       TransactionRunner transactionRunner, PreferencesFetcher preferencesFetcher,
       RemoteClientFactory remoteClientFactory, ContextAccessEnforcer contextAccessEnforcer,
       CommonNettyHttpServiceFactory commonNettyHttpServiceFactory,
-      AppStateStoreProvider appStateStoreProvider, SConfiguration sConf, AeadCipher userEncryptionAeadCipher) {
+      AppStateStoreProvider appStateStoreProvider, SConfiguration sConf,
+      RemoteTaskExecutorFactory remoteTaskExecutorFactory) {
     super(host, program, programOptions, instanceId, serviceAnnouncer, TransactionControl.IMPLICIT);
 
     this.cConf = cConf;
@@ -130,7 +133,7 @@ public class ServiceHttpServer extends AbstractServiceHttpServer<HttpServiceHand
         messagingService, artifactManager, metadataReader, metadataPublisher,
         pluginFinder, fieldLineageWriter, transactionRunner,
         preferencesFetcher, remoteClientFactory, contextAccessEnforcer,
-        appStateStoreProvider, userEncryptionAeadCipher);
+        appStateStoreProvider, remoteTaskExecutorFactory);
 
     Class<?> serviceClass = null;
     try {
@@ -222,17 +225,33 @@ public class ServiceHttpServer extends AbstractServiceHttpServer<HttpServiceHand
   }
 
   /**
-   * @return a service builder preconfigured with common settings. {@link
-   *     AuthenticationChannelHandler} will be added if security is on in the configuration. Also
-   *     {@link io.cdap.cdap.common.HttpExceptionHandler} will be installed.
+   * @return a service builder preconfigured with CDAP's mandatory security pipeline when security
+   *     is enabled, along with {@link io.cdap.cdap.common.HttpExceptionHandler}.
    */
   @Override
   protected NettyHttpService.Builder createHttpServiceBuilder(String serviceName) {
-    NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(serviceName);
+    boolean isSystemService = NamespaceId.SYSTEM.equals(program.getId().getNamespaceId());
+    ChannelAuthenticationMode authMode = isSystemService
+        ? ChannelAuthenticationMode.STRICT
+        : ChannelAuthenticationMode.USER_PROGRAM_SERVICE;
+    NettyHttpService.Builder builder = isSystemService
+        ? commonNettyHttpServiceFactory.builder(serviceName, authMode, createSystemAppPolicy())
+        : commonNettyHttpServiceFactory.builder(serviceName, authMode);
     if (cConf.getBoolean(Constants.Security.SSL.INTERNAL_ENABLED)) {
       new HttpsEnabler().configureKeyStore(cConf, sConf).enable(builder);
     }
     return builder;
+  }
+
+  /**
+   * Constructs a {@link ServiceEndpointAuthPolicy} scoped strictly to this
+   * {@code NamespaceId.SYSTEM} service's {@code (system, appName, serviceName)} prefix for
+   * connection, OAuth credential read, dataprep config, and delta assessor state/offset endpoints
+   * invoked by workers and remote runtimes.
+   */
+  private ServiceEndpointAuthPolicy createSystemAppPolicy() {
+    return new SystemServiceEndpointAuthPolicyFragment(
+        program.getId().getApplication(), program.getId().getProgram()).toPolicy();
   }
 
   private BasicHttpServiceContextFactory createContextFactory(Program program,
@@ -256,7 +275,7 @@ public class ServiceHttpServer extends AbstractServiceHttpServer<HttpServiceHand
       RemoteClientFactory remoteClientFactory,
       ContextAccessEnforcer contextAccessEnforcer,
       AppStateStoreProvider appStateStoreProvider,
-      AeadCipher userEncryptionAeadCipher) {
+      RemoteTaskExecutorFactory remoteTaskExecutorFactory) {
     return (spec, handlerClass) -> {
       if (handlerClass != null && AbstractSystemHttpServiceHandler.class.isAssignableFrom(
           handlerClass)) {
@@ -267,7 +286,7 @@ public class ServiceHttpServer extends AbstractServiceHttpServer<HttpServiceHand
             messagingService, artifactManager, metadataReader, metadataPublisher,
             namespaceQueryAdmin, pluginFinder, fieldLineageWriter,
             transactionRunner, preferencesFetcher, remoteClientFactory,
-            contextAccessEnforcer, appStateStoreProvider, userEncryptionAeadCipher);
+            contextAccessEnforcer, appStateStoreProvider, remoteTaskExecutorFactory);
       }
       return new BasicHttpServiceContext(program, programOptions, cConf, spec, instanceId,
           instanceCount,

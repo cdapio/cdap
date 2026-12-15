@@ -30,10 +30,14 @@ import io.cdap.cdap.common.guice.RemoteAuthenticatorModules;
 import io.cdap.cdap.common.guice.ZkClientModule;
 import io.cdap.cdap.common.guice.ZkDiscoveryModule;
 import io.cdap.cdap.common.runtime.DaemonMain;
+import io.cdap.cdap.security.auth.TokenManager;
+import io.cdap.cdap.security.auth.verifier.SecurityStartupValidator;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.guice.ExternalAuthenticationModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
 import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
 import org.apache.twill.internal.Services;
 import org.apache.twill.zookeeper.ZKClientService;
 import org.slf4j.Logger;
@@ -49,6 +53,8 @@ public class RouterMain extends DaemonMain {
   private CConfiguration cConf;
   private ZKClientService zkClientService;
   private NettyRouter router;
+  @Nullable
+  private TokenManager tokenManager;
 
   /**
    * Entry point for the router.
@@ -93,7 +99,12 @@ public class RouterMain extends DaemonMain {
       }
 
       Injector injector = createGuiceInjector(cConf);
+      injector.getInstance(SecurityStartupValidator.class).validateRouterStartup();
       zkClientService = injector.getInstance(ZKClientService.class);
+      if (cConf.getBoolean(Constants.Security.ENABLED)
+          || SecurityUtil.isInternalAuthEnabled(cConf)) {
+        tokenManager = injector.getInstance(TokenManager.class);
+      }
 
       // Get the Router
       router = injector.getInstance(NettyRouter.class);
@@ -116,6 +127,9 @@ public class RouterMain extends DaemonMain {
                 + "ZooKeeper quorum settings are correct in "
                 + "cdap-site.xml. Currently configured as: %s",
             zkClientService.getConnectString()));
+    if (tokenManager != null) {
+      io.cdap.cdap.common.service.Services.startAndWait(tokenManager);
+    }
     router.startAsync().awaitRunning();
     LOG.info("Router started.");
   }
@@ -123,7 +137,11 @@ public class RouterMain extends DaemonMain {
   @Override
   public void stop() {
     LOG.info("Stopping Router...");
-    Futures.getUnchecked(Services.chainStop(router, zkClientService));
+    if (tokenManager != null) {
+      Futures.getUnchecked(Services.chainStop(router, tokenManager, zkClientService));
+    } else {
+      Futures.getUnchecked(Services.chainStop(router, zkClientService));
+    }
     LOG.info("Router stopped.");
   }
 
@@ -142,7 +160,8 @@ public class RouterMain extends DaemonMain {
         CoreSecurityRuntimeModule.getDistributedModule(cConf),
         new ExternalAuthenticationModule(),
         new IOModule(),
-        new UserCredentialAeadEncryptionModule()
+        new UserCredentialAeadEncryptionModule(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT)
     );
   }
 }

@@ -17,18 +17,23 @@
 package io.cdap.cdap.gateway.router;
 
 import com.google.common.net.InetAddresses;
+import com.google.inject.AbstractModule;
 import com.google.inject.Guice;
 import com.google.inject.Injector;
+import com.google.inject.name.Names;
+import com.google.inject.util.Modules;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
+import io.cdap.cdap.common.encryption.AeadCipher;
+import io.cdap.cdap.common.encryption.CredentialCipherService;
+import io.cdap.cdap.common.encryption.FakeAeadCipher;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.internal.guice.AppFabricTestModule;
 import io.cdap.cdap.security.auth.TokenValidator;
 import io.cdap.cdap.security.auth.UserIdentityExtractor;
-import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.guice.ExternalAuthenticationModule;
 import java.net.InetSocketAddress;
 import java.util.HashMap;
@@ -57,14 +62,27 @@ class RouterResource extends ExternalResource {
   }
 
   @Override
-  protected void before() {
+  protected void before() throws Exception {
     CConfiguration cConf = CConfiguration.create();
-    Injector injector = Guice.createInjector(new CoreSecurityRuntimeModule().getStandaloneModules(),
-        new ExternalAuthenticationModule(),
-        new InMemoryDiscoveryModule(),
-        new AppFabricTestModule(cConf));
+    cConf.set(Constants.Security.Encryption.USER_CREDENTIAL_ENCRYPTION_CIPHER_NAME, "TEST");
+    FakeAeadCipher cipher = new FakeAeadCipher();
+    cipher.initialize();
+    Injector injector = Guice.createInjector(
+        Modules.override(
+            new ExternalAuthenticationModule(),
+            new InMemoryDiscoveryModule(),
+            new AppFabricTestModule(cConf)).with(new AbstractModule() {
+              @Override
+              protected void configure() {
+                bind(AeadCipher.class)
+                    .annotatedWith(
+                        Names.named(UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION))
+                    .toInstance(cipher);
+              }
+            }));
     DiscoveryServiceClient discoveryServiceClient = injector
         .getInstance(DiscoveryServiceClient.class);
+    CredentialCipherService cipherService = injector.getInstance(CredentialCipherService.class);
     TokenValidator mockValidator = new MockTokenValidator("failme");
     UserIdentityExtractor extractor = new MockAccessTokenIdentityExtractor(mockValidator);
     SConfiguration sConf = injector.getInstance(SConfiguration.class);
@@ -77,7 +95,7 @@ class RouterResource extends ExternalResource {
         new NettyRouter(cConf, sConf, InetAddresses.forString(hostname),
             new RouterServiceLookup(cConf, (DiscoveryServiceClient) discoveryService,
                 new RouterPathLookup()),
-            mockValidator, extractor, discoveryServiceClient, new NoOpAeadCipher());
+            mockValidator, extractor, discoveryServiceClient, cipherService, null, null);
     Services.startAndWait(router);
   }
 

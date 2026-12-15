@@ -20,15 +20,20 @@ import com.google.inject.AbstractModule;
 import com.google.inject.Guice;
 import com.google.inject.Injector;
 import com.google.inject.Module;
-import com.google.inject.name.Names;
+import io.cdap.cdap.api.metrics.MetricsCollectionService;
 import io.cdap.cdap.common.HttpExceptionHandler;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.LocalLocationModule;
+import io.cdap.cdap.common.guice.NoOpAuditLogModule;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
 import io.cdap.cdap.common.io.Locations;
+import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.gateway.handlers.FileFetcherHttpHandlerInternal;
 import io.cdap.cdap.proto.security.Credential;
@@ -36,12 +41,8 @@ import io.cdap.cdap.proto.security.Principal;
 import io.cdap.cdap.security.auth.AccessTokenCodec;
 import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.UserIdentity;
-import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
-import io.cdap.cdap.security.authorization.InternalAccessEnforcer;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
-import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
-import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
-import io.cdap.cdap.security.spi.authorization.NoOpAccessController;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.common.http.HttpContentConsumer;
 import io.cdap.common.http.HttpMethod;
 import io.cdap.common.http.HttpRequest;
@@ -96,12 +97,18 @@ public class FileFetcherHttpHandlerInternalTest {
   public static void setup() throws Exception {
     CConfiguration cConf = CConfiguration.create();
     cConf.set(Constants.CFG_LOCAL_DATA_DIR, TEMP_FOLDER.newFolder().getAbsolutePath());
+    cConf.setBoolean(Constants.Security.ENABLED, false);
+    cConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, false);
 
     Injector injector = Guice.createInjector(
       new ConfigModule(cConf),
       new LocalLocationModule(),
       new IOModule(),
-      authModule(NoOpAccessController.class));
+      new NoOpAuditLogModule(),
+      new UserCredentialAeadEncryptionModule(),
+      new CoreSecurityRuntimeModule().getInMemoryModules(),
+      new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
+      metricsModule());
 
     FileFetcherHttpHandlerInternal handler = injector.getInstance(FileFetcherHttpHandlerInternal.class);
 
@@ -121,13 +128,19 @@ public class FileFetcherHttpHandlerInternalTest {
         new ConfigModule(internalAuthConf),
         new LocalLocationModule(),
         new IOModule(),
+        new NoOpAuditLogModule(),
+        new UserCredentialAeadEncryptionModule(),
         new CoreSecurityRuntimeModule().getInMemoryModules(),
-        authModule(InternalAccessEnforcer.class));
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
+        metricsModule());
     tokenManager = internalAuthInjector.getInstance(TokenManager.class);
     Services.startAndWait(tokenManager);
     accessTokenCodec = internalAuthInjector.getInstance(AccessTokenCodec.class);
 
-    internalAuthHttpService = NettyHttpService.builder("FileFetcherHttpHandlerInternalAuthTest")
+    CommonNettyHttpServiceFactory serviceFactory =
+        internalAuthInjector.getInstance(CommonNettyHttpServiceFactory.class);
+    internalAuthHttpService = serviceFactory
+        .builder("FileFetcherHttpHandlerInternalAuthTest", ChannelAuthenticationMode.STRICT)
         .setHttpHandlers(internalAuthInjector.getInstance(FileFetcherHttpHandlerInternal.class))
         .setExceptionHandler(new HttpExceptionHandler())
         .build();
@@ -140,9 +153,15 @@ public class FileFetcherHttpHandlerInternalTest {
 
   @AfterClass
   public static void stop() throws Exception {
-    httpService.stop();
-    internalAuthHttpService.stop();
-    Services.stopAndWait(tokenManager);
+    if (httpService != null) {
+      httpService.stop();
+    }
+    if (internalAuthHttpService != null) {
+      internalAuthHttpService.stop();
+    }
+    if (tokenManager != null) {
+      Services.stopAndWait(tokenManager);
+    }
   }
 
   @Before
@@ -186,6 +205,48 @@ public class FileFetcherHttpHandlerInternalTest {
   }
 
   @Test
+  public void testEncodedPathDoubleSlashAndTraversalValidation() throws Exception {
+    File dir = TEMP_FOLDER.newFolder();
+    byte[] expectedBytes = "encoded payload".getBytes(StandardCharsets.UTF_8);
+
+    // Percent-encoded characters (%20, +, %23, %25) and legal dotted filename.
+    File specialFile = new File(dir, "my file+1#2%3..v1.jar");
+    Files.write(specialFile.toPath(), expectedBytes);
+    String rawRelativePath = specialFile.toURI().getRawPath().substring(1);
+
+    HttpResponse encodedResp = HttpRequests.execute(
+        HttpRequest.get(new URL(String.format("%s/v3Internal/location/%s?ignored=1",
+            baseURL, rawRelativePath))).build(),
+        new DefaultHttpRequestConfig(false));
+    Assert.assertEquals(HttpResponseStatus.OK.code(), encodedResp.getResponseCode());
+    Assert.assertArrayEquals(expectedBytes, encodedResp.getResponseBody());
+
+    // Duplicate slashes before and after "location" must still resolve cleanly.
+    HttpResponse doubleSlashResp = HttpRequests.execute(
+        HttpRequest.get(new URL(String.format("%s/v3Internal//location//%s",
+            baseURL, rawRelativePath))).build(),
+        new DefaultHttpRequestConfig(false));
+    Assert.assertEquals(HttpResponseStatus.OK.code(), doubleSlashResp.getResponseCode());
+    Assert.assertArrayEquals(expectedBytes, doubleSlashResp.getResponseBody());
+
+    // Encoded NUL bytes and dot-segments must be rejected with 400 Bad Request.
+    String[] invalidTargets = {
+        "/v3Internal/location/tmp/foo%00bar",
+        "/v3Internal/location/tmp/%2e%2e/etc/passwd",
+        "/v3Internal/location/tmp/../etc/passwd",
+        "/v3Internal/location/tmp/a%2F..%2Fb",
+        "/v3Internal/location/tmp/./file.jar"
+    };
+    for (String target : invalidTargets) {
+      HttpResponse resp = HttpRequests.execute(
+          HttpRequest.get(new URL(baseURL + target)).build(),
+          new DefaultHttpRequestConfig(false));
+      Assert.assertEquals("Expected 400 for " + target,
+          HttpResponseStatus.BAD_REQUEST.code(), resp.getResponseCode());
+    }
+  }
+
+  @Test
   public void testSystemServiceCanDownloadWithInternalAuth() throws Exception {
     File srcFile = TEMP_FOLDER.newFile();
     Files.write(srcFile.toPath(), "pod startup file".getBytes(StandardCharsets.UTF_8));
@@ -201,27 +262,34 @@ public class FileFetcherHttpHandlerInternalTest {
   @Test
   public void testOtherCallersForbiddenWithInternalAuth() throws Exception {
     File srcFile = TEMP_FOLDER.newFile();
-    Map<String, Credential> credentials = new LinkedHashMap<>();
-    credentials.put("no credential", null);
-    credentials.put("empty user placeholder",
+    Map<String, Credential> unauthenticatedCredentials = new LinkedHashMap<>();
+    unauthenticatedCredentials.put("no credential", null);
+    unauthenticatedCredentials.put("empty user placeholder",
         new Credential("CDAP-empty-user-credential", Credential.CredentialType.INTERNAL));
-    credentials.put("external credential",
+    unauthenticatedCredentials.put("external credential",
         new Credential("user-token", Credential.CredentialType.EXTERNAL));
-    credentials.put("malformed internal token",
+    unauthenticatedCredentials.put("malformed internal token",
         new Credential("not-a-token", Credential.CredentialType.INTERNAL));
-    credentials.put("external identity",
+    unauthenticatedCredentials.put("external identity inside internal wire type",
         signedCredential("cdap", UserIdentity.IdentifierType.EXTERNAL, TOKEN_TTL_MILLIS));
-    credentials.put("expired token",
+    unauthenticatedCredentials.put("expired token",
         signedCredential("cdap", UserIdentity.IdentifierType.INTERNAL, -TOKEN_TTL_MILLIS));
-    credentials.put("program run token",
+    unauthenticatedCredentials.put("legacy runtime token rejected outside RuntimeServer",
         signedCredential(Constants.Security.Authentication.RUNTIME_IDENTITY,
             UserIdentity.IdentifierType.INTERNAL, TOKEN_TTL_MILLIS));
 
-    for (Map.Entry<String, Credential> testCase : credentials.entrySet()) {
+    for (Map.Entry<String, Credential> testCase : unauthenticatedCredentials.entrySet()) {
       CALLER.set(principal(testCase.getValue()));
-      Assert.assertEquals(testCase.getKey(), HttpResponseStatus.FORBIDDEN.code(),
+      Assert.assertEquals(testCase.getKey() + ": expected 401",
+          HttpResponseStatus.UNAUTHORIZED.code(),
           downloadWithInternalAuth(srcFile).getResponseCode());
     }
+
+    // A valid signed EXTERNAL token authenticates as EXTERNAL_USER and must be rejected with 403.
+    CALLER.set(new Principal("alice", Principal.PrincipalType.USER,
+        signedExternalCredential("alice", TOKEN_TTL_MILLIS)));
+    Assert.assertEquals(HttpResponseStatus.FORBIDDEN.code(),
+        downloadWithInternalAuth(srcFile).getResponseCode());
   }
 
   @Test
@@ -231,17 +299,14 @@ public class FileFetcherHttpHandlerInternalTest {
     HttpResponse response =
         downloadWithInternalAuth(new File(TEMP_FOLDER.getRoot(), "file_dont_exist"));
 
-    Assert.assertEquals(HttpResponseStatus.FORBIDDEN.code(), response.getResponseCode());
+    Assert.assertEquals(HttpResponseStatus.UNAUTHORIZED.code(), response.getResponseCode());
   }
 
-  private static Module authModule(Class<? extends AccessEnforcer> internalAccessEnforcer) {
+  private static Module metricsModule() {
     return new AbstractModule() {
       @Override
       protected void configure() {
-        bind(AuthenticationContext.class).toInstance(CALLER::get);
-        bind(AccessEnforcer.class)
-            .annotatedWith(Names.named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER))
-            .to(internalAccessEnforcer);
+        bind(MetricsCollectionService.class).to(NoOpMetricsCollectionService.class);
       }
     };
   }
@@ -260,10 +325,32 @@ public class FileFetcherHttpHandlerInternalTest {
         Credential.CredentialType.INTERNAL);
   }
 
+  private static Credential signedExternalCredential(String username, long ttlMillis)
+      throws IOException {
+    long now = System.currentTimeMillis();
+    UserIdentity identity = new UserIdentity(username, UserIdentity.IdentifierType.EXTERNAL,
+        Collections.emptyList(), now, now + ttlMillis);
+    byte[] token = accessTokenCodec.encode(tokenManager.signIdentifier(identity));
+    return new Credential(Base64.getEncoder().encodeToString(token),
+        Credential.CredentialType.EXTERNAL);
+  }
+
   private static HttpResponse downloadWithInternalAuth(File src) throws IOException {
     URL url = new URL(String.format("%s/v3Internal/location/%s", internalAuthBaseUrl,
         src.toURI().getPath()));
-    return HttpRequests.execute(HttpRequest.get(url).build(), new DefaultHttpRequestConfig(false));
+    HttpRequest.Builder builder = HttpRequest.get(url);
+    Principal caller = CALLER.get();
+    if (caller != null) {
+      if (caller.getName() != null) {
+        builder.addHeader(Constants.Security.Headers.USER_ID, caller.getName());
+      }
+      Credential cred = caller.getFullCredential();
+      if (cred != null) {
+        builder.addHeader(Constants.Security.Headers.RUNTIME_TOKEN,
+            cred.getType().getQualifiedName() + " " + cred.getValue());
+      }
+    }
+    return HttpRequests.execute(builder.build(), new DefaultHttpRequestConfig(false));
   }
 
   private HttpResponse download(File src, Location dst) throws IOException {

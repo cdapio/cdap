@@ -23,6 +23,8 @@ import io.cdap.cdap.api.metadata.MetadataScope;
 import io.cdap.cdap.common.InvalidMetadataException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.proto.id.EntityId;
+import io.cdap.cdap.proto.id.InstanceId;
+import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.security.authorization.AuthorizationUtil;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
@@ -202,16 +204,42 @@ public class DefaultMetadataAdmin extends MetadataValidator implements MetadataA
    */
   private SearchResponse filterAuthorizedSearchResult(final SearchResponse response)
       throws Exception {
-    //noinspection ConstantConditions
+    List<MetadataRecord> rawResults = response.getResults();
+    List<MetadataRecord> filteredResults = ImmutableList.copyOf(
+        AuthorizationUtil.isVisible(rawResults, accessEnforcer,
+            authenticationContext.getPrincipal(),
+            input -> resolveAuthorizingEntityId(input.getEntity()), null));
+    int filteredOut = rawResults.size() - filteredResults.size();
+    int adjustedTotalResults = filteredOut == 0
+        ? response.getTotalResults()
+        : (filteredResults.isEmpty() ? 0 : Math.max(filteredResults.size(),
+            response.getTotalResults() - filteredOut));
     return new SearchResponse(
         response.getRequest(),
         response.getCursor(),
         response.getOffset(),
         response.getLimit(),
-        response.getTotalResults(),
-        ImmutableList.copyOf(
-            AuthorizationUtil.isVisible(response.getResults(), accessEnforcer,
-                authenticationContext.getPrincipal(),
-                input -> EntityId.getSelfOrParentEntityId(input.getEntity()), null)));
+        adjustedTotalResults,
+        filteredResults);
+  }
+
+  /**
+   * Resolves the authorizing {@link EntityId} for a {@link MetadataEntity}, falling back to its
+   * namespace or {@link InstanceId#SELF} when no known CDAP ancestor exists.
+   */
+  private EntityId resolveAuthorizingEntityId(MetadataEntity entity) {
+    try {
+      return EntityId.getSelfOrParentEntityId(entity);
+    } catch (IllegalArgumentException e) {
+      String namespace = entity.getValue(MetadataEntity.NAMESPACE);
+      if (namespace != null) {
+        try {
+          return new NamespaceId(namespace);
+        } catch (IllegalArgumentException ignored) {
+          return InstanceId.SELF;
+        }
+      }
+      return InstanceId.SELF;
+    }
   }
 }

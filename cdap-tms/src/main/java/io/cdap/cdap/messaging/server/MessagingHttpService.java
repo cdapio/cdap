@@ -28,6 +28,7 @@ import io.cdap.cdap.common.discovery.ResolvingDiscoverable;
 import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.http.ChannelPipelineModifier;
 import io.cdap.http.HttpHandler;
@@ -58,11 +59,12 @@ public class MessagingHttpService extends AbstractIdleService {
   public MessagingHttpService(CConfiguration cConf, SConfiguration sConf,
       DiscoveryService discoveryService,
       CommonNettyHttpServiceFactory commonNettyHttpServiceFactory,
+      @Named(Constants.Service.MESSAGING_SERVICE) ChannelAuthenticationMode authenticationMode,
       @Named(Constants.MessagingSystem.HANDLER_BINDING_NAME) Set<HttpHandler> handlers) {
     this.discoveryService = discoveryService;
 
     NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(
-            Constants.Service.MESSAGING_SERVICE)
+            Constants.Service.MESSAGING_SERVICE, authenticationMode)
         .setHost(cConf.get(Constants.MessagingSystem.HTTP_SERVER_BIND_ADDRESS))
         .setPort(cConf.getInt(Constants.MessagingSystem.HTTP_SERVER_BIND_PORT))
         .setWorkerThreadPoolSize(cConf.getInt(Constants.MessagingSystem.HTTP_SERVER_WORKER_THREADS))

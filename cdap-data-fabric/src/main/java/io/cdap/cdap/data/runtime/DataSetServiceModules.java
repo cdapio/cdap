@@ -79,7 +79,7 @@ public class DataSetServiceModules extends RuntimeModule {
             Named datasetUserName = Names.named(Constants.Service.DATASET_EXECUTOR);
             Multibinder<HttpHandler> handlerBinder = Multibinder.newSetBinder(binder(),
                 HttpHandler.class, datasetUserName);
-            CommonHandlers.add(handlerBinder);
+            CommonHandlers.add(handlerBinder, Constants.Service.DATASET_EXECUTOR);
             handlerBinder.addBinding().to(DatasetAdminOpHTTPHandler.class);
 
             Multibinder.newSetBinder(binder(), DatasetMetricsReporter.class);
@@ -130,7 +130,7 @@ public class DataSetServiceModules extends RuntimeModule {
             Named datasetUserName = Names.named(Constants.Service.DATASET_EXECUTOR);
             Multibinder<HttpHandler> handlerBinder = Multibinder.newSetBinder(binder(),
                 HttpHandler.class, datasetUserName);
-            CommonHandlers.add(handlerBinder);
+            CommonHandlers.add(handlerBinder, Constants.Service.DATASET_EXECUTOR);
             handlerBinder.addBinding().to(DatasetAdminOpHTTPHandler.class);
 
             bind(DatasetOpExecutorService.class).in(Scopes.SINGLETON);
@@ -181,7 +181,7 @@ public class DataSetServiceModules extends RuntimeModule {
             Named datasetUserName = Names.named(Constants.Service.DATASET_EXECUTOR);
             Multibinder<HttpHandler> handlerBinder = Multibinder.newSetBinder(binder(),
                 HttpHandler.class, datasetUserName);
-            CommonHandlers.add(handlerBinder);
+            CommonHandlers.add(handlerBinder, Constants.Service.DATASET_EXECUTOR);
             handlerBinder.addBinding().to(DatasetAdminOpHTTPHandler.class);
 
             bind(DatasetOpExecutorService.class).in(Scopes.SINGLETON);

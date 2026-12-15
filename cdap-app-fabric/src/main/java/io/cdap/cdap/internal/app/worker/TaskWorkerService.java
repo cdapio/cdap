@@ -30,6 +30,8 @@ import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.internal.remote.TaskWorkerHttpHandlerInternal;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.WorkerRoleTokenSupplier;
 import io.cdap.cdap.gateway.handlers.PingHandler;
 import io.cdap.http.ChannelPipelineModifier;
 import io.cdap.http.HttpHandler;
@@ -40,6 +42,7 @@ import java.net.InetSocketAddress;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
 import org.apache.twill.common.Cancellable;
 import org.apache.twill.discovery.DiscoveryService;
 import org.apache.twill.discovery.DiscoveryServiceClient;
@@ -58,13 +61,28 @@ public class TaskWorkerService extends AbstractIdleService {
   private Cancellable cancelDiscovery;
   private InetSocketAddress bindAddress;
 
-  @Inject
+  /**
+   * Creates a {@link TaskWorkerService} without a pod-level {@link WorkerRoleTokenSupplier}
+   * (used by tests where no loopback sidecar is running).
+   */
   TaskWorkerService(CConfiguration cConf,
       SConfiguration sConf,
       DiscoveryService discoveryService,
       DiscoveryServiceClient discoveryServiceClient,
       MetricsCollectionService metricsCollectionService,
       CommonNettyHttpServiceFactory commonNettyHttpServiceFactory) {
+    this(cConf, sConf, discoveryService, discoveryServiceClient, metricsCollectionService,
+        commonNettyHttpServiceFactory, null);
+  }
+
+  @Inject
+  TaskWorkerService(CConfiguration cConf,
+      SConfiguration sConf,
+      DiscoveryService discoveryService,
+      DiscoveryServiceClient discoveryServiceClient,
+      MetricsCollectionService metricsCollectionService,
+      CommonNettyHttpServiceFactory commonNettyHttpServiceFactory,
+      @Nullable WorkerRoleTokenSupplier workerRoleTokenSupplier) {
     this.discoveryService = discoveryService;
     TaskWorkerClientValidator clientValidator = new TaskWorkerClientValidator(cConf);
 
@@ -79,10 +97,10 @@ public class TaskWorkerService extends AbstractIdleService {
         new PingHandler(),
         new TaskWorkerHttpHandlerInternal(cConf, discoveryService,
             discoveryServiceClient, this::stopService,
-            metricsCollectionService, clientValidator));
+            metricsCollectionService, clientValidator, workerRoleTokenSupplier));
 
     NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(
-            Constants.Service.TASK_WORKER, false)
+            Constants.Service.TASK_WORKER, ChannelAuthenticationMode.UNTRUSTED_WORKER_DISPATCH)
         .setHost(cConf.get(Constants.TaskWorker.ADDRESS))
         .setPort(cConf.getInt(Constants.TaskWorker.PORT))
         .setExecThreadPoolSize(cConf.getInt(Constants.TaskWorker.EXEC_THREADS))

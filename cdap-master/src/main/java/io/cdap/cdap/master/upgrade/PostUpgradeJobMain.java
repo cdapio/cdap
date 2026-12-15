@@ -26,7 +26,6 @@ import io.cdap.cdap.client.config.ClientConfig;
 import io.cdap.cdap.client.config.ConnectionConfig;
 import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.conf.CConfiguration;
-import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.service.Retries;
 import io.cdap.cdap.common.service.RetryStrategies;
 import io.cdap.cdap.common.service.RetryStrategy;
@@ -34,7 +33,6 @@ import io.cdap.cdap.proto.ApplicationRecord;
 import io.cdap.cdap.proto.NamespaceMeta;
 import io.cdap.cdap.proto.id.ApplicationId;
 import io.cdap.cdap.proto.id.NamespaceId;
-import io.cdap.cdap.security.impersonation.SecurityUtil;
 import java.io.IOException;
 import java.lang.reflect.Type;
 import java.util.List;
@@ -77,31 +75,33 @@ public class PostUpgradeJobMain {
             .setConnectionConfig(connectionConfig)
             .setAppListPageSize(APP_LIST_PAGE_SIZE);
 
-    // If used in proxy mode, attach a user ID header to upgrade jobs.
+    // If used in proxy mode, attach verified internal token (when internal auth is enabled)
+    // and optional proxy user ID header to post-upgrade jobs.
     CConfiguration cConf = CConfiguration.create();
-    if (SecurityUtil.isProxySecurity(cConf)) {
-      String proxyUserID = cConf.get(Constants.Security.Authentication.PROXY_USER_ID_HEADER);
-      if (proxyUserID == null) {
-        throw new RuntimeException("Invalid proxy user ID header");
+    try (UpgradeClientAuthenticator authenticator = new UpgradeClientAuthenticator(cConf)) {
+      try {
+        authenticator.configureAuthentication(clientConfigBuilder);
+      } catch (IOException e) {
+        throw new RuntimeException("Failed to configure post-upgrade client authentication.", e);
       }
-      clientConfigBuilder.addAdditionalHeader(proxyUserID, UpgradeUserIDProvider.getUserID());
-    }
 
-    ClientConfig clientConfig = clientConfigBuilder.build();
+      ClientConfig clientConfig = clientConfigBuilder.build();
 
-    RetryStrategy retryStrategy =
-        RetryStrategies.timeLimit(30, TimeUnit.SECONDS,
-            RetryStrategies.exponentialDelay(10, 500, TimeUnit.MILLISECONDS));
-    final boolean restartSystemApps = args.length == 4 && "true".equals(args[3]);
+      RetryStrategy retryStrategy =
+          RetryStrategies.timeLimit(30, TimeUnit.SECONDS,
+              RetryStrategies.exponentialDelay(10, 500, TimeUnit.MILLISECONDS));
+      final boolean restartSystemApps = args.length == 4 && "true".equals(args[3]);
 
-    try {
-      Retries.callWithRetries(
-          () -> {
-            restartPipelinesAndSchedules(clientConfig, Long.parseLong(args[2]), restartSystemApps);
-            return null;
-          }, retryStrategy, e -> e instanceof IOException || e instanceof NotFoundException);
-    } catch (Exception e) {
-      throw new RuntimeException("Failed to restart pipelines and schedules.", e);
+      try {
+        Retries.callWithRetries(
+            () -> {
+              restartPipelinesAndSchedules(clientConfig, Long.parseLong(args[2]),
+                  restartSystemApps);
+              return null;
+            }, retryStrategy, e -> e instanceof IOException || e instanceof NotFoundException);
+      } catch (Exception e) {
+        throw new RuntimeException("Failed to restart pipelines and schedules.", e);
+      }
     }
   }
 

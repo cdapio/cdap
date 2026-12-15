@@ -534,6 +534,12 @@ class ProgramNotificationSingleTopicSubscriberService
         boolean programStartSkipped = ProgramStatePublisher.isProgramStartSkipped(systemArguments);
         if (programStartSkipped) {
           ArtifactId artifactId = ProgramStatePublisher.getArtifactId(GSON, properties);
+          if (artifactId == null) {
+            LOG.debug(
+                "Ignoring record-only STARTING notification for {} without artifact ID.",
+                programRunId);
+            return;
+          }
           appMetadataStore.recordProgramProvisioning(
               programRunId,
               prgOptions.getUserArguments().asMap(),

@@ -21,16 +21,23 @@ import com.google.gson.GsonBuilder;
 import com.google.inject.Singleton;
 import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.security.auth.CallerIdentityAccessor;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
+import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.proto.BasicThrowable;
 import io.cdap.cdap.proto.codec.BasicThrowableCodec;
 import io.cdap.cdap.proto.credential.CredentialProvisioningException;
 import io.cdap.cdap.proto.credential.NamespaceCredentialProvider;
+import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HttpHandler;
 import io.cdap.http.HttpResponder;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.IOException;
+import java.util.Objects;
 import javax.inject.Inject;
 import javax.ws.rs.GET;
 import javax.ws.rs.Path;
@@ -48,10 +55,20 @@ public class GcpWorkloadIdentityHttpHandlerInternal extends AbstractHttpHandler 
       BasicThrowable.class, new BasicThrowableCodec()).create();
 
   private final NamespaceCredentialProvider credentialProvider;
+  private final CallerIdentityAccessor callerIdentityAccessor;
 
+  /**
+   * Constructs a {@link GcpWorkloadIdentityHttpHandlerInternal}.
+   *
+   * @param credentialProvider namespace credential provider service
+   * @param callerIdentityAccessor verified caller accessor
+   */
   @Inject
-  GcpWorkloadIdentityHttpHandlerInternal(NamespaceCredentialProvider credentialProvider) {
-    this.credentialProvider = credentialProvider;
+  GcpWorkloadIdentityHttpHandlerInternal(NamespaceCredentialProvider credentialProvider,
+      CallerIdentityAccessor callerIdentityAccessor) {
+    this.credentialProvider = Objects.requireNonNull(credentialProvider, "credentialProvider");
+    this.callerIdentityAccessor = Objects.requireNonNull(callerIdentityAccessor,
+        "callerIdentityAccessor");
   }
 
   /**
@@ -64,14 +81,26 @@ public class GcpWorkloadIdentityHttpHandlerInternal extends AbstractHttpHandler 
    * @throws CredentialProvisioningException If provisioning fails.
    * @throws IOException                     If transport errors occur.
    * @throws NotFoundException               If the identity or associated profile are not found.
+   * @throws UnauthorizedException           If a worker or delegated caller targets the system
+   *     namespace.
    */
   @GET
   @Path("/namespaces/{namespace-id}/credentials/workloadIdentity/provision")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER},
+      workerExternal = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER},
+      workerDelegation = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER})
   public void provisionCredential(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespace, @QueryParam("scopes") String scopes)
-      throws CredentialProvisioningException, IOException, NotFoundException {
-    // If query params are updated, update the pattern matching URI at
-    // io.cdap.cdap.common.encryption.EncryptionExemptionHook
+      throws CredentialProvisioningException, IOException, NotFoundException, UnauthorizedException {
+    if (NamespaceId.SYSTEM.getNamespace().equals(namespace)
+        && callerIdentityAccessor.getVerifiedCaller()
+            .map(caller -> caller.getTrustTier() == CallerTrustTier.TASK_DELEGATION
+                || caller.isDelegatedViaWorker())
+            .orElse(false)) {
+      throw new UnauthorizedException(
+          "Worker and delegated callers cannot provision credentials in the system namespace");
+    }
     try {
       responder.sendJson(HttpResponseStatus.OK,
           GSON.toJson(credentialProvider.provision(namespace, scopes)));

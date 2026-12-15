@@ -28,7 +28,6 @@ import io.cdap.cdap.app.program.Program;
 import io.cdap.cdap.app.runtime.ProgramController;
 import io.cdap.cdap.app.runtime.ProgramOptions;
 import io.cdap.cdap.app.runtime.ProgramStateWriter;
-import io.cdap.cdap.common.ServiceException;
 import io.cdap.cdap.common.app.RunIds;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
@@ -37,8 +36,12 @@ import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
+import io.cdap.cdap.common.guice.NoOpAuditLogModule;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
+import io.cdap.cdap.common.internal.remote.DefaultInternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.twill.NoopTwillRunnerService;
 import io.cdap.cdap.gateway.handlers.meta.RemotePrivilegesHandler;
@@ -67,12 +70,15 @@ import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AccessControllerInstantiator;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
+import io.cdap.cdap.security.authorization.AuthorizationUtil;
 import io.cdap.cdap.security.authorization.RemoteAccessEnforcer;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.impersonation.DefaultImpersonator;
 import io.cdap.cdap.security.spi.authorization.AccessControllerSpi;
 import io.cdap.cdap.security.spi.authorization.NoOpAccessController;
 import io.cdap.cdap.security.spi.authorization.PermissionManager;
+import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.cdap.spi.data.transaction.TransactionRunner;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HttpResponder;
@@ -139,7 +145,9 @@ public class RuntimeTokenIssuanceTest {
     securityInjector = Guice.createInjector(
         new ConfigModule(cConf, new Configuration(), SConfiguration.create()),
         new IOModule(),
+        new NoOpAuditLogModule(),
         new CoreSecurityRuntimeModule().getInMemoryModules(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new AuthenticationContextModules().getMasterModule(),
         new UserCredentialAeadEncryptionModule(),
         new AuthorizationEnforcementModule().getMasterModule(),
@@ -177,7 +185,7 @@ public class RuntimeTokenIssuanceTest {
   }
 
   @Test
-  public void testGenerateAndSaveRuntimeTokenScopedLegacyAndSshFallback() throws Exception {
+  public void testGenerateAndSaveRuntimeTokenAlwaysIssuesRunBoundRuntimeToken() throws Exception {
     String scopesJson = new RuntimeScopes(
         Collections.singleton("conn1"), Collections.emptySet(),
         Collections.singleton("sec1"), false).toJson();
@@ -203,23 +211,23 @@ public class RuntimeTokenIssuanceTest {
         - runtimeIdentity.getIssueTimestamp();
     Assert.assertEquals(TimeUnit.DAYS.toMillis(365), ttlMillis);
 
-    // No scopes (issuance disabled) -> legacy INTERNAL token
+    // Even when scopes are absent or SSH is requested, always issue a run-bound RUNTIME token
+    // (never fall back to legacy (INTERNAL, "runtime")).
     ProgramOptions noScopesOptions = new SimpleProgramOptions(
         RUN_ID.getParent(),
         new BasicArguments(Collections.singletonMap(
             SystemArguments.PROFILE_PROVISIONER, "gcp-dataproc")),
         new BasicArguments());
-    Location legacyKeysDir = locationFactory.create("legacy-keys");
-    legacyKeysDir.mkdirs();
-    AccessToken legacyToken = decodeToken(runnerService.generateAndSaveRuntimeToken(
-        cConf, RUN_ID, noScopesOptions, legacyKeysDir));
-    tokenManager.validateSecret(legacyToken);
-    Assert.assertEquals(UserIdentity.IdentifierType.INTERNAL,
-        legacyToken.getIdentifier().getIdentifierType());
-    Assert.assertEquals(Constants.Security.Authentication.RUNTIME_IDENTITY,
-        legacyToken.getIdentifier().getUsername());
+    Location unscopedKeysDir = locationFactory.create("unscoped-keys");
+    unscopedKeysDir.mkdirs();
+    AccessToken unscopedToken = decodeToken(runnerService.generateAndSaveRuntimeToken(
+        cConf, RUN_ID, noScopesOptions, unscopedKeysDir));
+    tokenManager.validateSecret(unscopedToken);
+    Assert.assertEquals(UserIdentity.IdentifierType.RUNTIME,
+        unscopedToken.getIdentifier().getIdentifierType());
+    Assert.assertEquals(RUN_ID,
+        GSON.fromJson(unscopedToken.getIdentifier().getUsername(), ProgramRunId.class));
 
-    // Explicit SSH in user args or operator config -> legacy INTERNAL token
     ProgramOptions userArgSshWithScopes = new SimpleProgramOptions(
         RUN_ID.getParent(),
         new BasicArguments(ImmutableMap.of(
@@ -232,29 +240,10 @@ public class RuntimeTokenIssuanceTest {
     AccessToken userArgSshToken = decodeToken(runnerService.generateAndSaveRuntimeToken(
         cConf, RUN_ID, userArgSshWithScopes, userArgSshKeysDir));
     tokenManager.validateSecret(userArgSshToken);
-    Assert.assertEquals(UserIdentity.IdentifierType.INTERNAL,
+    Assert.assertEquals(UserIdentity.IdentifierType.RUNTIME,
         userArgSshToken.getIdentifier().getIdentifierType());
-    Assert.assertEquals(Constants.Security.Authentication.RUNTIME_IDENTITY,
-        userArgSshToken.getIdentifier().getUsername());
-
-    CConfiguration sshOperatorConf = CConfiguration.copy(cConf);
-    sshOperatorConf.set(Constants.RuntimeMonitor.MONITOR_TYPE_PREFIX + "gcp-dataproc",
-        RuntimeMonitorType.SSH.name());
-    ProgramOptions defaultUserArgsWithScopes = new SimpleProgramOptions(
-        RUN_ID.getParent(),
-        new BasicArguments(ImmutableMap.of(
-            SystemArguments.PROFILE_PROVISIONER, "gcp-dataproc",
-            ProgramOptionConstants.RUNTIME_SCOPES, scopesJson)),
-        new BasicArguments());
-    Location sshKeysDir = locationFactory.create("ssh-keys");
-    sshKeysDir.mkdirs();
-    AccessToken sshToken = decodeToken(runnerService.generateAndSaveRuntimeToken(
-        sshOperatorConf, RUN_ID, defaultUserArgsWithScopes, sshKeysDir));
-    tokenManager.validateSecret(sshToken);
-    Assert.assertEquals(UserIdentity.IdentifierType.INTERNAL,
-        sshToken.getIdentifier().getIdentifierType());
-    Assert.assertEquals(Constants.Security.Authentication.RUNTIME_IDENTITY,
-        sshToken.getIdentifier().getUsername());
+    Assert.assertEquals(RUN_ID,
+        GSON.fromJson(userArgSshToken.getIdentifier().getUsername(), ProgramRunId.class));
 
     // Recovery ProgramOptions resolves scoped user args when operator config omits monitor type
     RunRecordDetail recoveryRecord = RunRecordDetail.builder()
@@ -290,45 +279,26 @@ public class RuntimeTokenIssuanceTest {
             SystemArguments.PROFILE_PROVISIONER, "gcp-dataproc",
             ProgramOptionConstants.RUNTIME_SCOPES, scopesJson)),
         new BasicArguments());
-    ProgramOptions userArgSshScoped = new SimpleProgramOptions(
-        RUN_ID.getParent(),
-        new BasicArguments(ImmutableMap.of(
-            SystemArguments.PROFILE_PROVISIONER, "gcp-dataproc",
-            ProgramOptionConstants.RUNTIME_SCOPES, scopesJson)),
-        new BasicArguments(Collections.singletonMap(
-            SystemArguments.RUNTIME_MONITOR_TYPE, RuntimeMonitorType.SSH.name())));
 
-    // Isolated + usesRuntimeToken -> security.authorization.enabled=false
+    // Isolated + internal auth enabled -> security.authorization.enabled=false (enforced
+    // server-side via run-bound RUNTIME token).
     CConfiguration shippedForRuntimeToken = isolatedRunner.buildContainerConf(cConf, urlScoped);
     Assert.assertFalse(shippedForRuntimeToken.getBoolean(Constants.Security.Authorization.ENABLED));
 
-    // Explicit SSH in user args or operator config -> authorization left enabled
-    CConfiguration shippedForUserArgSsh =
-        isolatedRunner.buildContainerConf(cConf, userArgSshScoped);
-    Assert.assertTrue(shippedForUserArgSsh.getBoolean(Constants.Security.Authorization.ENABLED));
-
-    CConfiguration sshOperatorConf = CConfiguration.copy(cConf);
-    sshOperatorConf.set(Constants.RuntimeMonitor.MONITOR_TYPE_PREFIX + "gcp-dataproc",
-        RuntimeMonitorType.SSH.name());
-    CConfiguration shippedForOperatorSsh =
-        isolatedRunner.buildContainerConf(sshOperatorConf, urlScoped);
-    Assert.assertTrue(shippedForOperatorSsh.getBoolean(Constants.Security.Authorization.ENABLED));
-
-    // No scopes -> authorization left enabled
     ProgramOptions noScopes = new SimpleProgramOptions(
         RUN_ID.getParent(),
         new BasicArguments(Collections.singletonMap(
             SystemArguments.PROFILE_PROVISIONER, "gcp-dataproc")),
         new BasicArguments());
     CConfiguration shippedWithoutScopes = isolatedRunner.buildContainerConf(cConf, noScopes);
-    Assert.assertTrue(shippedWithoutScopes.getBoolean(Constants.Security.Authorization.ENABLED));
+    Assert.assertFalse(shippedWithoutScopes.getBoolean(Constants.Security.Authorization.ENABLED));
 
     // ON_PREMISE cluster mode -> authorization left enabled
     TestRunner onPremiseRunner = new TestRunner(cConf, baseDir, ClusterMode.ON_PREMISE);
     CConfiguration shippedOnPremise = onPremiseRunner.buildContainerConf(cConf, urlScoped);
     Assert.assertTrue(shippedOnPremise.getBoolean(Constants.Security.Authorization.ENABLED));
 
-    // Internal auth disabled -> authorization left enabled even with scopes and URL monitor type
+    // Internal auth disabled -> authorization left enabled even in ISOLATED mode
     CConfiguration noInternalAuthConf = CConfiguration.copy(cConf);
     noInternalAuthConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, false);
     CConfiguration shippedWithoutInternalAuth =
@@ -348,7 +318,10 @@ public class RuntimeTokenIssuanceTest {
     CountingPrivilegesHandler countingHandler =
         new CountingPrivilegesHandler(privilegesHandler, enforceCalls);
 
-    NettyHttpService httpService = NettyHttpService.builder("privileges-test")
+    CommonNettyHttpServiceFactory serviceFactory =
+        securityInjector.getInstance(CommonNettyHttpServiceFactory.class);
+    NettyHttpService httpService = serviceFactory
+        .builder("privileges-test", ChannelAuthenticationMode.STRICT)
         .setHttpHandlers(countingHandler)
         .build();
     httpService.start();
@@ -370,11 +343,25 @@ public class RuntimeTokenIssuanceTest {
               SystemArguments.PROFILE_PROVISIONER, "gcp-dataproc")),
           new BasicArguments());
 
-      // Mint both a legacy INTERNAL token (positive control) and a RUNTIME token
-      Location legacyKeysDir = locationFactory.create("enforce-legacy-keys");
-      legacyKeysDir.mkdirs();
-      String legacyEncodedToken = readTokenString(runnerService.generateAndSaveRuntimeToken(
-          cConf, RUN_ID, noScopesOptions, legacyKeysDir));
+      // Mint a genuine SYSTEM master INTERNAL token (positive control), a legacy "runtime"
+      // INTERNAL token (must be rejected), and a run-bound RUNTIME token.
+      String masterUser = AuthorizationUtil.getEffectiveMasterUser(cConf);
+      long now = System.currentTimeMillis();
+      AccessToken masterAccessToken = tokenManager.signIdentifier(new UserIdentity(
+          masterUser, UserIdentity.IdentifierType.INTERNAL, Collections.emptyList(),
+          now, now + TimeUnit.MINUTES.toMillis(5)));
+      String masterEncodedToken = Base64.getEncoder().encodeToString(
+          accessTokenCodec.encode(masterAccessToken));
+      Principal systemPrincipal = new Principal(
+          masterUser, Principal.PrincipalType.USER,
+          new Credential(masterEncodedToken, Credential.CredentialType.INTERNAL));
+
+      AccessToken legacyAccessToken = tokenManager.signIdentifier(new UserIdentity(
+          Constants.Security.Authentication.RUNTIME_IDENTITY,
+          UserIdentity.IdentifierType.INTERNAL, Collections.emptyList(),
+          now, now + TimeUnit.MINUTES.toMillis(5)));
+      String legacyEncodedToken = Base64.getEncoder().encodeToString(
+          accessTokenCodec.encode(legacyAccessToken));
       Principal legacyPrincipal = new Principal(
           Constants.Security.Authentication.RUNTIME_IDENTITY, Principal.PrincipalType.USER,
           new Credential(legacyEncodedToken, Credential.CredentialType.INTERNAL));
@@ -388,24 +375,33 @@ public class RuntimeTokenIssuanceTest {
           new Credential(runtimeEncodedToken, Credential.CredentialType.INTERNAL));
       DatasetId datasetId = new NamespaceId("ns1").dataset("ds1");
 
-      RemoteClientFactory clientFactory = new RemoteClientFactory(discoveryService, setter -> { });
+      RemoteClientFactory clientFactory = new RemoteClientFactory(
+          discoveryService, new DefaultInternalAuthenticator(() -> systemPrincipal));
 
-      // Positive control: legacy INTERNAL token succeeds against RemotePrivilegesHandler
+      // Positive control: genuine SYSTEM master INTERNAL token succeeds against RemotePrivilegesHandler
       RemoteAccessEnforcer enabledEnforcer = new RemoteAccessEnforcer(cConf, clientFactory);
-      enabledEnforcer.enforce(datasetId, legacyPrincipal, StandardPermission.GET);
+      enabledEnforcer.enforce(datasetId, systemPrincipal, StandardPermission.GET);
       Assert.assertEquals(1, enforceCalls.get());
 
+      // Legacy "runtime" INTERNAL token cannot act as SYSTEM and is rejected with 403.
+      try {
+        enabledEnforcer.enforce(datasetId, legacyPrincipal, StandardPermission.GET);
+        Assert.fail("Expected enforce with legacy 'runtime' INTERNAL token to fail");
+      } catch (UnauthorizedException expected) {
+        // expected
+      }
+      Assert.assertEquals(2, enforceCalls.get());
+
       // With authorization enabled in container config, RemoteAccessEnforcer sends the RUNTIME
-      // token inside the enforce request body and master's InternalAccessEnforcer rejects it
-      // because the token type is RUNTIME rather than INTERNAL (HTTP 500 -> ServiceException).
+      // token inside the enforce request body and master's VerifiedPrincipalResolver rejects it
+      // (HTTP 403 -> UnauthorizedException).
       try {
         enabledEnforcer.enforce(datasetId, runtimePrincipal, StandardPermission.GET);
         Assert.fail("Expected enforce with RUNTIME token credential in body to fail");
-      } catch (ServiceException expected) {
-        Assert.assertTrue(expected.getMessage().contains("Invalid internal access token type"));
-        Assert.assertTrue(expected.getMessage().contains("RUNTIME"));
+      } catch (UnauthorizedException expected) {
+        // expected
       }
-      Assert.assertEquals(2, enforceCalls.get());
+      Assert.assertEquals(3, enforceCalls.get());
 
       // With the container config shipped by DistributedProgramRunner (authorization disabled),
       // RemoteAccessEnforcer makes zero HTTP calls and succeeds for enforce, enforceOnParent,

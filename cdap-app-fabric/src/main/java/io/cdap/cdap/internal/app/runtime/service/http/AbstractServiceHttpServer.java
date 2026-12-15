@@ -155,12 +155,13 @@ public abstract class AbstractServiceHttpServer<T> extends AbstractIdleService {
   }
 
   /**
-   * Create a netty http service builder. Child classes can customize this
-   * as needed.
+   * Creates a {@link NettyHttpService.Builder} via {@code CommonNettyHttpServiceFactory} with an
+   * explicit {@code ChannelAuthenticationMode}.
+   *
+   * @param serviceName name of the HTTP service
+   * @return configured service builder
    */
-  protected NettyHttpService.Builder createHttpServiceBuilder(String serviceName) {
-    return NettyHttpService.builder(serviceName);
-  }
+  protected abstract NettyHttpService.Builder createHttpServiceBuilder(String serviceName);
 
   /**
    * Starts the {@link NettyHttpService} and announces this runnable as well.

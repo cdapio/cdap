@@ -49,16 +49,25 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.Constants.Security.Encryption;
 import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.encryption.AeadCipher;
+import io.cdap.cdap.common.encryption.CredentialCipherService;
+import io.cdap.cdap.common.encryption.WorkerWrapContext;
+import io.cdap.cdap.common.encryption.WrappedWorkerCredential;
 import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.LocalLocationModule;
 import io.cdap.cdap.common.guice.RemoteAuthenticatorModules;
 import io.cdap.cdap.common.guice.preview.PreviewDiscoveryRuntimeModule;
+import io.cdap.cdap.common.http.DefaultCallerIdentityAccessor;
 import io.cdap.cdap.common.logging.LoggingContextAccessor;
 import io.cdap.cdap.common.logging.ServiceLoggingContext;
 import io.cdap.cdap.common.namespace.NamespaceAdmin;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
+import io.cdap.cdap.common.security.auth.CallerIdentityAccessor;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.TaskDelegationTokenIssuer;
+import io.cdap.cdap.common.security.auth.VerifiedCaller;
+import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.utils.Networks;
 import io.cdap.cdap.data.runtime.DataSetServiceModules;
@@ -103,10 +112,12 @@ import io.cdap.cdap.security.authorization.AccessControllerInstantiator;
 import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
 import io.cdap.cdap.security.authorization.DefaultContextAccessEnforcer;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.impersonation.DefaultOwnerAdmin;
 import io.cdap.cdap.security.impersonation.DefaultUGIProvider;
 import io.cdap.cdap.security.impersonation.OwnerAdmin;
 import io.cdap.cdap.security.impersonation.OwnerStore;
+import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.cdap.security.impersonation.UGIProvider;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
@@ -120,6 +131,7 @@ import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.tephra.TransactionSystemClient;
@@ -133,6 +145,12 @@ import org.slf4j.LoggerFactory;
 public class DefaultPreviewManager extends AbstractIdleService implements PreviewManager {
 
   private static final Logger LOG = LoggerFactory.getLogger(DefaultPreviewManager.class);
+  private static final String PREVIEW_MAX_TIMEOUT_MINUTES_KEY = "preview.max.timeout.minutes";
+  private static final long DEFAULT_PREVIEW_EXECUTION_BUDGET_MS = TimeUnit.MINUTES.toMillis(30);
+  private static final long DEFAULT_MAX_PREVIEW_TIMEOUT_MINUTES = 60L;
+  private static final long HARD_MAX_PREVIEW_TIMEOUT_MINUTES = TimeUnit.HOURS.toMinutes(24);
+  private static final long HARD_MAX_QUEUE_TIMEOUT_SECONDS = TimeUnit.HOURS.toSeconds(24);
+  private static final long PREVIEW_CREDENTIAL_BUFFER_MS = TimeUnit.MINUTES.toMillis(5);
 
   private final AccessControllerInstantiator accessControllerInstantiator;
   private final AccessEnforcer accessEnforcer;
@@ -150,7 +168,11 @@ public class DefaultPreviewManager extends AbstractIdleService implements Previe
   private final MessagingService messagingService;
   private final PreviewDataCleanupService previewDataCleanupService;
   private final MetricsCollectionService metricsCollectionService;
-  private final AeadCipher userEncryptionAeadCipher;
+  private final CredentialCipherService credentialCipherService;
+  @Nullable
+  private volatile TaskDelegationTokenIssuer delegationTokenIssuer;
+  private volatile CallerIdentityAccessor callerIdentityAccessor =
+      new DefaultCallerIdentityAccessor();
   private Injector previewInjector;
   private PreviewDataSubscriberService dataSubscriberService;
   private PreviewTMSLogSubscriber logSubscriberService;
@@ -171,7 +193,7 @@ public class DefaultPreviewManager extends AbstractIdleService implements Previe
       PreviewRunStopper previewRunStopper, MessagingService messagingService,
       PreviewDataCleanupService previewDataCleanupService,
       MetricsCollectionService metricsCollectionService,
-      @Named(UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION) AeadCipher userEncryptionAeadCipher) {
+      CredentialCipherService credentialCipherService) {
     this.authenticationContext = authenticationContext;
     this.previewCConf = previewCConf;
     this.previewHConf = previewHConf;
@@ -188,7 +210,17 @@ public class DefaultPreviewManager extends AbstractIdleService implements Previe
     this.messagingService = messagingService;
     this.previewDataCleanupService = previewDataCleanupService;
     this.metricsCollectionService = metricsCollectionService;
-    this.userEncryptionAeadCipher = userEncryptionAeadCipher;
+    this.credentialCipherService = credentialCipherService;
+  }
+
+  /**
+   * Optionally injects {@link TaskDelegationTokenIssuer} so
+   * control-plane initiated previews never leak raw {@code SYSTEM} tokens into preview runners.
+   */
+  @Inject(optional = true)
+  void setDelegationTokenIssuer(
+      @Nullable TaskDelegationTokenIssuer delegationTokenIssuer) {
+    this.delegationTokenIssuer = delegationTokenIssuer;
   }
 
   @Override
@@ -230,7 +262,8 @@ public class DefaultPreviewManager extends AbstractIdleService implements Previe
     if (appRequest.getPreview() != null) {
       SystemArguments.validateJvmOpts(previewCConf, appRequest.getPreview().getRuntimeArgs());
     }
-    Principal principal = encryptCredential();
+    Principal principal = preparePrincipalForPreviewRunner(
+        namespace.getNamespace(), previewApp.getApplication(), appRequest.getPreview());
     PreviewRequest previewRequest = new PreviewRequest(programId, appRequest, principal);
 
     if (state() != State.RUNNING) {
@@ -330,6 +363,7 @@ public class DefaultPreviewManager extends AbstractIdleService implements Previe
         new PreviewDataModules().getDataSetsModule(datasetFramework),
         new AuditLogWriterModule(previewCConf).getInMemoryModules(),
         new UserCredentialAeadEncryptionModule(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.PREVIEW_RUNNER),
         new AuthenticationContextModules().getMasterModule(),
         new LocalLocationModule(),
         new PreviewDiscoveryRuntimeModule(discoveryServiceClient),
@@ -445,19 +479,120 @@ public class DefaultPreviewManager extends AbstractIdleService implements Previe
     return preview.program(programType, programName);
   }
 
-  private Principal encryptCredential() {
+  /**
+   * Returns the caller {@link Principal} to attach to a queued {@link PreviewRequest}.
+   *
+   * <p>In-process preview runners execute inside the same trusted JVM using direct in-process
+   * {@link AccessEnforcer} and {@code SecureStore} calls (and {@code PreviewHttpHandlerInternal} is
+   * not exposed), so the caller's verified principal is preserved directly. Subclasses dispatching
+   * to out-of-process untrusted runner pods override this to wrap credentials via
+   * {@link #wrapCredentialForPreviewRunner(String, String, PreviewConfig)}.
+   *
+   * @param namespace target preview namespace
+   * @param previewRunId unique preview run identifier
+   * @param previewConfig preview execution configuration (for computing credential TTL)
+   * @return principal to store on the queued preview request
+   */
+  protected Principal preparePrincipalForPreviewRunner(String namespace, String previewRunId,
+      @Nullable PreviewConfig previewConfig) throws Exception {
+    return authenticationContext.getPrincipal();
+  }
+
+  /**
+   * Optionally injects {@link CallerIdentityAccessor} for verifying HTTP request-thread caller
+   * trust tiers before minting {@code TASK_DELEGATION} preview credentials.
+   *
+   * @param callerIdentityAccessor request-thread caller identity accessor
+   */
+  @Inject(optional = true)
+  void setCallerIdentityAccessor(@Nullable CallerIdentityAccessor callerIdentityAccessor) {
+    if (callerIdentityAccessor != null) {
+      this.callerIdentityAccessor = callerIdentityAccessor;
+    }
+  }
+
+  /**
+   * Wraps the caller's credential in a time-bounded, namespace-bound {@code w1:PR:} worker
+   * envelope for {@code PreviewRunner}. Never forwards an unwrapped {@code SYSTEM}
+   * {@code INTERNAL} credential to an untrusted preview runner.
+   *
+   * @param namespace target preview namespace
+   * @param previewRunId unique preview run identifier
+   * @param previewConfig preview configuration supplying optional execution timeout
+   * @return principal carrying a {@code w1:PR:} worker-wrapped credential
+   */
+  protected final Principal wrapCredentialForPreviewRunner(String namespace, String previewRunId,
+      @Nullable PreviewConfig previewConfig) throws Exception {
+    boolean securityOrInternalAuthEnabled = previewCConf.getBoolean(Constants.Security.ENABLED)
+        || SecurityUtil.isInternalAuthEnabled(previewCConf);
     Principal originalPrincipal = authenticationContext.getPrincipal();
     if (originalPrincipal == null || originalPrincipal.getFullCredential() == null) {
+      if (securityOrInternalAuthEnabled) {
+        throw new IllegalStateException(
+            "Authenticated caller credential is required to launch preview");
+      }
+      return originalPrincipal;
+    }
+    if (!credentialCipherService.isEncryptionEnabled()) {
+      if (securityOrInternalAuthEnabled) {
+        throw new IllegalStateException(
+            "Credential AEAD encryption is required before dispatching credentials to "
+                + "PreviewRunner");
+      }
       return originalPrincipal;
     }
 
     Credential credential = originalPrincipal.getFullCredential();
-    String encryptedValue = userEncryptionAeadCipher.encryptToBase64(credential.getValue(),
-        Encryption.PREVIEW_RUNNER_ENCRYPTION_ASSOCIATED_DATA.getBytes());
-    Credential encryptedCredential = new Credential(encryptedValue, credential.getType());
+    long queueTimeoutSeconds = Math.min(HARD_MAX_QUEUE_TIMEOUT_SECONDS, Math.max(0L,
+        previewCConf.getLong(Constants.Preview.WAITING_QUEUE_TIMEOUT_SECONDS,
+            DefaultPreviewRequestQueue.DEFAULT_WAITING_QUEUE_TIMEOUT_SECONDS)));
+    long queueTimeoutMs = TimeUnit.SECONDS.toMillis(queueTimeoutSeconds);
+    long configuredMaxMinutes = previewCConf.getLong(
+        PREVIEW_MAX_TIMEOUT_MINUTES_KEY, DEFAULT_MAX_PREVIEW_TIMEOUT_MINUTES);
+    long maxTimeoutMinutes = Math.min(HARD_MAX_PREVIEW_TIMEOUT_MINUTES,
+        Math.max(1L, configuredMaxMinutes));
+    long executionBudgetMs;
+    if (previewConfig != null && previewConfig.getTimeout() != null
+        && previewConfig.getTimeout() > 0) {
+      long clampedTimeoutMinutes = Math.min(previewConfig.getTimeout(), maxTimeoutMinutes);
+      executionBudgetMs = TimeUnit.MINUTES.toMillis(clampedTimeoutMinutes);
+    } else {
+      executionBudgetMs = Math.min(DEFAULT_PREVIEW_EXECUTION_BUDGET_MS,
+          TimeUnit.MINUTES.toMillis(maxTimeoutMinutes));
+    }
+    long ttlMs = Math.min(TimeUnit.HOURS.toMillis(24),
+        queueTimeoutMs + executionBudgetMs + PREVIEW_CREDENTIAL_BUFFER_MS);
+    long now = System.currentTimeMillis();
+    long expiryEpochMs = now > Long.MAX_VALUE - ttlMs ? Long.MAX_VALUE : now + ttlMs;
+    WorkerWrapContext wrapCtx = new WorkerWrapContext(namespace, previewRunId, expiryEpochMs);
 
+    if (credential.getType() == Credential.CredentialType.INTERNAL) {
+      if (callerIdentityAccessor.isRequestThread()) {
+        VerifiedCaller activeCaller = callerIdentityAccessor.getVerifiedCaller().orElse(null);
+        if (activeCaller == null || activeCaller.getTrustTier() != CallerTrustTier.SYSTEM) {
+          throw new IllegalStateException(
+              "Only verified SYSTEM callers may delegate INTERNAL credentials to PreviewRunner");
+        }
+      }
+      TaskDelegationTokenIssuer issuer = this.delegationTokenIssuer;
+      if (issuer == null) {
+        throw new IllegalStateException(
+            "Cannot delegate INTERNAL credential to untrusted PreviewRunner without "
+                + "TaskDelegationTokenIssuer");
+      }
+      String delegationUser = Constants.Security.Authentication.TASK_DELEGATION_IDENTITY;
+      Credential delegatedCred = issuer.mintTaskDelegationToken(
+          previewRunId, namespace, originalPrincipal.getName(), null, ttlMs);
+      WrappedWorkerCredential wrapped = credentialCipherService.wrapForWorker(
+          WorkerScope.PREVIEW_RUNNER, delegationUser, delegatedCred, wrapCtx);
+      return new Principal(delegationUser, Principal.PrincipalType.USER,
+          wrapped.toWireCredential());
+    }
+
+    WrappedWorkerCredential wrapped = credentialCipherService.wrapForWorker(
+        WorkerScope.PREVIEW_RUNNER, originalPrincipal.getName(), credential, wrapCtx);
     return new Principal(originalPrincipal.getName(), originalPrincipal.getType(),
-        originalPrincipal.getKerberosPrincipal(), encryptedCredential);
+        originalPrincipal.getKerberosPrincipal(), wrapped.toWireCredential());
   }
 
   private void stopQuietly(Service service) {

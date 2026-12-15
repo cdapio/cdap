@@ -26,6 +26,7 @@ import io.cdap.cdap.common.discovery.ResolvingDiscoverable;
 import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.http.ChannelPipelineModifier;
 import io.cdap.http.NettyHttpService;
 import io.netty.channel.ChannelPipeline;
@@ -55,7 +56,7 @@ public class InternalRouterService extends AbstractIdleService {
       InternalServiceRoutingHandler handler,
       CommonNettyHttpServiceFactory commonNettyHttpServiceFactory) {
     NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(
-            Service.INTERNAL_ROUTER)
+            Service.INTERNAL_ROUTER, ChannelAuthenticationMode.PROXY_PASSTHROUGH)
         .setHttpHandlers(Collections.singleton(handler))
         .setChannelPipelineModifier(new ChannelPipelineModifier() {
           @Override

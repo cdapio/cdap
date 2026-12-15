@@ -171,9 +171,9 @@ public abstract class AbstractLogPublisher<MESSAGE> extends AbstractRetryableSch
    * @throws InterruptedException if the thread is interrupted
    */
   private void publishMessages(List<MESSAGE> buffer, boolean blockForMessage) throws Exception {
-    int maxBufferSize = queueSize;
+    int maxBufferSize = Math.max(0, queueSize - buffer.size());
 
-    if (blockForMessage) {
+    if (blockForMessage && maxBufferSize > 0) {
       publishThread = Thread.currentThread();
       try {
         if (isRunning()) {

@@ -26,6 +26,7 @@ import io.cdap.cdap.api.app.ApplicationSpecification;
 import io.cdap.cdap.api.dataset.DatasetManagementException;
 import io.cdap.cdap.api.dataset.InstanceNotFoundException;
 import io.cdap.cdap.api.schedule.Trigger;
+import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.api.workflow.NodeValue;
 import io.cdap.cdap.api.workflow.Value;
 import io.cdap.cdap.api.workflow.WorkflowSpecification;
@@ -33,6 +34,7 @@ import io.cdap.cdap.api.workflow.WorkflowToken;
 import io.cdap.cdap.app.runtime.ProgramController;
 import io.cdap.cdap.app.runtime.ProgramRuntimeService;
 import io.cdap.cdap.app.store.Store;
+import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.ConflictException;
 import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.ProgramNotFoundException;
@@ -61,7 +63,10 @@ import io.cdap.cdap.proto.id.ProgramId;
 import io.cdap.cdap.proto.id.ProgramReference;
 import io.cdap.cdap.proto.id.ProgramRunId;
 import io.cdap.cdap.proto.id.WorkflowId;
-import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
+import io.cdap.cdap.proto.security.ApplicationPermission;
+import io.cdap.cdap.proto.security.Permission;
+import io.cdap.cdap.proto.security.StandardPermission;
+import io.cdap.cdap.security.spi.authorization.ContextAccessEnforcer;
 import io.cdap.http.HttpResponder;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
@@ -70,7 +75,9 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import javax.ws.rs.DELETE;
 import javax.ws.rs.DefaultValue;
@@ -104,13 +111,24 @@ public class WorkflowHttpHandler extends AbstractAppFabricHttpHandler {
   private final DatasetFramework datasetFramework;
   private final Store store;
   private final ProgramRuntimeService runtimeService;
+  private final ContextAccessEnforcer contextAccessEnforcer;
 
+  /**
+   * Constructs a {@link WorkflowHttpHandler}.
+   *
+   * @param store metadata and run store
+   * @param runtimeService program runtime service
+   * @param datasetFramework dataset framework managing workflow-local datasets
+   * @param contextAccessEnforcer RBAC enforcer authorizing workflow control and inspection calls
+   */
   @Inject
   WorkflowHttpHandler(Store store, ProgramRuntimeService runtimeService,
-      DatasetFramework datasetFramework) {
+      DatasetFramework datasetFramework, ContextAccessEnforcer contextAccessEnforcer) {
     this.datasetFramework = datasetFramework;
     this.store = store;
     this.runtimeService = runtimeService;
+    this.contextAccessEnforcer = Objects.requireNonNull(contextAccessEnforcer,
+        "contextAccessEnforcer");
   }
 
   @POST
@@ -119,6 +137,7 @@ public class WorkflowHttpHandler extends AbstractAppFabricHttpHandler {
       @PathParam("namespace-id") String namespaceId, @PathParam("app-id") String appId,
       @PathParam("workflow-name") String workflowName,
       @PathParam("run-id") String runId) throws Exception {
+    enforceWorkflowAccess(namespaceId, appId, workflowName, ApplicationPermission.EXECUTE);
     ProgramController controller = getProgramController(namespaceId, appId, workflowName, runId);
     if (controller.getState() == ProgramController.State.SUSPENDED) {
       throw new ConflictException("Program run already suspended");
@@ -133,6 +152,7 @@ public class WorkflowHttpHandler extends AbstractAppFabricHttpHandler {
       @PathParam("namespace-id") String namespaceId, @PathParam("app-id") String appId,
       @PathParam("workflow-name") String workflowName,
       @PathParam("run-id") String runId) throws Exception {
+    enforceWorkflowAccess(namespaceId, appId, workflowName, ApplicationPermission.EXECUTE);
     ProgramController controller = getProgramController(namespaceId, appId, workflowName, runId);
     if (controller.getState() == ProgramController.State.ALIVE) {
       throw new ConflictException("Program is already running");
@@ -167,9 +187,11 @@ public class WorkflowHttpHandler extends AbstractAppFabricHttpHandler {
       @PathParam("workflow-id") String workflowId,
       @PathParam("run-id") String runId,
       @QueryParam("scope") @DefaultValue("user") String scope,
-      @QueryParam("key") @DefaultValue("") String key) throws NotFoundException {
+      @QueryParam("key") @DefaultValue("") String key)
+      throws BadRequestException, NotFoundException {
+    enforceWorkflowAccess(namespaceId, appId, workflowId, StandardPermission.GET);
+    WorkflowToken.Scope tokenScope = parseWorkflowTokenScope(scope);
     WorkflowToken workflowToken = getWorkflowToken(namespaceId, appId, workflowId, runId);
-    WorkflowToken.Scope tokenScope = WorkflowToken.Scope.valueOf(scope.toUpperCase());
     WorkflowTokenDetail workflowTokenDetail = WorkflowTokenDetail.of(
         workflowToken.getAll(tokenScope));
     Type workflowTokenDetailType = new TypeToken<WorkflowTokenDetail>() {
@@ -197,9 +219,11 @@ public class WorkflowHttpHandler extends AbstractAppFabricHttpHandler {
       @PathParam("run-id") String runId,
       @PathParam("node-id") String nodeId,
       @QueryParam("scope") @DefaultValue("user") String scope,
-      @QueryParam("key") @DefaultValue("") String key) throws NotFoundException {
+      @QueryParam("key") @DefaultValue("") String key)
+      throws BadRequestException, NotFoundException {
+    enforceWorkflowAccess(namespaceId, appId, workflowId, StandardPermission.GET);
+    WorkflowToken.Scope tokenScope = parseWorkflowTokenScope(scope);
     WorkflowToken workflowToken = getWorkflowToken(namespaceId, appId, workflowId, runId);
-    WorkflowToken.Scope tokenScope = WorkflowToken.Scope.valueOf(scope.toUpperCase());
     Map<String, Value> workflowTokenFromNode = workflowToken.getAllFromNode(nodeId, tokenScope);
     WorkflowTokenNodeDetail tokenAtNode = WorkflowTokenNodeDetail.of(workflowTokenFromNode);
     Type workflowTokenNodeDetailType = new TypeToken<WorkflowTokenNodeDetail>() {
@@ -235,8 +259,8 @@ public class WorkflowHttpHandler extends AbstractAppFabricHttpHandler {
       @PathParam("namespace-id") String namespaceId,
       @PathParam("app-id") String applicationId,
       @PathParam("workflow-id") String workflowId,
-      @PathParam("run-id") String runId)
-      throws NotFoundException {
+      @PathParam("run-id") String runId) throws BadRequestException, NotFoundException {
+    enforceWorkflowAccess(namespaceId, applicationId, workflowId, StandardPermission.GET);
     NamespaceId namespace = Ids.namespace(namespaceId);
     ApplicationSpecification appSpec = getAppSpecForValidRun(namespace, applicationId, workflowId,
         runId);
@@ -267,7 +291,8 @@ public class WorkflowHttpHandler extends AbstractAppFabricHttpHandler {
       @PathParam("app-id") String applicationId,
       @PathParam("workflow-id") String workflowId,
       @PathParam("run-id") String runId)
-      throws NotFoundException, DatasetManagementException, UnauthorizedException {
+      throws BadRequestException, NotFoundException, DatasetManagementException {
+    enforceWorkflowAccess(namespaceId, applicationId, workflowId, StandardPermission.GET);
     WorkflowSpecification workflowSpec = getWorkflowSpecForValidRun(namespaceId, applicationId,
         workflowId, runId);
     Map<String, DatasetSpecificationSummary> localDatasetSummaries = new HashMap<>();
@@ -292,7 +317,9 @@ public class WorkflowHttpHandler extends AbstractAppFabricHttpHandler {
       @PathParam("namespace-id") String namespaceId,
       @PathParam("app-id") String applicationId,
       @PathParam("workflow-id") String workflowId,
-      @PathParam("run-id") String runId) throws NotFoundException {
+      @PathParam("run-id") String runId)
+      throws BadRequestException, NotFoundException, AccessException {
+    enforceWorkflowAccess(namespaceId, applicationId, workflowId, ApplicationPermission.EXECUTE);
     WorkflowSpecification workflowSpec = getWorkflowSpecForValidRun(namespaceId, applicationId,
         workflowId, runId);
     Set<String> errorOnDelete = new HashSet<>();
@@ -304,10 +331,12 @@ public class WorkflowHttpHandler extends AbstractAppFabricHttpHandler {
         datasetFramework.deleteInstance(new DatasetId(namespaceId, mappedDatasetName));
       } catch (InstanceNotFoundException e) {
         // Dataset instance is already deleted. so its no-op.
-      } catch (Throwable t) {
+      } catch (AccessException e) {
+        throw e;
+      } catch (Exception e) {
         errorOnDelete.add(mappedDatasetName);
         LOG.error("Failed to delete the Workflow local dataset {}. Reason - {}", mappedDatasetName,
-            t.getMessage());
+            e.getMessage());
       }
     }
 
@@ -376,5 +405,32 @@ public class WorkflowHttpHandler extends AbstractAppFabricHttpHandler {
       throw new NotFoundException(appId);
     }
     return appSpec;
+  }
+
+  /**
+   * Parses the workflow token {@code scope} query parameter into a {@link WorkflowToken.Scope},
+   * translating invalid values into {@link BadRequestException}.
+   */
+  private WorkflowToken.Scope parseWorkflowTokenScope(String scope) throws BadRequestException {
+    try {
+      return WorkflowToken.Scope.valueOf(scope.toUpperCase(Locale.ROOT));
+    } catch (IllegalArgumentException e) {
+      throw new BadRequestException("Invalid workflow token scope: " + scope, e);
+    }
+  }
+
+  /**
+   * Enforces {@code permission} on the target workflow {@link ProgramId} before querying metadata
+   * or run state so unauthorized callers cannot probe workflow or run existence.
+   */
+  private void enforceWorkflowAccess(String namespaceId, String appId, String workflowId,
+      Permission permission) throws BadRequestException {
+    ProgramId workflowProgramId;
+    try {
+      workflowProgramId = Ids.namespace(namespaceId).app(appId).workflow(workflowId);
+    } catch (IllegalArgumentException e) {
+      throw new BadRequestException("Invalid workflow identifier: " + e.getMessage(), e);
+    }
+    contextAccessEnforcer.enforce(workflowProgramId, permission);
   }
 }

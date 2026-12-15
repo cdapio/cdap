@@ -25,11 +25,13 @@ import io.cdap.cdap.app.runtime.ProgramOptions;
 import io.cdap.cdap.app.runtime.ProgramStateWriter;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.io.Locations;
 import io.cdap.cdap.common.lang.ClassLoaders;
 import io.cdap.cdap.common.logging.LoggingContext;
 import io.cdap.cdap.common.logging.LoggingContextAccessor;
 import io.cdap.cdap.common.logging.LoggingContextAccessor.LoggingContextRestorer;
+import io.cdap.cdap.common.security.auth.TokenClaimsCodec;
 import io.cdap.cdap.common.service.Retries;
 import io.cdap.cdap.common.service.RetryStrategies;
 import io.cdap.cdap.common.service.RetryStrategy;
@@ -54,7 +56,6 @@ import io.cdap.cdap.proto.id.ProgramRunId;
 import io.cdap.cdap.runtime.spi.runtimejob.RuntimeJobManager;
 import io.cdap.cdap.runtime.spi.runtimejob.RuntimeJobStatus;
 import io.cdap.cdap.security.auth.AccessToken;
-import io.cdap.cdap.security.auth.AccessTokenCodec;
 import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
@@ -119,6 +120,7 @@ public class RemoteExecutionTwillRunnerService implements TwillRunnerService,
   private static final Logger LOG = LoggerFactory.getLogger(
       RemoteExecutionTwillRunnerService.class);
   private static final Gson GSON = new Gson();
+  private static final TokenClaimsCodec TOKEN_CLAIMS_CODEC = new TokenClaimsCodec();
   //We can have really long jobs, so the tokens would be long-lived
   private static final long DEFAULT_EXPIRATION = TimeUnit.DAYS.toMillis(365);
 
@@ -130,20 +132,24 @@ public class RemoteExecutionTwillRunnerService implements TwillRunnerService,
   private final TransactionRunner txRunner;
   private final Map<ProgramRunId, RemoteExecutionTwillController> controllers;
   private final Lock controllersLock;
-  private final AccessTokenCodec accessTokenCodec;
+  private final Codec<AccessToken> accessTokenCodec;
   private final TokenManager tokenManager;
 
   private LocationCache locationCache;
   private Path cachePath;
   private ScheduledExecutorService scheduler;
 
+  /**
+   * Creates a {@link RemoteExecutionTwillRunnerService} using the exposed {@link Codec} for
+   * signing runtime tokens.
+   */
   @Inject
   RemoteExecutionTwillRunnerService(CConfiguration cConf, Configuration hConf,
       LocationFactory locationFactory,
       ProvisioningService provisioningService,
       ProgramStateWriter programStateWriter,
       TransactionRunner transactionRunner,
-      AccessTokenCodec accessTokenCodec,
+      Codec<AccessToken> accessTokenCodec,
       TokenManager tokenManager) {
     this.cConf = cConf;
     this.hConf = hConf;
@@ -344,24 +350,18 @@ public class RemoteExecutionTwillRunnerService implements TwillRunnerService,
   }
 
   /**
-   * Generates a runtime token to talk back from the execution cluster to CDAP instance.
+   * Generates a run-bound {@link UserIdentity.IdentifierType#RUNTIME} token so the remote
+   * execution cluster can authenticate callbacks to the CDAP Runtime Server.
    */
   @VisibleForTesting
   Location generateAndSaveRuntimeToken(CConfiguration cConf, ProgramRunId programRunId,
       ProgramOptions programOpts, Location keysDir) {
     try {
       long currentTimestamp = System.currentTimeMillis();
-      UserIdentity identity;
-      if (SystemArguments.usesRuntimeToken(cConf, programOpts)) {
-        // Keep ProgramRunId JSON format in sync with DirectRuntimeRequestValidator.parseTokenRunId.
-        identity = new UserIdentity(GSON.toJson(programRunId),
-            UserIdentity.IdentifierType.RUNTIME, Collections.emptyList(),
-            currentTimestamp, currentTimestamp + DEFAULT_EXPIRATION);
-      } else {
-        identity = new UserIdentity(Constants.Security.Authentication.RUNTIME_IDENTITY,
-            UserIdentity.IdentifierType.INTERNAL, Collections.emptyList(),
-            currentTimestamp, currentTimestamp + DEFAULT_EXPIRATION);
-      }
+      UserIdentity identity = new UserIdentity(
+          TOKEN_CLAIMS_CODEC.encodeRuntimeUsername(programRunId),
+          UserIdentity.IdentifierType.RUNTIME, Collections.emptyList(),
+          currentTimestamp, currentTimestamp + DEFAULT_EXPIRATION);
       AccessToken accessToken = tokenManager.signIdentifier(identity);
       byte[] encodedAccessToken = Base64.getEncoder().encode(accessTokenCodec.encode(accessToken));
       Location location = keysDir.append(Constants.Security.Authentication.RUNTIME_TOKEN_FILE);

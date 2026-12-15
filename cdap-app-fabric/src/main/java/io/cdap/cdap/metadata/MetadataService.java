@@ -27,6 +27,7 @@ import io.cdap.cdap.common.discovery.ResolvingDiscoverable;
 import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.http.HttpHandler;
 import io.cdap.http.NettyHttpService;
 import java.net.InetSocketAddress;
@@ -57,7 +58,7 @@ public class MetadataService extends AbstractIdleService {
     this.discoveryService = discoveryService;
 
     NettyHttpService.Builder builder = commonNettyHttpServiceFactory.builder(
-            Constants.Service.METADATA_SERVICE)
+            Constants.Service.METADATA_SERVICE, ChannelAuthenticationMode.STRICT)
         .setHttpHandlers(handlers)
         .setExceptionHandler(new HttpExceptionHandler())
         .setHost(cConf.get(Constants.Metadata.SERVICE_BIND_ADDRESS))

@@ -34,7 +34,6 @@ import io.cdap.cdap.common.guice.RemoteAuthenticatorModules;
 import io.cdap.cdap.common.guice.ZkClientModule;
 import io.cdap.cdap.common.guice.ZkDiscoveryModule;
 import io.cdap.cdap.common.namespace.guice.NamespaceQueryAdminModule;
-import io.cdap.cdap.common.twill.AbstractMasterTwillRunnable;
 import io.cdap.cdap.data.runtime.DataFabricModules;
 import io.cdap.cdap.data.runtime.DataSetsModules;
 import io.cdap.cdap.data.runtime.SystemDatasetRuntimeModule;
@@ -47,6 +46,8 @@ import io.cdap.cdap.messaging.guice.client.DefaultMessagingClientModule;
 import io.cdap.cdap.metrics.guice.MetricsClientRuntimeModule;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
+import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.impersonation.DefaultOwnerAdmin;
 import io.cdap.cdap.security.impersonation.OwnerAdmin;
 import io.cdap.cdap.security.impersonation.RemoteUGIProvider;
@@ -62,21 +63,22 @@ import org.slf4j.LoggerFactory;
 /**
  * Twill wrapper for running LogSaver through Twill.
  */
-public final class LogSaverTwillRunnable extends AbstractMasterTwillRunnable {
+public final class LogSaverTwillRunnable extends AbstractSecureMasterTwillRunnable {
 
   private static final Logger LOG = LoggerFactory.getLogger(LogSaverTwillRunnable.class);
-
-  private Injector injector;
 
   public LogSaverTwillRunnable(String name, String cConfName, String hConfName) {
     super(name, cConfName, hConfName);
   }
 
   @Override
-  protected Injector doInit(TwillContext context) {
+  protected Injector createMasterInjector(TwillContext context) {
     name = context.getSpecification().getName();
-    injector = createGuiceInjector(getCConfiguration(), getConfiguration(), context);
+    return createGuiceInjector(getCConfiguration(), getConfiguration(), context);
+  }
 
+  @Override
+  protected void postMasterInit(TwillContext context, Injector injector) {
     // Register shutdown hook to stop Log Saver before Hadoop Filesystem shuts down
     ShutdownHookManager.get().addShutdownHook(new Runnable() {
       @Override
@@ -85,12 +87,10 @@ public final class LogSaverTwillRunnable extends AbstractMasterTwillRunnable {
         stop();
       }
     }, FileSystem.SHUTDOWN_HOOK_PRIORITY + 1);
-
-    return injector;
   }
 
   @Override
-  protected void addServices(List<? super Service> services) {
+  protected void addMasterServices(Injector injector, List<? super Service> services) {
     services.add(injector.getInstance(LogSaverStatusService.class));
     services.add(injector.getInstance(DistributedLogFramework.class));
   }
@@ -118,10 +118,12 @@ public final class LogSaverTwillRunnable extends AbstractMasterTwillRunnable {
         new KafkaLogAppenderModule(),
         new AuditModule(),
         new AuthorizationEnforcementModule().getDistributedModules(),
+        CoreSecurityRuntimeModule.getDistributedModule(cConf),
         new AuthenticationContextModules().getMasterModule(),
         new DefaultMessagingClientModule(),
         new NoOpAuditLogModule(),
         new UserCredentialAeadEncryptionModule(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new AbstractModule() {
           @Override
           protected void configure() {

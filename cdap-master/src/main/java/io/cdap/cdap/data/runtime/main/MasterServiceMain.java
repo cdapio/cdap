@@ -80,10 +80,13 @@ import io.cdap.cdap.metrics.guice.MetricsStoreModule;
 import io.cdap.cdap.operations.OperationalStatsService;
 import io.cdap.cdap.operations.guice.OperationalStatsModule;
 import io.cdap.cdap.security.TokenSecureStoreRenewer;
+import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
+import io.cdap.cdap.security.auth.verifier.SecurityStartupValidator;
 import io.cdap.cdap.security.authorization.AccessControllerInstantiator;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.guice.SecureStoreServerModule;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.cdap.security.store.SecureStoreService;
@@ -170,6 +173,7 @@ public class MasterServiceMain extends DaemonMain {
   private final LeaderElection leaderElection;
   private final LeaderElectionInfoService electionInfoService;
   private final LogAppenderInitializer logAppenderInitializer;
+  private final SecurityStartupValidator securityStartupValidator;
   private final MasterLeaderElectionHandler electionHandler;
 
   private volatile boolean stopped;
@@ -223,6 +227,7 @@ public class MasterServiceMain extends DaemonMain {
     this.cConf = injector.getInstance(CConfiguration.class);
     this.hConf = injector.getInstance(Configuration.class);
     this.logAppenderInitializer = injector.getInstance(LogAppenderInitializer.class);
+    this.securityStartupValidator = injector.getInstance(SecurityStartupValidator.class);
     this.zkClient = injector.getInstance(ZKClientService.class);
     this.shutdownLock = new ReentrantDistributedLock(zkClient,
         "/lock/" + Constants.Service.MASTER_SERVICES);
@@ -255,6 +260,7 @@ public class MasterServiceMain extends DaemonMain {
 
   @Override
   public void init(String[] args) {
+    securityStartupValidator.validateMasterServiceStartup(true, false);
     resetShutdownTime();
     cleanupTempDir();
   }
@@ -504,6 +510,7 @@ public class MasterServiceMain extends DaemonMain {
   static Injector createProcessInjector(CConfiguration cConf, Configuration hConf) {
     return Guice.createInjector(
         new ConfigModule(cConf, hConf),
+        new UserCredentialAeadEncryptionModule(),
         new ZkClientModule(),
         new KafkaLogAppenderModule()
     );
@@ -544,6 +551,7 @@ public class MasterServiceMain extends DaemonMain {
         new AuditLogWriterModule(cConf).getDistributedModules(),
         new UserCredentialAeadEncryptionModule(),
         CoreSecurityRuntimeModule.getDistributedModule(cConf),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new AuthenticationContextModules().getMasterModule(),
         new AuthorizationModule(),
         new AuthorizationEnforcementModule().getMasterModule(),
@@ -626,6 +634,11 @@ public class MasterServiceMain extends DaemonMain {
       }
 
       accessControllerInstantiator = injector.getInstance(AccessControllerInstantiator.class);
+      if (SecurityUtil.isInternalAuthEnabled(cConf)) {
+        TokenManager tokenManager = injector.getInstance(TokenManager.class);
+        Services.startAndWait(tokenManager);
+        services.add(tokenManager);
+      }
       services.add(injector.getInstance(KafkaClientService.class));
       services.add(injector.getInstance(MetricsCollectionService.class));
       services.add(injector.getInstance(OperationalStatsService.class));

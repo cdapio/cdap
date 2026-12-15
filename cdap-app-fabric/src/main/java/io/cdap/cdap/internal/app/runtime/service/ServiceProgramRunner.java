@@ -36,6 +36,7 @@ import io.cdap.cdap.common.encryption.AeadCipher;
 import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
+import io.cdap.cdap.common.internal.remote.RemoteTaskExecutorFactory;
 import io.cdap.cdap.common.io.Closeables;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
 import io.cdap.cdap.common.service.RetryStrategy;
@@ -95,7 +96,7 @@ public class ServiceProgramRunner extends AbstractProgramRunnerWithPlugin {
   private final CommonNettyHttpServiceFactory commonNettyHttpServiceFactory;
   private final AppStateStoreProvider appStateStoreProvider;
   private final SConfiguration sConf;
-  private final AeadCipher userEncryptionAeadCipher;
+  private final RemoteTaskExecutorFactory remoteTaskExecutorFactory;
 
   @Inject
   public ServiceProgramRunner(CConfiguration cConf,
@@ -112,7 +113,7 @@ public class ServiceProgramRunner extends AbstractProgramRunnerWithPlugin {
       ContextAccessEnforcer contextAccessEnforcer,
       CommonNettyHttpServiceFactory commonNettyHttpServiceFactory,
       AppStateStoreProvider appStateStoreProvider, SConfiguration sConf,
-      @Named(UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION) AeadCipher userEncryptionAeadCipher) {
+      RemoteTaskExecutorFactory remoteTaskExecutorFactory) {
     super(cConf);
     this.metricsCollectionService = metricsCollectionService;
     this.datasetFramework = datasetFramework;
@@ -135,7 +136,7 @@ public class ServiceProgramRunner extends AbstractProgramRunnerWithPlugin {
     this.commonNettyHttpServiceFactory = commonNettyHttpServiceFactory;
     this.appStateStoreProvider = appStateStoreProvider;
     this.sConf = sConf;
-    this.userEncryptionAeadCipher = userEncryptionAeadCipher;
+    this.remoteTaskExecutorFactory = remoteTaskExecutorFactory;
   }
 
   @Override
@@ -188,7 +189,7 @@ public class ServiceProgramRunner extends AbstractProgramRunnerWithPlugin {
           fieldLineageWriter, transactionRunner, preferencesFetcher,
           remoteClientFactory, contextAccessEnforcer,
           commonNettyHttpServiceFactory, appStateStoreProvider, sConf,
-          userEncryptionAeadCipher);
+          remoteTaskExecutorFactory);
 
       // Add a service listener to make sure the plugin instantiator is closed when the http server is finished.
       component.addListener(createRuntimeServiceListener(Collections.singleton(pluginInstantiator)),

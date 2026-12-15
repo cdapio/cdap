@@ -18,20 +18,38 @@ package io.cdap.cdap.common.internal.remote;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.Uninterruptibles;
+import com.google.inject.AbstractModule;
+import com.google.inject.Guice;
+import com.google.inject.name.Names;
 import io.cdap.cdap.api.retry.RetryableException;
 import io.cdap.cdap.api.service.ServiceUnavailableException;
 import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
 import io.cdap.cdap.common.ServiceException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.discovery.URIScheme;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
+import io.cdap.cdap.common.encryption.AeadCipher;
+import io.cdap.cdap.common.encryption.AeadCredentialCipherService;
+import io.cdap.cdap.common.encryption.CredentialCipherService;
+import io.cdap.cdap.common.encryption.FakeAeadCipher;
+import io.cdap.cdap.common.encryption.UnwrappedWorkerCredential;
+import io.cdap.cdap.common.encryption.WorkerWrapContext;
+import io.cdap.cdap.common.encryption.WrappedWorkerCredential;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
+import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
+import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
+import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.features.Feature;
 import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
+import io.cdap.cdap.security.spi.encryption.CipherException;
 import io.cdap.common.http.HttpRequestConfig;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HttpResponder;
@@ -59,6 +77,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.ws.rs.POST;
 import javax.ws.rs.Path;
+import org.apache.hadoop.conf.Configuration;
 import org.apache.twill.common.Cancellable;
 import org.apache.twill.discovery.Discoverable;
 import org.apache.twill.discovery.InMemoryDiscoveryService;
@@ -77,21 +96,29 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
 
   private static final String TENANT_NAMESPACE = "tenant-a";
   private static final String TASK_RESULT = "success";
+  private static final String PLAIN_TOKEN = "plain-token";
   private static final Pattern CONTENT_LENGTH =
       Pattern.compile("\\r\\nContent-Length:\\s*(\\d+)", Pattern.CASE_INSENSITIVE);
 
   private static NettyHttpService httpService;
   private static StubWorkerHandler workerHandler;
+  private static AeadCipher mockAeadCipher;
+  private static CredentialCipherService noOpCipherService;
 
   private InMemoryDiscoveryService discoveryService;
   private final List<Cancellable> registrations = new ArrayList<>();
 
   @BeforeClass
   public static void init() throws Exception {
+    mockAeadCipher = createMockAeadCipher();
+    noOpCipherService = Guice.createInjector(
+        new ConfigModule(CConfiguration.create(), new Configuration(), SConfiguration.create()),
+        new UserCredentialAeadEncryptionModule())
+        .getInstance(CredentialCipherService.class);
     workerHandler = new StubWorkerHandler();
     httpService = new CommonNettyHttpServiceBuilder(CConfiguration.create(), "test",
-        new NoOpMetricsCollectionService(), false, auditLogContexts -> {
-    }, new NoOpAeadCipher())
+        new NoOpMetricsCollectionService(), ChannelAuthenticationMode.LOOPBACK_LOCAL,
+        new ServiceEndpointAuthPolicy(), null, auditLogContexts -> { })
         .setHttpHandlers(workerHandler)
         .build();
     httpService.start();
@@ -147,8 +174,10 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
   @Test
   public void testSingleWorkerIsCalledDirectly() throws Exception {
     assertTargetsTaskWorkerOnly(singleWorkerConf());
-    // The worker reads the namespace from the request body, so no routing header is sent.
-    Assert.assertEquals(Collections.singletonList(null), workerHandler.getNamespaceHeaders());
+    // X-CDAP-Namespace is emitted on all TaskWorker calls so dispatch validation binds header
+    // and body namespaces even without TaskWorkerManager.
+    Assert.assertEquals(Collections.singletonList(TENANT_NAMESPACE),
+        workerHandler.getNamespaceHeaders());
   }
 
   @Test
@@ -158,7 +187,7 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
     workerHandler.setResponseDelayMillis(1000L);
     RemoteTaskExecutor executor = new RemoteTaskExecutor(cConf, new NoOpMetricsCollectionService(),
         newClientFactory(cConf), RemoteTaskExecutor.Type.TASK_WORKER,
-        new HttpRequestConfig(1000, 200, false), new NoOpAeadCipher());
+        new HttpRequestConfig(1000, 200, false), noOpCipherService, null, null);
 
     try {
       executor.runTask(taskRequest(TENANT_NAMESPACE));
@@ -183,15 +212,17 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
   }
 
   @Test
-  public void testNamespaceHeaderAbsentWhenManagerDisabled() throws Exception {
+  public void testNamespaceHeaderSentEvenWhenManagerDisabled() throws Exception {
     CConfiguration cConf = managerEnabledConf();
     cConf.setBoolean(featureFlagKey(), false);
     register(Constants.Service.TASK_WORKER);
 
     newExecutor(cConf).runTask(taskRequest(TENANT_NAMESPACE));
 
-    // Without the manager there is nothing to route, so the header must not be attached at all.
-    Assert.assertEquals(Collections.singletonList(null), workerHandler.getNamespaceHeaders());
+    // Even without TaskWorkerManager, X-CDAP-Namespace is emitted so TaskWorker admission
+    // validates header/token/body namespace consistency.
+    Assert.assertEquals(Collections.singletonList(TENANT_NAMESPACE),
+        workerHandler.getNamespaceHeaders());
   }
 
   @Test
@@ -311,7 +342,8 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
     register(Constants.Service.SYSTEM_WORKER);
     RemoteTaskExecutor systemExecutor = new RemoteTaskExecutor(systemConf,
         new NoOpMetricsCollectionService(), newClientFactory(systemConf),
-        RemoteTaskExecutor.Type.SYSTEM_WORKER, new NoOpAeadCipher());
+        RemoteTaskExecutor.Type.SYSTEM_WORKER, new DefaultHttpRequestConfig(false),
+        noOpCipherService, null, null);
     assertTooManyRequestsRetriedAsRetryableException("system-worker", systemExecutor,
         maxRetries + 1);
 
@@ -426,7 +458,7 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
     workerHandler.setResponseDelayMillis(1000L);
     RemoteTaskExecutor executor = new RemoteTaskExecutor(cConf, new NoOpMetricsCollectionService(),
         newClientFactory(cConf), RemoteTaskExecutor.Type.TASK_WORKER,
-        new HttpRequestConfig(1000, 200, false), new NoOpAeadCipher());
+        new HttpRequestConfig(1000, 200, false), noOpCipherService, null, null);
 
     try {
       executor.runTask(taskRequest(TENANT_NAMESPACE));
@@ -521,12 +553,42 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
 
     RemoteTaskExecutor executor = new RemoteTaskExecutor(managerEnabledConf(),
         new NoOpMetricsCollectionService(), newClientFactory(managerEnabledConf()),
-        RemoteTaskExecutor.Type.SYSTEM_WORKER, new NoOpAeadCipher());
+        RemoteTaskExecutor.Type.SYSTEM_WORKER, new DefaultHttpRequestConfig(false),
+        noOpCipherService, null, null);
 
     byte[] result = executor.runTask(taskRequest(TENANT_NAMESPACE));
 
     Assert.assertEquals(TASK_RESULT, new String(result, StandardCharsets.UTF_8));
     Assert.assertEquals(Collections.singletonList(null), workerHandler.getNamespaceHeaders());
+  }
+
+  /** Guards that {@code runTask} never mutates the thread-local credential across retries. */
+  @Test
+  public void testUserCredentialIsRestoredAfterFailedAttempt() throws Exception {
+    register(Constants.Service.TASK_WORKER_MANAGER);
+    // A 503 makes RemoteClient.execute() throw, which is the path that used to skip the restore.
+    workerHandler.setStatusCode(HttpResponseStatus.SERVICE_UNAVAILABLE.code());
+
+    Credential original = new Credential(PLAIN_TOKEN, Credential.CredentialType.EXTERNAL);
+    SecurityRequestContext.setUserId("alice");
+    SecurityRequestContext.setUserCredential(original);
+    RecordingCredentialCipherService cipher =
+        new RecordingCredentialCipherService(createEncryptingCipherService());
+
+    try {
+      newExecutor(withBoundedRetries(managerEnabledConf(), 2), cipher)
+          .runTask(taskRequest(TENANT_NAMESPACE));
+      Assert.fail("Expected the run to fail once the retry budget was exhausted");
+    } catch (Exception expected) {
+      // How the run fails is covered elsewhere; this test only cares about the credential.
+    }
+
+    List<String> encryptedValues = cipher.getEncryptedValues();
+    Assert.assertTrue("Expected more than one attempt, got " + encryptedValues.size(),
+        encryptedValues.size() > 1);
+    Assert.assertEquals(Collections.nCopies(encryptedValues.size(), PLAIN_TOKEN), encryptedValues);
+    // The original instance must still be on the thread local, not a re-wrapped copy.
+    Assert.assertSame(original, SecurityRequestContext.getUserCredential());
   }
 
   /** Asserts the executor talks to {@code task.worker}, not {@code task.worker.manager}. */
@@ -577,8 +639,14 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
   }
 
   private RemoteTaskExecutor newExecutor(CConfiguration cConf) {
-    return new RemoteTaskExecutor(cConf, new NoOpMetricsCollectionService(),
-        newClientFactory(cConf), RemoteTaskExecutor.Type.TASK_WORKER, new NoOpAeadCipher());
+    return newExecutor(cConf, noOpCipherService);
+  }
+
+  private RemoteTaskExecutor newExecutor(CConfiguration cConf,
+      CredentialCipherService cipherService) {
+    return new DefaultRemoteTaskExecutorFactory(cConf, new NoOpMetricsCollectionService(),
+        newClientFactory(cConf), cipherService)
+        .create(RemoteTaskExecutor.Type.TASK_WORKER);
   }
 
   private void register(String serviceName) {
@@ -610,6 +678,96 @@ public class RemoteTaskExecutorTaskWorkerManagerTest {
         .withParam("param")
         .withNamespace(namespace)
         .build();
+  }
+
+  private static AeadCipher createMockAeadCipher() {
+    return new AeadCipher() {
+      @Override
+      public byte[] encrypt(byte[] plainData, byte[] associatedData) throws CipherException {
+        return new byte[0];
+      }
+
+      @Override
+      public byte[] decrypt(byte[] cipherData, byte[] associatedData) throws CipherException {
+        return new byte[0];
+      }
+    };
+  }
+
+  private static CredentialCipherService createEncryptingCipherService() throws Exception {
+    FakeAeadCipher cipher = new FakeAeadCipher();
+    cipher.initialize();
+    CConfiguration encConf = CConfiguration.create();
+    encConf.set(Constants.Security.Encryption.USER_CREDENTIAL_ENCRYPTION_CIPHER_NAME, "fake");
+    SConfiguration sConf = SConfiguration.create();
+    sConf.setBoolean(Constants.Security.Authentication.USER_CREDENTIAL_ENCRYPTION_ENABLED, true);
+    return Guice.createInjector(
+        new ConfigModule(encConf, new Configuration(), sConf),
+        new AbstractModule() {
+          @Override
+          protected void configure() {
+            bind(AeadCipher.class)
+                .annotatedWith(Names.named(
+                    UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION))
+                .toInstance(cipher);
+            bind(CredentialCipherService.class).to(AeadCredentialCipherService.class);
+          }
+        }).getInstance(CredentialCipherService.class);
+  }
+
+  /** A {@link CredentialCipherService} wrapper that records each inner credential wrapped. */
+  private static final class RecordingCredentialCipherService implements CredentialCipherService {
+
+    private final CredentialCipherService delegate;
+    private final List<String> encryptedValues = Collections.synchronizedList(new ArrayList<>());
+
+    private RecordingCredentialCipherService(CredentialCipherService delegate) {
+      this.delegate = delegate;
+    }
+
+    @Override
+    public boolean isEncryptionEnabled() {
+      return delegate.isEncryptionEnabled();
+    }
+
+    @Override
+    public void verifySelfTest() throws CipherException {
+      delegate.verifySelfTest();
+    }
+
+    @Override
+    public Credential wrapExternalCredential(String userId, String rawToken, long ttlMs)
+        throws CipherException {
+      return delegate.wrapExternalCredential(userId, rawToken, ttlMs);
+    }
+
+    @Override
+    public Credential unwrapExternalCredential(String userId, Credential encrypted)
+        throws CipherException {
+      return delegate.unwrapExternalCredential(userId, encrypted);
+    }
+
+    @Override
+    public WrappedWorkerCredential wrapForWorker(WorkerScope scope, String userId,
+        Credential inner, WorkerWrapContext context) throws CipherException {
+      encryptedValues.add(inner.getValue());
+      return delegate.wrapForWorker(scope, userId, inner, context);
+    }
+
+    @Override
+    public UnwrappedWorkerCredential unwrapForWorker(String userId, String wireValue)
+        throws CipherException {
+      return delegate.unwrapForWorker(userId, wireValue);
+    }
+
+    @Override
+    public boolean isWorkerWrappedValue(String credentialValue) {
+      return delegate.isWorkerWrappedValue(credentialValue);
+    }
+
+    List<String> getEncryptedValues() {
+      return new ArrayList<>(encryptedValues);
+    }
   }
 
   /** A stub task worker that records namespace headers; its status and delay are configurable. */

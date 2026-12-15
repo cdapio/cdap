@@ -18,6 +18,7 @@ package io.cdap.cdap.internal.app.runtime.artifact;
 
 import com.google.common.base.Function;
 import com.google.common.base.Predicate;
+import com.google.common.collect.Iterables;
 import com.google.inject.name.Named;
 import io.cdap.cdap.api.artifact.ArtifactInfo;
 import io.cdap.cdap.api.artifact.ArtifactRange;
@@ -28,6 +29,7 @@ import io.cdap.cdap.api.plugin.PluginSelector;
 import io.cdap.cdap.app.guice.AppFabricServiceRuntimeModule;
 import io.cdap.cdap.common.ArtifactNotFoundException;
 import io.cdap.cdap.common.NotFoundException;
+import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.id.Id;
 import io.cdap.cdap.internal.app.runtime.plugin.PluginNotExistsException;
 import io.cdap.cdap.proto.artifact.ApplicationClassInfo;
@@ -47,10 +49,13 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.SortedMap;
+import java.util.TreeMap;
 import javax.annotation.Nullable;
 import javax.inject.Inject;
 import org.slf4j.Logger;
@@ -175,14 +180,16 @@ public class AuthorizationArtifactRepository implements ArtifactRepository {
   @Override
   public SortedMap<ArtifactDescriptor, Set<PluginClass>> getPlugins(
       NamespaceId namespace, Id.Artifact artifactId) throws IOException, ArtifactNotFoundException {
-    return delegate.getPlugins(namespace, artifactId);
+    enforceParentArtifactGet(artifactId);
+    return filterVisiblePluginMap(delegate.getPlugins(namespace, artifactId));
   }
 
   @Override
   public SortedMap<ArtifactDescriptor, Set<PluginClass>> getPlugins(
       NamespaceId namespace, Id.Artifact artifactId, String pluginType)
       throws IOException, ArtifactNotFoundException {
-    return delegate.getPlugins(namespace, artifactId, pluginType);
+    enforceParentArtifactGet(artifactId);
+    return filterVisiblePluginMap(delegate.getPlugins(namespace, artifactId, pluginType));
   }
 
   @Override
@@ -191,8 +198,68 @@ public class AuthorizationArtifactRepository implements ArtifactRepository {
       @Nullable Predicate<ArtifactId> pluginPredicate, int limit,
       ArtifactSortOrder order)
       throws IOException, NotFoundException {
-    return delegate.getPlugins(namespace, artifactId, pluginType, pluginName, pluginPredicate,
-        limit, order);
+    enforceParentArtifactGet(artifactId);
+    return filterVisiblePluginMap(
+        delegate.getPlugins(namespace, artifactId, pluginType, pluginName, pluginPredicate,
+            limit, order));
+  }
+
+  /**
+   * Enforces {@link StandardPermission#GET} on non-system parent artifacts before querying plugins.
+   */
+  private void enforceParentArtifactGet(Id.Artifact artifactId) {
+    ArtifactId parentArtifact = artifactId.toEntityId();
+    if (!NamespaceId.SYSTEM.equals(parentArtifact.getParent())) {
+      accessEnforcer.enforce(parentArtifact, authenticationContext.getPrincipal(),
+          StandardPermission.GET);
+    }
+  }
+
+  /**
+   * Filters non-system plugin artifact entries through {@link AccessEnforcer#isVisible} in batches
+   * while leaving system plugin artifacts visible and preserving the map's sort order.
+   */
+  private <V> SortedMap<ArtifactDescriptor, V> filterVisiblePluginMap(
+      SortedMap<ArtifactDescriptor, V> plugins) {
+    if (plugins.isEmpty()) {
+      return plugins;
+    }
+    Map<ArtifactId, ArtifactDescriptor> nonSystemArtifacts = new LinkedHashMap<>();
+    for (ArtifactDescriptor descriptor : plugins.keySet()) {
+      if (!NamespaceId.SYSTEM.getNamespace().equals(descriptor.getNamespace())) {
+        io.cdap.cdap.api.artifact.ArtifactId apiId = descriptor.getArtifactId();
+        ArtifactId entityId = new ArtifactId(
+            descriptor.getNamespace(), apiId.getName(), apiId.getVersion().getVersion());
+        nonSystemArtifacts.put(entityId, descriptor);
+      }
+    }
+    if (nonSystemArtifacts.isEmpty()) {
+      return plugins;
+    }
+
+    Principal principal = authenticationContext.getPrincipal();
+    Set<ArtifactDescriptor> visibleNonSystem = new HashSet<>();
+    for (List<ArtifactId> batch : Iterables.partition(
+        nonSystemArtifacts.keySet(), Constants.Security.Authorization.VISIBLE_BATCH_SIZE)) {
+      Set<? extends EntityId> visibleBatch = accessEnforcer.isVisible(
+          new HashSet<>(batch), principal);
+      for (EntityId entityId : visibleBatch) {
+        ArtifactDescriptor descriptor = nonSystemArtifacts.get(entityId);
+        if (descriptor != null) {
+          visibleNonSystem.add(descriptor);
+        }
+      }
+    }
+
+    SortedMap<ArtifactDescriptor, V> filtered = new TreeMap<>(plugins.comparator());
+    for (Map.Entry<ArtifactDescriptor, V> entry : plugins.entrySet()) {
+      ArtifactDescriptor descriptor = entry.getKey();
+      if (NamespaceId.SYSTEM.getNamespace().equals(descriptor.getNamespace())
+          || visibleNonSystem.contains(descriptor)) {
+        filtered.put(descriptor, entry.getValue());
+      }
+    }
+    return Collections.unmodifiableSortedMap(filtered);
   }
 
   @Override
@@ -277,9 +344,12 @@ public class AuthorizationArtifactRepository implements ArtifactRepository {
 
   @Override
   public List<ArtifactInfo> getArtifactsInfo(final NamespaceId namespace) throws Exception {
-    accessEnforcer.enforceOnParent(EntityType.ARTIFACT, namespace,
-        authenticationContext.getPrincipal(),
-        StandardPermission.LIST);
+    // No authorization for system artifacts
+    if (!NamespaceId.SYSTEM.equals(namespace)) {
+      accessEnforcer.enforceOnParent(EntityType.ARTIFACT, namespace,
+          authenticationContext.getPrincipal(),
+          StandardPermission.LIST);
+    }
     return delegate.getArtifactsInfo(namespace);
   }
 }

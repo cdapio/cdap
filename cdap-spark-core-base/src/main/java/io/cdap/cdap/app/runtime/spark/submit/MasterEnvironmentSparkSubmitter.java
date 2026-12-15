@@ -26,11 +26,13 @@ import io.cdap.cdap.app.runtime.spark.SparkRuntimeEnv;
 import io.cdap.cdap.app.runtime.spark.SparkRuntimeUtils;
 import io.cdap.cdap.app.runtime.spark.distributed.SparkExecutionService;
 import io.cdap.cdap.common.conf.CConfiguration;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.internal.app.runtime.SystemArguments;
 import io.cdap.cdap.internal.app.runtime.distributed.LocalizeResource;
 import io.cdap.cdap.internal.app.runtime.workflow.BasicWorkflowToken;
 import io.cdap.cdap.internal.app.runtime.workflow.WorkflowProgramInfo;
+import io.cdap.cdap.master.spi.MasterOptionConstants;
 import io.cdap.cdap.master.spi.environment.MasterEnvironment;
 import io.cdap.cdap.master.spi.environment.spark.SparkConfig;
 import io.cdap.cdap.master.spi.environment.spark.SparkDriverWatcher;
@@ -71,15 +73,22 @@ public class MasterEnvironmentSparkSubmitter extends AbstractSparkSubmitter {
    */
   public MasterEnvironmentSparkSubmitter(CConfiguration cConf, LocationFactory locationFactory, String hostname,
                                          SparkRuntimeContext runtimeContext, MasterEnvironment masterEnv,
-                                         ProgramOptions options) {
+                                         ProgramOptions options,
+                                         CommonNettyHttpServiceFactory commonNettyHttpServiceFactory) {
     ProgramRunId programRunId = runtimeContext.getProgram().getId().run(runtimeContext.getRunId().getId());
     WorkflowProgramInfo workflowInfo = runtimeContext.getWorkflowInfo();
     BasicWorkflowToken workflowToken = workflowInfo == null ? null : workflowInfo.getWorkflowToken();
-    this.sparkExecutionService = new SparkExecutionService(locationFactory, hostname, programRunId, workflowToken);
+    String sparkToken = SparkRuntimeUtils.resolveSparkRuntimeToken(cConf);
+    this.sparkExecutionService = new SparkExecutionService(locationFactory, hostname, programRunId, workflowToken,
+                                                           commonNettyHttpServiceFactory, sparkToken);
     this.runtimeContext = runtimeContext;
     this.masterEnv = masterEnv;
     this.cConf = cConf;
-    this.namespaceConfig = SystemArguments.getNamespaceConfigs(options.getArguments().asMap());
+    Map<String, String> nsConfig = new HashMap<>(
+        SystemArguments.getNamespaceConfigs(options.getArguments().asMap()));
+    nsConfig.put(MasterOptionConstants.RUNTIME_NAMESPACE,
+        runtimeContext.getProgram().getNamespaceId());
+    this.namespaceConfig = Collections.unmodifiableMap(nsConfig);
   }
 
   @Override
@@ -107,6 +116,12 @@ public class MasterEnvironmentSparkSubmitter extends AbstractSparkSubmitter {
     config.put(SparkConfig.DRIVER_ENV_PREFIX + "CDAP_LOG_DIR", ApplicationConstants.LOG_DIR_EXPANSION_VAR);
     config.put("spark.executorEnv.CDAP_LOG_DIR", ApplicationConstants.LOG_DIR_EXPANSION_VAR);
     config.put("spark.executorEnv.ARTIFACT_FECTHER_PORT", cConf.get(ArtifactFetcher.PORT));
+    String sparkToken = SparkRuntimeUtils.resolveSparkRuntimeToken(cConf);
+    if (sparkToken != null) {
+      config.put(SparkConfig.DRIVER_ENV_PREFIX + SparkRuntimeUtils.CDAP_SPARK_RUNTIME_TOKEN,
+          sparkToken);
+      config.put("spark.executorEnv." + SparkRuntimeUtils.CDAP_SPARK_RUNTIME_TOKEN, sparkToken);
+    }
 
     SparkConfig environmentConfig = generateOrGetSparkConfig();
     config.putAll(mergeSparkConfs(appConf, environmentConfig));

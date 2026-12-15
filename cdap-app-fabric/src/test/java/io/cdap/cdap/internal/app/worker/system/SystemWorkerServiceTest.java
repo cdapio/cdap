@@ -26,8 +26,6 @@ import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
-import io.cdap.cdap.common.encryption.AeadCipher;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
@@ -44,6 +42,7 @@ import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.context.AuthenticationTestContext;
 import io.cdap.cdap.security.guice.FileBasedCoreSecurityModule;
 import io.cdap.cdap.security.spi.authorization.NoOpAccessController;
+import io.cdap.cdap.security.tools.AuthenticationTool;
 import io.cdap.common.http.HttpRequest;
 import io.cdap.common.http.HttpRequests;
 import io.cdap.common.http.HttpResponse;
@@ -55,6 +54,7 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executors;
@@ -75,7 +75,6 @@ public class SystemWorkerServiceTest extends AppFabricTestBase {
 
   private static final Gson GSON = new Gson();
   private static final MetricsCollectionService metricsCollectionService = new NoOpMetricsCollectionService();
-  private static final AeadCipher aeadCipher = new NoOpAeadCipher();
 
   private SystemWorkerService systemWorkerService;
 
@@ -93,13 +92,14 @@ public class SystemWorkerServiceTest extends AppFabricTestBase {
   }
 
   @Before
-  public void beforeTest() throws IOException {
+  public void beforeTest() throws Exception {
     File keyDir = TEMP_FOLDER.newFolder();
     File keyFile = new File(keyDir, "key");
 
     CConfiguration cConf = createCconf();
     cConf.set(Constants.Security.CFG_FILE_BASED_KEYFILE_PATH,
         keyFile.getAbsolutePath());
+    new AuthenticationTool().generateKeyFile(cConf, keyFile.toPath());
 
     Injector injector = Guice.createInjector(new IOModule(),
         new ConfigModule(cConf), new FileBasedCoreSecurityModule(),
@@ -109,7 +109,8 @@ public class SystemWorkerServiceTest extends AppFabricTestBase {
     InMemoryDiscoveryService discoveryService = new InMemoryDiscoveryService();
     SystemWorkerService service = new SystemWorkerService(cConf, sConf,
         discoveryService, metricsCollectionService,
-        new CommonNettyHttpServiceFactory(cConf, metricsCollectionService, auditLogContexts -> {}, aeadCipher),
+        new CommonNettyHttpServiceFactory(cConf, metricsCollectionService, auditLogContexts -> {},
+            Collections.emptyMap()),
         injector.getInstance(TokenManager.class), new NoopTwillRunnerService(),
         new NoopTwillRunnerService(),
         getInjector().getInstance(ProvisioningService.class),

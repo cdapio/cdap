@@ -27,6 +27,7 @@ import io.cdap.cdap.app.program.Program;
 import io.cdap.cdap.app.runtime.ProgramOptions;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
 import io.cdap.cdap.data2.dataset2.DatasetFramework;
@@ -142,7 +143,8 @@ public class SparkRuntimeContextMetricsTest {
       Mockito.mock(FieldLineageWriter.class),
       Mockito.mock(RemoteClientFactory.class),
       Mockito.mock(Closeable.class),
-      Mockito.mock(AppStateStoreProvider.class)
+      Mockito.mock(AppStateStoreProvider.class),
+      Mockito.mock(CommonNettyHttpServiceFactory.class)
     );
   }
 

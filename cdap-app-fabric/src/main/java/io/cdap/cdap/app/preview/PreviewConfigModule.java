@@ -82,7 +82,7 @@ public class PreviewConfigModule extends AbstractModule {
     // Don't load custom log pipelines in preview
     previewCConf.unset(Constants.Logging.PIPELINE_CONFIG_DIR);
 
-    previewCConf.set(Constants.Logging.TMS_TOPIC_PREFIX, "previewlog");
+    previewCConf.set(Constants.Logging.TMS_TOPIC_PREFIX, Constants.Preview.LOG_TOPIC_PREFIX);
     previewCConf.setInt(Constants.Logging.NUM_PARTITIONS, 1);
 
     // Don't upload event logs for preview execution

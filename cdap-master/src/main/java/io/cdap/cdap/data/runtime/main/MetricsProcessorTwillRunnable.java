@@ -39,7 +39,6 @@ import io.cdap.cdap.common.guice.ZkDiscoveryModule;
 import io.cdap.cdap.common.logging.LoggingContextAccessor;
 import io.cdap.cdap.common.logging.ServiceLoggingContext;
 import io.cdap.cdap.common.namespace.guice.NamespaceQueryAdminModule;
-import io.cdap.cdap.common.twill.AbstractMasterTwillRunnable;
 import io.cdap.cdap.data.runtime.DataFabricModules;
 import io.cdap.cdap.data.runtime.DataSetsModules;
 import io.cdap.cdap.data.runtime.SystemDatasetRuntimeModule;
@@ -58,6 +57,8 @@ import io.cdap.cdap.metrics.runtime.MessagingMetricsProcessorRuntimeService;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
+import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.impersonation.DefaultOwnerAdmin;
 import io.cdap.cdap.security.impersonation.OwnerAdmin;
 import java.util.List;
@@ -69,11 +70,10 @@ import org.slf4j.LoggerFactory;
 /**
  * Twill Runnable to run MetricsProcessor in YARN.
  */
-public final class MetricsProcessorTwillRunnable extends AbstractMasterTwillRunnable {
+public final class MetricsProcessorTwillRunnable extends AbstractSecureMasterTwillRunnable {
 
   private static final Logger LOG = LoggerFactory.getLogger(MetricsProcessorTwillRunnable.class);
 
-  private Injector injector;
   private int instanceId;
 
   public MetricsProcessorTwillRunnable(String name, String cConfName, String hConfName) {
@@ -81,7 +81,7 @@ public final class MetricsProcessorTwillRunnable extends AbstractMasterTwillRunn
   }
 
   @Override
-  protected Injector doInit(TwillContext context) {
+  protected Injector createMasterInjector(TwillContext context) {
     getCConfiguration().set(Constants.MetricsProcessor.BIND_ADDRESS,
         context.getHost().getCanonicalHostName());
     // Set the hostname of the machine so that cConf can be used to start internal services
@@ -91,18 +91,20 @@ public final class MetricsProcessorTwillRunnable extends AbstractMasterTwillRunn
 
     String txClientId = String.format("cdap.service.%s.%d", Constants.Service.METRICS_PROCESSOR,
         context.getInstanceId());
-    injector = createGuiceInjector(getCConfiguration(), getConfiguration(), txClientId, context);
+    return createGuiceInjector(getCConfiguration(), getConfiguration(), txClientId, context);
+  }
 
+  @Override
+  protected void postMasterInit(TwillContext context, Injector injector) {
     injector.getInstance(LogAppenderInitializer.class).initialize();
     LoggingContextAccessor.setLoggingContext(
         new ServiceLoggingContext(NamespaceId.SYSTEM.getNamespace(),
             Constants.Logging.COMPONENT_NAME,
             Constants.Service.METRICS));
-    return injector;
   }
 
   @Override
-  public void addServices(List<? super Service> services) {
+  protected void addMasterServices(Injector injector, List<? super Service> services) {
     services.add(injector.getInstance(MessagingMetricsProcessorRuntimeService.class));
     services.add(injector.getInstance(MetricsProcessorStatusService.class));
 
@@ -135,10 +137,12 @@ public final class MetricsProcessorTwillRunnable extends AbstractMasterTwillRunn
         new MetricsProcessorStatusServiceModule(),
         new AuditModule(),
         new AuthorizationEnforcementModule().getDistributedModules(),
+        CoreSecurityRuntimeModule.getDistributedModule(cConf),
         new AuthenticationContextModules().getMasterModule(),
         new MetricsWriterModule(),
         new NoOpAuditLogModule(),
         new UserCredentialAeadEncryptionModule(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new AbstractModule() {
           @Override
           protected void configure() {

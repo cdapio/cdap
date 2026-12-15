@@ -108,6 +108,7 @@ public class TetheringServerHandler extends AbstractHttpHandler {
   public void connectControlChannel(FullHttpRequest request, HttpResponder responder,
       @PathParam("peer") String peer)
       throws IOException, NotImplementedException, PeerNotFoundException, ForbiddenException, BadRequestException {
+    contextAccessEnforcer.enforce(InstanceId.SELF, InstancePermission.TETHER);
     checkTetheringServerEnabled();
     store.updatePeerTimestamp(peer);
     TetheringStatus tetheringStatus = store.getPeer(peer).getTetheringStatus();
@@ -157,6 +158,7 @@ public class TetheringServerHandler extends AbstractHttpHandler {
   public void pollControlChannel(FullHttpRequest request, HttpResponder responder,
       @PathParam("peer") String peer)
       throws IOException, NotImplementedException, BadRequestException, TopicNotFoundException {
+    contextAccessEnforcer.enforce(InstanceId.SELF, InstancePermission.TETHER);
     checkTetheringServerEnabled();
     PeerInfo peerInfo;
     try {
@@ -204,9 +206,8 @@ public class TetheringServerHandler extends AbstractHttpHandler {
   public void createTethering(FullHttpRequest request, HttpResponder responder,
       @PathParam("peer") String peer)
       throws NotImplementedException, IOException {
-    checkTetheringServerEnabled();
-
     contextAccessEnforcer.enforce(InstanceId.SELF, InstancePermission.TETHER);
+    checkTetheringServerEnabled();
 
     String content = request.content().toString(StandardCharsets.UTF_8);
     TetheringConnectionRequest tetherRequest = GSON.fromJson(content,
@@ -240,6 +241,7 @@ public class TetheringServerHandler extends AbstractHttpHandler {
   public void tetheringAction(FullHttpRequest request, HttpResponder responder,
       @PathParam("peer") String peer)
       throws NotImplementedException, BadRequestException, IOException {
+    contextAccessEnforcer.enforce(InstanceId.SELF, InstancePermission.TETHER);
     checkTetheringServerEnabled();
 
     String content = request.content().toString(StandardCharsets.UTF_8);

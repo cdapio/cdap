@@ -29,8 +29,6 @@ import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.Constants.TaskWorker;
 import io.cdap.cdap.common.conf.SConfiguration;
-import io.cdap.cdap.common.encryption.AeadCipher;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
@@ -50,6 +48,7 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
@@ -79,7 +78,6 @@ public class TaskWorkerServiceTest {
 
   private static final Gson GSON = new Gson();
   private static final MetricsCollectionService metricsCollectionService = new NoOpMetricsCollectionService();
-  private static final AeadCipher aeadCipher = new NoOpAeadCipher();
 
   private TaskWorkerService taskWorkerService;
   private CompletableFuture<Service.State> serviceCompletionFuture;
@@ -101,6 +99,15 @@ public class TaskWorkerServiceTest {
     return SConfiguration.create();
   }
 
+  /**
+   * Creates a {@link CommonNettyHttpServiceFactory} with no-op metrics and audit log writer for
+   * task worker tests.
+   */
+  private CommonNettyHttpServiceFactory createHttpServiceFactory(CConfiguration cConf) {
+    return new CommonNettyHttpServiceFactory(cConf, metricsCollectionService,
+        auditLogContexts -> { }, Collections.emptyMap());
+  }
+
   @Before
   public void beforeTest() throws Exception {
     CConfiguration cConf = createCConf();
@@ -110,7 +117,7 @@ public class TaskWorkerServiceTest {
     TaskWorkerService taskWorkerService = new TaskWorkerService(
         cConf, sConf, discoveryService, discoveryService,
         metricsCollectionService,
-        new CommonNettyHttpServiceFactory(cConf, metricsCollectionService, auditLogContexts -> {}, aeadCipher));
+        createHttpServiceFactory(cConf));
     serviceCompletionFuture = TaskWorkerTestUtil.getServiceCompletionFuture(
         taskWorkerService);
     // start the service
@@ -140,7 +147,7 @@ public class TaskWorkerServiceTest {
     TaskWorkerService taskWorkerService = new TaskWorkerService(
         cConf, sConf, discoveryService, discoveryService,
         metricsCollectionService,
-        new CommonNettyHttpServiceFactory(cConf, metricsCollectionService, auditLogContexts -> {}, aeadCipher));
+        createHttpServiceFactory(cConf));
     serviceCompletionFuture = TaskWorkerTestUtil.getServiceCompletionFuture(
         taskWorkerService);
     // start the service
@@ -161,7 +168,7 @@ public class TaskWorkerServiceTest {
     TaskWorkerService taskWorkerService = new TaskWorkerService(
         cConf, sConf, discoveryService, discoveryService,
         metricsCollectionService,
-        new CommonNettyHttpServiceFactory(cConf, metricsCollectionService, auditLogContexts -> {}, aeadCipher));
+        createHttpServiceFactory(cConf));
     serviceCompletionFuture = TaskWorkerTestUtil.getServiceCompletionFuture(
         taskWorkerService);
     // start the service
@@ -204,7 +211,7 @@ public class TaskWorkerServiceTest {
             discoveryService,
             discoveryService,
             metricsCollectionService,
-            new CommonNettyHttpServiceFactory(cConf, metricsCollectionService, auditLogContexts -> {}, aeadCipher));
+            createHttpServiceFactory(cConf));
     serviceCompletionFuture = TaskWorkerTestUtil.getServiceCompletionFuture(
         taskWorkerService);
     // start the service
@@ -249,7 +256,7 @@ public class TaskWorkerServiceTest {
     TaskWorkerService taskWorkerService = new TaskWorkerService(
         cConf, sConf, discoveryService, discoveryService,
         metricsCollectionService,
-        new CommonNettyHttpServiceFactory(cConf, metricsCollectionService, auditLogContexts -> {}, aeadCipher));
+        createHttpServiceFactory(cConf));
     serviceCompletionFuture = TaskWorkerTestUtil.getServiceCompletionFuture(
         taskWorkerService);
     // start the service
@@ -378,7 +385,7 @@ public class TaskWorkerServiceTest {
     TaskWorkerService taskWorkerService = new TaskWorkerService(cConf,
         createSConf(), discoveryService, discoveryService,
         metricsCollectionService,
-        new CommonNettyHttpServiceFactory(cConf, metricsCollectionService, auditLogContexts -> {}, aeadCipher));
+        createHttpServiceFactory(cConf));
     Services.startAndWait(taskWorkerService);
     InetSocketAddress addr = taskWorkerService.getBindAddress();
     URI uri = URI.create(
@@ -440,7 +447,7 @@ public class TaskWorkerServiceTest {
     TaskWorkerService taskWorkerService = new TaskWorkerService(cConf,
         createSConf(), discoveryService, discoveryService,
         metricsCollectionService,
-        new CommonNettyHttpServiceFactory(cConf, metricsCollectionService, auditLogContexts -> {}, aeadCipher));
+        createHttpServiceFactory(cConf));
     serviceCompletionFuture = TaskWorkerTestUtil.getServiceCompletionFuture(
         taskWorkerService);
     Services.startAndWait(taskWorkerService);
@@ -533,7 +540,7 @@ public class TaskWorkerServiceTest {
     InMemoryDiscoveryService discoveryService = new InMemoryDiscoveryService();
     TaskWorkerService reusableWorker = new TaskWorkerService(cConf, createSConf(),
         discoveryService, discoveryService, metricsCollectionService,
-        new CommonNettyHttpServiceFactory(cConf, metricsCollectionService, auditLogContexts -> {}, aeadCipher));
+        createHttpServiceFactory(cConf));
     Services.startAndWait(reusableWorker);
     try {
       InetSocketAddress addr = reusableWorker.getBindAddress();
@@ -705,8 +712,7 @@ public class TaskWorkerServiceTest {
     TaskWorkerService service = new TaskWorkerService(
         cConf, createSConf(), discoveryService, discoveryService,
         metricsCollectionService,
-        new CommonNettyHttpServiceFactory(cConf, metricsCollectionService,
-            auditLogContexts -> {}, aeadCipher));
+        createHttpServiceFactory(cConf));
     serviceCompletionFuture = TaskWorkerTestUtil.getServiceCompletionFuture(service);
     Services.startAndWait(service);
     return service;

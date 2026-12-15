@@ -26,7 +26,9 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.discovery.ResolvingDiscoverable;
 import io.cdap.cdap.common.discovery.URIScheme;
+import io.cdap.cdap.common.internal.remote.ClientValidator;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.http.SSLHandlerFactory;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
@@ -38,10 +40,12 @@ import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.handler.codec.http.HttpServerCodec;
+import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.util.concurrent.Future;
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import org.apache.twill.common.Cancellable;
 import org.apache.twill.discovery.DiscoveryService;
@@ -71,23 +75,26 @@ public class TaskWorkerManagerService extends AbstractIdleService {
   private final TaskWorkerLeaseManager leaseManager;
   private final DiscoveryService discoveryService;
   private final DiscoveryServiceClient discoveryServiceClient;
+  private final ClientValidator clientValidator;
 
   private EventLoopGroup bossGroup;
   private EventLoopGroup workerGroup;
   private Cancellable cancelDiscovery;
 
   /**
-   * Creates the service.
+   * Creates the service with an explicit {@link ClientValidator}.
    *
    * @param cConf the configuration to read the bind address, threads and TLS setting from
    * @param sConf the security configuration for the server's keystore when TLS is enabled
    * @param discoveryService registers the manager so App Fabric can find it
    * @param discoveryServiceClient resolves each task worker's own address
+   * @param clientValidator validates inbound caller tokens before lease admission
    */
   @Inject
   public TaskWorkerManagerService(CConfiguration cConf, SConfiguration sConf,
       DiscoveryService discoveryService,
-      @Named(WORKER_DISCOVERY) DiscoveryServiceClient discoveryServiceClient) {
+      @Named(WORKER_DISCOVERY) DiscoveryServiceClient discoveryServiceClient,
+      ClientValidator clientValidator) {
     this.cConf = cConf;
     this.sConf = sConf;
     this.bindAddress = cConf.get(Constants.TaskWorkerManager.ADDRESS);
@@ -98,12 +105,20 @@ public class TaskWorkerManagerService extends AbstractIdleService {
     this.leaseManager = new TaskWorkerLeaseManager(cConf, System::nanoTime);
     this.discoveryService = discoveryService;
     this.discoveryServiceClient = discoveryServiceClient;
+    this.clientValidator = Objects.requireNonNull(clientValidator,
+        "clientValidator cannot be null");
   }
 
   @Override
   protected void startUp() throws Exception {
     LOG.debug("Starting TaskWorkerManagerService on {}:{} (internalSslEnabled={})",
         bindAddress, bindPort, internalSslEnabled);
+
+    if (SecurityUtil.isInternalAuthEnabled(cConf) && clientValidator == ClientValidator.NO_OP) {
+      throw new IllegalStateException(
+          "A real ClientValidator is required when internal authentication is enabled");
+    }
+    final ClientValidator requestClientValidator = clientValidator;
 
     // Warm the discovery cache so the first request doesn't see an empty worker list.
     discoveryServiceClient.discover(Constants.Service.TASK_WORKER);
@@ -133,10 +148,12 @@ public class TaskWorkerManagerService extends AbstractIdleService {
               if (sslHandlerFactory != null) {
                 pipeline.addLast("ssl", sslHandlerFactory.create(ch.alloc()));
               }
+              pipeline.addLast(new IdleStateHandler(30, 0, 0));
               pipeline.addLast(new HttpServerCodec());
               // No HttpObjectAggregator: stream task bodies chunk-by-chunk instead of buffering.
               pipeline.addLast(new TaskWorkerManagerFrontendHandler(
-                  leaseManager, discoveryServiceClient, internalSslEnabled));
+                  leaseManager, discoveryServiceClient, internalSslEnabled,
+                  requestClientValidator));
             }
           });
 

@@ -39,6 +39,9 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.LocationBodyProducer;
 import io.cdap.cdap.common.id.Id;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
+import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.internal.app.runtime.artifact.ArtifactDescriptor;
 import io.cdap.cdap.internal.app.runtime.artifact.ArtifactDetail;
 import io.cdap.cdap.internal.app.runtime.artifact.ArtifactRepository;
@@ -80,8 +83,6 @@ import javax.ws.rs.Path;
 import javax.ws.rs.PathParam;
 import javax.ws.rs.QueryParam;
 import org.apache.twill.filesystem.Location;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * Internal {@link io.cdap.http.HttpHandler} for managing artifacts.
@@ -90,7 +91,6 @@ import org.slf4j.LoggerFactory;
 @Path(Constants.Gateway.INTERNAL_API_VERSION_3)
 public class ArtifactHttpHandlerInternal extends AbstractHttpHandler {
 
-  private static final Logger LOG = LoggerFactory.getLogger(ArtifactHttpHandlerInternal.class);
   private static final Gson GSON = new GsonBuilder()
       .registerTypeAdapter(Schema.class, new SchemaTypeAdapter())
       .registerTypeAdapter(Requirements.class, new RequirementsCodec())
@@ -130,33 +130,36 @@ public class ArtifactHttpHandlerInternal extends AbstractHttpHandler {
 
   @GET
   @Path("/namespaces/{namespace-id}/artifacts")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME},
+      workerExternal = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER},
+      workerDelegation = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER},
+      allowSystemNamespace = true)
   public void listArtifacts(HttpRequest request, HttpResponder responder,
-      @PathParam("namespace-id") String namespace) {
-    try {
-      NamespaceId namespaceId = new NamespaceId(namespace);
-      List<ArtifactInfo> result = new ArrayList<>(artifactRepository.getArtifactsInfo(namespaceId));
-      if (!NamespaceId.SYSTEM.equals(namespaceId)) {
-        result.addAll(artifactRepository.getArtifactsInfo(NamespaceId.SYSTEM));
-      }
-      responder.sendJson(HttpResponseStatus.OK, GSON.toJson(result, ARTIFACT_INFO_LIST_TYPE));
-    } catch (Exception e) {
-      LOG.warn("Exception reading artifact metadata for namespace {} from the store.", namespace,
-          e);
-      responder.sendString(HttpResponseStatus.INTERNAL_SERVER_ERROR,
-          "Error reading artifact metadata from the store.");
+      @PathParam("namespace-id") String namespace) throws Exception {
+    NamespaceId namespaceId = parseNamespaceId(namespace);
+    List<ArtifactInfo> result = new ArrayList<>(artifactRepository.getArtifactsInfo(namespaceId));
+    if (!NamespaceId.SYSTEM.equals(namespaceId)) {
+      result.addAll(artifactRepository.getArtifactsInfo(NamespaceId.SYSTEM));
     }
+    responder.sendJson(HttpResponseStatus.OK, GSON.toJson(result, ARTIFACT_INFO_LIST_TYPE));
   }
 
   @GET
   @Path("/namespaces/{namespace-id}/artifacts/{artifact-name}/versions/{artifact-version}/download")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME},
+      workerExternal = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER},
+      workerDelegation = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER},
+      allowSystemNamespace = true)
   public void getArtifactBytes(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("artifact-name") String artifactName,
       @PathParam("artifact-version") String artifactVersion,
       @QueryParam("scope") @DefaultValue("user") String scope) throws Exception {
 
-    NamespaceId namespace = validateAndGetScopedNamespace(Ids.namespace(namespaceId), scope);
-    ArtifactId artifactId = new ArtifactId(namespace.getNamespace(), artifactName, artifactVersion);
+    NamespaceId namespace = validateAndGetScopedNamespace(parseNamespaceId(namespaceId), scope);
+    ArtifactId artifactId = parseArtifactId(namespace.getNamespace(), artifactName, artifactVersion);
     ArtifactDetail artifactDetail = artifactRepository.getArtifact(
         Id.Artifact.fromEntityId(artifactId));
     Location location = artifactDetail.getDescriptor().getLocation();
@@ -183,13 +186,17 @@ public class ArtifactHttpHandlerInternal extends AbstractHttpHandler {
    */
   @GET
   @Path("/namespaces/{namespace-id}/artifact-staging/{staging-id}/download")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM},
+      workerExternal = {WorkerScope.TASK_WORKER},
+      workerDelegation = {WorkerScope.TASK_WORKER})
   public void getStagedArtifactBytes(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("staging-id") String stagingId) throws Exception {
     if (artifactStore == null) {
       throw new NotFoundException("Artifact staging is not configured");
     }
-    NamespaceId namespace = Ids.namespace(namespaceId);
+    NamespaceId namespace = parseNamespaceId(namespaceId);
     if (NamespaceId.SYSTEM.equals(namespace)) {
       throw new BadRequestException("System namespace does not support artifact staging");
     }
@@ -223,6 +230,11 @@ public class ArtifactHttpHandlerInternal extends AbstractHttpHandler {
 
   @GET
   @Path("/namespaces/{namespace-id}/artifacts/{artifact-name}/versions")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME},
+      workerExternal = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER},
+      workerDelegation = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER},
+      allowSystemNamespace = true)
   public void getArtifactDetailForVersions(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespace,
       @PathParam("artifact-name") String artifactName,
@@ -231,17 +243,21 @@ public class ArtifactHttpHandlerInternal extends AbstractHttpHandler {
       @QueryParam("limit") @DefaultValue("1") int limit,
       @QueryParam("order") String order,
       @QueryParam("scope") @DefaultValue("user") String scope) throws Exception {
-    NamespaceId namespaceId = new NamespaceId(namespace);
-    if (!namespaceId.equals(NamespaceId.SYSTEM)) {
-      if (!namespaceQueryAdmin.exists(namespaceId)) {
-        throw new NamespaceNotFoundException(namespaceId);
-      }
+    NamespaceId requestedNamespace = parseNamespaceId(namespace);
+    NamespaceId scopedNamespace = validateAndGetScopedNamespaceOrSystem(requestedNamespace, scope);
+    if (limit <= 0) {
+      throw new BadRequestException("Limit must be positive: " + limit);
     }
-    ArtifactRange range =
-        new ArtifactRange(namespaceId.getNamespace(), artifactName,
-            new ArtifactVersionRange(new ArtifactVersion(lower), true,
-                new ArtifactVersion(upper), true));
-    ArtifactSortOrder sortOrder = ArtifactSortOrder.valueOf(order);
+    ArtifactRange range;
+    ArtifactSortOrder sortOrder;
+    try {
+      range = new ArtifactRange(scopedNamespace.getNamespace(), artifactName,
+          new ArtifactVersionRange(new ArtifactVersion(lower), true,
+              new ArtifactVersion(upper), true));
+      sortOrder = ArtifactSortOrder.valueOf(order);
+    } catch (IllegalArgumentException | NullPointerException e) {
+      throw new BadRequestException("Invalid artifact range or sort order: " + e.getMessage(), e);
+    }
     List<ArtifactDetail> artifactDetailList = artifactRepository.getArtifactDetails(range, limit,
         sortOrder);
     responder.sendJson(HttpResponseStatus.OK,
@@ -250,18 +266,20 @@ public class ArtifactHttpHandlerInternal extends AbstractHttpHandler {
 
   @GET
   @Path("/namespaces/{namespace-id}/artifacts/{artifact-name}/versions/{artifact-version}")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME},
+      workerExternal = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER},
+      workerDelegation = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER},
+      allowSystemNamespace = true)
   public void getArtifactDetail(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespace,
       @PathParam("artifact-name") String artifactName,
       @PathParam("artifact-version") String artifactVersion,
       @QueryParam("scope") @DefaultValue("user") String scope) throws Exception {
-    NamespaceId namespaceId = new NamespaceId(namespace);
-    if (!namespaceId.equals(NamespaceId.SYSTEM)) {
-      if (!namespaceQueryAdmin.exists(namespaceId)) {
-        throw new NamespaceNotFoundException(namespaceId);
-      }
-    }
-    ArtifactId artifactId = new ArtifactId(namespace, artifactName, artifactVersion);
+    NamespaceId requestedNamespace = parseNamespaceId(namespace);
+    NamespaceId scopedNamespace = validateAndGetScopedNamespaceOrSystem(requestedNamespace, scope);
+    ArtifactId artifactId = parseArtifactId(scopedNamespace.getNamespace(), artifactName,
+        artifactVersion);
     ArtifactDetail artifactDetail = artifactRepository.getArtifact(
         Id.Artifact.fromEntityId(artifactId));
     responder.sendJson(HttpResponseStatus.OK, GSON.toJson(artifactDetail));
@@ -269,21 +287,60 @@ public class ArtifactHttpHandlerInternal extends AbstractHttpHandler {
 
   @GET
   @Path("/namespaces/{namespace-id}/artifacts/{artifact-name}/versions/{artifact-version}/location")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME},
+      workerExternal = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER},
+      workerDelegation = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER},
+      allowSystemNamespace = true)
   public void getArtifactLocationPath(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("artifact-name") String artifactName,
-      @PathParam("artifact-version") String artifactVersion) {
+      @PathParam("artifact-version") String artifactVersion) throws Exception {
+    Id.Artifact artifactId;
     try {
-      ArtifactDetail artifactDetail = artifactRepository.getArtifact(
-          Id.Artifact.from(Id.Namespace.from(namespaceId), artifactName, artifactVersion));
-      responder.sendString(HttpResponseStatus.OK,
-          artifactDetail.getDescriptor().getLocation().toURI().getPath());
-    } catch (Exception e) {
-      LOG.warn("Exception reading artifact metadata for namespace {} from the store.", namespaceId,
-          e);
-      responder.sendString(HttpResponseStatus.INTERNAL_SERVER_ERROR,
-          "Error reading artifact metadata from the store.");
+      artifactId = Id.Artifact.from(Id.Namespace.from(namespaceId), artifactName, artifactVersion);
+    } catch (IllegalArgumentException e) {
+      throw new BadRequestException("Invalid artifact identifier: " + e.getMessage(), e);
     }
+    ArtifactDetail artifactDetail = artifactRepository.getArtifact(artifactId);
+    responder.sendString(HttpResponseStatus.OK,
+        artifactDetail.getDescriptor().getLocation().toURI().getPath());
+  }
+
+  /**
+   * Parses {@code namespace} into a {@link NamespaceId}, translating invalid syntax into HTTP 400.
+   */
+  private NamespaceId parseNamespaceId(String namespace) throws BadRequestException {
+    try {
+      return Ids.namespace(namespace);
+    } catch (IllegalArgumentException e) {
+      throw new BadRequestException("Invalid namespace: " + namespace, e);
+    }
+  }
+
+  /**
+   * Builds an {@link ArtifactId}, translating invalid identifier syntax into HTTP 400.
+   */
+  private ArtifactId parseArtifactId(String namespace, String artifactName, String artifactVersion)
+      throws BadRequestException {
+    try {
+      return new ArtifactId(namespace, artifactName, artifactVersion);
+    } catch (IllegalArgumentException e) {
+      throw new BadRequestException("Invalid artifact identifier: " + e.getMessage(), e);
+    }
+  }
+
+  /**
+   * Resolves {@code scope} against {@code namespace}, allowing direct {@link NamespaceId#SYSTEM}
+   * paths without probing {@link NamespaceQueryAdmin} while validating non-system namespaces.
+   */
+  private NamespaceId validateAndGetScopedNamespaceOrSystem(NamespaceId namespace,
+      @Nullable String scope) throws NamespaceNotFoundException, BadRequestException {
+    ArtifactScope artifactScope = scope != null ? validateScope(scope) : ArtifactScope.USER;
+    if (NamespaceId.SYSTEM.equals(namespace) || ArtifactScope.SYSTEM.equals(artifactScope)) {
+      return NamespaceId.SYSTEM;
+    }
+    return validateAndGetScopedNamespace(namespace, artifactScope);
   }
 
   private ArtifactScope validateScope(String scope) throws BadRequestException {
@@ -342,6 +399,11 @@ public class ArtifactHttpHandlerInternal extends AbstractHttpHandler {
   @GET
   @Path("/namespaces/{namespace-id}/artifacts/{artifact-name}/versions/{artifact-version}"
       + "/extensions/{plugin-type}/plugins/{plugin-name}")
+  @EndpointAuth(
+      tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER, CallerTrustTier.RUNTIME},
+      workerExternal = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER},
+      workerDelegation = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER},
+      allowSystemNamespace = true)
   public void getArtifactPlugin(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespaceId,
       @PathParam("artifact-name") String artifactName,
@@ -351,14 +413,14 @@ public class ArtifactHttpHandlerInternal extends AbstractHttpHandler {
       @QueryParam("scope") @DefaultValue("user") String scope)
       throws NotFoundException, BadRequestException, IOException {
 
-    NamespaceId namespace = Ids.namespace(namespaceId);
+    NamespaceId namespace = parseNamespaceId(namespaceId);
     ArtifactScope artifactScope = validateScope(scope);
     if (!NamespaceId.SYSTEM.equals(namespace)) {
       validateAndGetScopedNamespace(namespace, ArtifactScope.USER);
     }
     NamespaceId artifactNamespace =
         ArtifactScope.SYSTEM.equals(artifactScope) ? NamespaceId.SYSTEM : namespace;
-    ArtifactId parentArtifactId = new ArtifactId(
+    ArtifactId parentArtifactId = parseArtifactId(
         artifactNamespace.getNamespace(), artifactName, artifactVersion);
 
     SortedMap<ArtifactDescriptor, PluginClass> plugins;

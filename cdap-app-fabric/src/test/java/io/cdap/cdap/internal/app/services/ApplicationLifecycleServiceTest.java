@@ -19,10 +19,8 @@ package io.cdap.cdap.internal.app.services;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.io.Files;
-import com.google.gson.Gson;
 import com.google.inject.Key;
 import com.google.inject.TypeLiteral;
-import com.google.inject.name.Names;
 import io.cdap.cdap.AllProgramsApp;
 import io.cdap.cdap.AppWithProgramsUsingGuava;
 import io.cdap.cdap.CapabilityAppWithWorkflow;
@@ -52,12 +50,10 @@ import io.cdap.cdap.common.NotImplementedException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.Constants.Gateway;
-import io.cdap.cdap.common.encryption.AeadCipher;
-import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.id.Id;
 import io.cdap.cdap.common.id.Id.Namespace;
-import io.cdap.cdap.common.internal.remote.RemoteClient;
-import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
+import io.cdap.cdap.common.internal.remote.RemoteTaskExecutor;
+import io.cdap.cdap.common.internal.remote.RemoteTaskExecutorFactory;
 import io.cdap.cdap.common.io.Locations;
 import io.cdap.cdap.common.lang.ProgramResources;
 import io.cdap.cdap.common.lang.jar.BundleJarUtil;
@@ -106,17 +102,11 @@ import io.cdap.cdap.spi.metadata.Metadata;
 import io.cdap.cdap.spi.metadata.MetadataKind;
 import io.cdap.cdap.spi.metadata.MetadataStorage;
 import io.cdap.cdap.spi.metadata.Read;
-import io.cdap.common.http.HttpMethod;
-import io.cdap.common.http.HttpRequest;
 import io.cdap.common.http.HttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.io.Reader;
-import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -128,7 +118,6 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.jar.Manifest;
 import java.util.stream.Collectors;
-import java.util.zip.GZIPInputStream;
 import java.util.zip.ZipOutputStream;
 import org.apache.twill.api.ClassAcceptor;
 import org.apache.twill.filesystem.Location;
@@ -926,15 +915,15 @@ public class ApplicationLifecycleServiceTest extends AppFabricTestBase {
   public void testUpgradeUserApplicationLocallyWhenPoolDisabled() throws Exception {
     String appName = "userUpgradeLocalApp";
     ApplicationId deployedAppId = deployUserUpgradeTestApp(appName);
-    RemoteClient mockRemoteClient = createMockTaskWorkerRemoteClient();
-    ApplicationLifecycleService service = createServiceWithRemoteClient(mockRemoteClient, false);
+    RemoteTaskExecutor mockExecutor = Mockito.mock(RemoteTaskExecutor.class);
+    ApplicationLifecycleService service = createServiceWithRemoteTaskExecutor(mockExecutor, false);
 
     try {
       ApplicationId upgradedId = service.upgradeLatestApplication(
           deployedAppId.getAppReference(), Collections.singleton(ArtifactScope.USER), true);
       Assert.assertEquals(appName, upgradedId.getApplication());
       Assert.assertNotEquals(deployedAppId.getVersion(), upgradedId.getVersion());
-      Mockito.verify(mockRemoteClient, Mockito.never()).execute(Mockito.any(HttpRequest.class));
+      Mockito.verify(mockExecutor, Mockito.never()).runTask(Mockito.any(RunnableTaskRequest.class));
     } finally {
       cleanupUpgradeTestUserApp(deployedAppId, appName);
     }
@@ -944,24 +933,22 @@ public class ApplicationLifecycleServiceTest extends AppFabricTestBase {
   public void testUpgradeUserApplicationDelegatesToRemoteTaskExecutor() throws Exception {
     String appName = "userUpgradeRemoteApp";
     ApplicationId deployedAppId = deployUserUpgradeTestApp(appName);
-    RemoteClient mockRemoteClient = createMockTaskWorkerRemoteClient();
-    ApplicationLifecycleService service = createServiceWithRemoteClient(mockRemoteClient, true);
+    RemoteTaskExecutor mockExecutor = Mockito.mock(RemoteTaskExecutor.class);
+    ApplicationLifecycleService service = createServiceWithRemoteTaskExecutor(mockExecutor, true);
 
     ConfigTestApp.ConfigClass updatedConfig =
         new ConfigTestApp.ConfigClass("upgradedTable", "upgradedResp");
-    HttpResponse mockResponse = Mockito.mock(HttpResponse.class);
-    Mockito.when(mockResponse.getResponseCode()).thenReturn(HttpURLConnection.HTTP_OK);
-    Mockito.when(mockResponse.getUncompressedResponseBody())
+    Mockito.when(mockExecutor.runTask(Mockito.any(RunnableTaskRequest.class)))
         .thenReturn(GSON.toJson(updatedConfig).getBytes(StandardCharsets.UTF_8));
-    Mockito.when(mockRemoteClient.execute(Mockito.any(HttpRequest.class))).thenReturn(mockResponse);
 
     try {
       ApplicationId upgradedId = service.upgradeLatestApplication(
           deployedAppId.getAppReference(), Collections.singleton(ArtifactScope.USER), true);
       Assert.assertEquals(appName, upgradedId.getApplication());
-      ArgumentCaptor<HttpRequest> requestCaptor = ArgumentCaptor.forClass(HttpRequest.class);
-      Mockito.verify(mockRemoteClient, Mockito.times(1)).execute(requestCaptor.capture());
-      RunnableTaskRequest capturedRequest = decodeTaskRequest(requestCaptor.getValue());
+      ArgumentCaptor<RunnableTaskRequest> requestCaptor =
+          ArgumentCaptor.forClass(RunnableTaskRequest.class);
+      Mockito.verify(mockExecutor, Mockito.times(1)).runTask(requestCaptor.capture());
+      RunnableTaskRequest capturedRequest = requestCaptor.getValue();
       Assert.assertEquals(
           AppConfigUpdateTask.class.getName(), capturedRequest.getClassName());
       Assert.assertEquals(
@@ -979,19 +966,14 @@ public class ApplicationLifecycleServiceTest extends AppFabricTestBase {
   public void testUpgradeUserApplicationPropagatesRemoteExecutionException() throws Exception {
     String appName = "userUpgradeExceptionApp";
     ApplicationId deployedAppId = deployUserUpgradeTestApp(appName);
-    RemoteClient mockRemoteClient = createMockTaskWorkerRemoteClient();
-    ApplicationLifecycleService service = createServiceWithRemoteClient(mockRemoteClient, true);
+    RemoteTaskExecutor mockExecutor = Mockito.mock(RemoteTaskExecutor.class);
+    ApplicationLifecycleService service = createServiceWithRemoteTaskExecutor(mockExecutor, true);
 
     try {
-      // 501 NotImplementedException -> RemoteExecutionException preserves remote class and message
-      HttpResponse notImplResponse = Mockito.mock(HttpResponse.class);
-      Mockito.when(notImplResponse.getResponseCode())
-          .thenReturn(HttpURLConnection.HTTP_NOT_IMPLEMENTED);
-      Mockito.when(notImplResponse.getResponseBodyAsString())
-          .thenReturn(new Gson().toJson(
+      // NotImplementedException -> RemoteExecutionException preserves remote class and message
+      Mockito.when(mockExecutor.runTask(Mockito.any(RunnableTaskRequest.class)))
+          .thenThrow(RemoteExecutionException.fromBasicThrowable(
               new BasicThrowable(new NotImplementedException("Update not supported"))));
-      Mockito.when(mockRemoteClient.execute(Mockito.any(HttpRequest.class)))
-          .thenReturn(notImplResponse);
       try {
         service.upgradeLatestApplication(
             deployedAppId.getAppReference(), Collections.singleton(ArtifactScope.USER), true);
@@ -1002,15 +984,10 @@ public class ApplicationLifecycleServiceTest extends AppFabricTestBase {
         Assert.assertEquals("Update not supported", e.getMessage());
       }
 
-      // 400 InvalidArtifactException -> RemoteExecutionException preserves remote class and message
-      HttpResponse badReqResponse = Mockito.mock(HttpResponse.class);
-      Mockito.when(badReqResponse.getResponseCode())
-          .thenReturn(HttpURLConnection.HTTP_BAD_REQUEST);
-      Mockito.when(badReqResponse.getResponseBodyAsString())
-          .thenReturn(new Gson().toJson(
+      // InvalidArtifactException -> RemoteExecutionException preserves remote class and message
+      Mockito.when(mockExecutor.runTask(Mockito.any(RunnableTaskRequest.class)))
+          .thenThrow(RemoteExecutionException.fromBasicThrowable(
               new BasicThrowable(new InvalidArtifactException("Bad artifact config"))));
-      Mockito.when(mockRemoteClient.execute(Mockito.any(HttpRequest.class)))
-          .thenReturn(badReqResponse);
       try {
         service.upgradeLatestApplication(
             deployedAppId.getAppReference(), Collections.singleton(ArtifactScope.USER), true);
@@ -1021,15 +998,10 @@ public class ApplicationLifecycleServiceTest extends AppFabricTestBase {
         Assert.assertEquals("Bad artifact config", e.getMessage());
       }
 
-      // 400 NotFoundException -> RemoteExecutionException preserves remote class and message
-      HttpResponse notFoundResponse = Mockito.mock(HttpResponse.class);
-      Mockito.when(notFoundResponse.getResponseCode())
-          .thenReturn(HttpURLConnection.HTTP_BAD_REQUEST);
-      Mockito.when(notFoundResponse.getResponseBodyAsString())
-          .thenReturn(new Gson().toJson(
+      // NotFoundException -> RemoteExecutionException preserves remote class and message
+      Mockito.when(mockExecutor.runTask(Mockito.any(RunnableTaskRequest.class)))
+          .thenThrow(RemoteExecutionException.fromBasicThrowable(
               new BasicThrowable(new NotFoundException("Plugin not found"))));
-      Mockito.when(mockRemoteClient.execute(Mockito.any(HttpRequest.class)))
-          .thenReturn(notFoundResponse);
       try {
         service.upgradeLatestApplication(
             deployedAppId.getAppReference(), Collections.singleton(ArtifactScope.USER), true);
@@ -1040,15 +1012,10 @@ public class ApplicationLifecycleServiceTest extends AppFabricTestBase {
         Assert.assertEquals("Plugin not found", e.getMessage());
       }
 
-      // 500 RuntimeException -> RemoteExecutionException preserves remote class and message
-      HttpResponse internalResponse = Mockito.mock(HttpResponse.class);
-      Mockito.when(internalResponse.getResponseCode())
-          .thenReturn(HttpURLConnection.HTTP_INTERNAL_ERROR);
-      Mockito.when(internalResponse.getResponseBodyAsString())
-          .thenReturn(new Gson().toJson(
+      // RuntimeException -> RemoteExecutionException preserves remote class and message
+      Mockito.when(mockExecutor.runTask(Mockito.any(RunnableTaskRequest.class)))
+          .thenThrow(RemoteExecutionException.fromBasicThrowable(
               new BasicThrowable(new RuntimeException("unexpected crash"))));
-      Mockito.when(mockRemoteClient.execute(Mockito.any(HttpRequest.class)))
-          .thenReturn(internalResponse);
       try {
         service.upgradeLatestApplication(
             deployedAppId.getAppReference(), Collections.singleton(ArtifactScope.USER), true);
@@ -1066,17 +1033,14 @@ public class ApplicationLifecycleServiceTest extends AppFabricTestBase {
   @Test
   public void testUpgradeUserApplicationEmptyRemoteResponseFails() throws Exception {
     String appName = "userUpgradeEmptyRespApp";
-    RemoteClient mockRemoteClient = createMockTaskWorkerRemoteClient();
-    ApplicationLifecycleService service = createServiceWithRemoteClient(mockRemoteClient, true);
+    RemoteTaskExecutor mockExecutor = Mockito.mock(RemoteTaskExecutor.class);
+    ApplicationLifecycleService service = createServiceWithRemoteTaskExecutor(mockExecutor, true);
     ApplicationId deployedAppId = deployUserUpgradeTestApp(appName);
 
     try {
       for (byte[] emptyPayload : Arrays.asList(null, new byte[0])) {
-        HttpResponse mockResponse = Mockito.mock(HttpResponse.class);
-        Mockito.when(mockResponse.getResponseCode()).thenReturn(HttpURLConnection.HTTP_OK);
-        Mockito.when(mockResponse.getUncompressedResponseBody()).thenReturn(emptyPayload);
-        Mockito.when(mockRemoteClient.execute(Mockito.any(HttpRequest.class)))
-            .thenReturn(mockResponse);
+        Mockito.when(mockExecutor.runTask(Mockito.any(RunnableTaskRequest.class)))
+            .thenReturn(emptyPayload);
         try {
           service.upgradeLatestApplication(
               deployedAppId.getAppReference(), Collections.singleton(ArtifactScope.USER), true);
@@ -1091,22 +1055,14 @@ public class ApplicationLifecycleServiceTest extends AppFabricTestBase {
     }
   }
 
-  private RemoteClient createMockTaskWorkerRemoteClient() {
-    RemoteClient mockRemoteClient = Mockito.mock(RemoteClient.class);
-    Mockito.when(mockRemoteClient.requestBuilder(Mockito.eq(HttpMethod.POST), Mockito.anyString()))
-        .thenAnswer(inv -> HttpRequest.builder(
-            inv.getArgument(0), new URL("http://localhost" + inv.getArgument(1))));
-    return mockRemoteClient;
-  }
-
-  private ApplicationLifecycleService createServiceWithRemoteClient(
-      RemoteClient remoteClient, boolean poolEnabled) {
+  private ApplicationLifecycleService createServiceWithRemoteTaskExecutor(
+      RemoteTaskExecutor remoteTaskExecutor, boolean poolEnabled) {
     CConfiguration serviceConf = CConfiguration.copy(cConf);
     serviceConf.setBoolean(Constants.TaskWorker.POOL_ENABLE, poolEnabled);
-    RemoteClientFactory mockRemoteClientFactory = Mockito.mock(RemoteClientFactory.class);
-    Mockito.when(mockRemoteClientFactory.createRemoteClient(
-            Mockito.eq(Constants.Service.TASK_WORKER), Mockito.any(), Mockito.anyString()))
-        .thenReturn(remoteClient);
+    RemoteTaskExecutorFactory mockFactory = Mockito.mock(RemoteTaskExecutorFactory.class);
+    Mockito.when(mockFactory.create(
+            Mockito.eq(RemoteTaskExecutor.Type.TASK_WORKER), Mockito.any()))
+        .thenReturn(remoteTaskExecutor);
     return new ApplicationLifecycleService(
         serviceConf,
         getInjector().getInstance(Store.class),
@@ -1126,19 +1082,7 @@ public class ApplicationLifecycleServiceTest extends AppFabricTestBase {
         getInjector().getInstance(Impersonator.class),
         getInjector().getInstance(CapabilityReader.class),
         getInjector().getInstance(MetricsCollectionService.class),
-        mockRemoteClientFactory,
-        getInjector().getInstance(
-            Key.get(AeadCipher.class,
-                Names.named(UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION))));
-  }
-
-  private RunnableTaskRequest decodeTaskRequest(HttpRequest httpRequest) throws IOException {
-    boolean compressed = cConf.getBoolean(Constants.TaskWorker.COMPRESSION_ENABLED);
-    try (InputStream rawStream = httpRequest.getBody().getInput();
-        InputStream stream = compressed ? new GZIPInputStream(rawStream) : rawStream;
-        Reader reader = new InputStreamReader(stream, StandardCharsets.UTF_8)) {
-      return new Gson().fromJson(reader, RunnableTaskRequest.class);
-    }
+        mockFactory);
   }
 
   private ApplicationId deployUserUpgradeTestApp(String appName) throws Exception {

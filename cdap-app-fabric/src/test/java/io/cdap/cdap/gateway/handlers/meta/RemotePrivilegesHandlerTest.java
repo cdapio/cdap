@@ -17,12 +17,18 @@
 package io.cdap.cdap.gateway.handlers.meta;
 
 import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
+import com.google.gson.reflect.TypeToken;
 import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.HttpExceptionHandler;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
 import io.cdap.cdap.common.internal.guava.ClassPath;
 import io.cdap.cdap.common.internal.remote.MethodArgument;
+import io.cdap.cdap.common.security.auth.CallerTrustTier;
+import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
+import io.cdap.cdap.common.security.auth.VerifiedCaller;
+import io.cdap.cdap.proto.codec.EntityIdTypeAdapter;
 import io.cdap.cdap.proto.id.EntityId;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.security.Authorizable;
@@ -30,14 +36,18 @@ import io.cdap.cdap.proto.security.GrantedPermission;
 import io.cdap.cdap.proto.security.Permission;
 import io.cdap.cdap.proto.security.Principal;
 import io.cdap.cdap.proto.security.Role;
+import io.cdap.cdap.proto.security.VisibilityRequest;
+import io.cdap.cdap.security.spi.authorization.AuthorizationResponse;
 import io.cdap.cdap.security.spi.authorization.NoOpAccessController;
 import io.cdap.cdap.security.spi.authorization.PermissionManager;
+import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.common.http.HttpMethod;
 import io.cdap.common.http.HttpRequest;
 import io.cdap.common.http.HttpRequests;
 import io.cdap.common.http.HttpResponse;
 import io.cdap.http.NettyHttpService;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.Type;
 import java.net.InetSocketAddress;
 import java.net.URL;
 import java.security.CodeSource;
@@ -47,6 +57,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -88,7 +99,9 @@ public class RemotePrivilegesHandlerTest {
   @BeforeClass
   public static void setup() throws Exception {
     RemotePrivilegesHandler handler = new RemotePrivilegesHandler(permissionManager,
-        new NoOpAccessController());
+        new NoOpAccessController(),
+        allowedTiers -> new VerifiedCaller.Builder(
+            CallerTrustTier.SYSTEM, "system").build());
     httpService = NettyHttpService.builder("RemotePrivilegesHandlerTest")
         .setHttpHandlers(handler)
         .setExceptionHandler(new HttpExceptionHandler())
@@ -222,6 +235,115 @@ public class RemotePrivilegesHandlerTest {
   }
 
   /**
+   * Verifies that {@code /isVisible} always includes every requested {@link EntityId} in the
+   * returned status map (marking non-visible entities {@code UNAUTHORIZED}) so
+   * {@code RemoteAccessEnforcer.loadVisibility} never sees a missing entry.
+   */
+  @Test
+  public void testIsVisiblePopulatesEveryRequestedEntityIncludingUnauthorized() throws Exception {
+    NamespaceId visibleNs = new NamespaceId("visibleNs");
+    NamespaceId hiddenNs = new NamespaceId("hiddenNs");
+
+    RemotePrivilegesHandler filteringHandler = new RemotePrivilegesHandler(
+        permissionManager,
+        new NoOpAccessController() {
+          @Override
+          public Set<? extends EntityId> isVisible(Set<? extends EntityId> entityIds,
+              Principal principal) {
+            return Collections.singleton(visibleNs);
+          }
+        },
+        allowedTiers -> new VerifiedCaller.Builder(
+            CallerTrustTier.SYSTEM, "system").build());
+
+    NettyHttpService svc = NettyHttpService.builder("RemotePrivilegesIsVisibleTest")
+        .setHttpHandlers(filteringHandler)
+        .setExceptionHandler(new HttpExceptionHandler())
+        .build();
+    svc.start();
+    try {
+      InetSocketAddress addr = svc.getBindAddress();
+      URL url = new URL(String.format("http://%s:%d/v1/execute/isVisible",
+          addr.getHostName(), addr.getPort()));
+      Gson entityGson = new GsonBuilder()
+          .registerTypeAdapter(EntityId.class, new EntityIdTypeAdapter())
+          .enableComplexMapKeySerialization()
+          .create();
+      VisibilityRequest visReq =
+          new VisibilityRequest(
+              new Principal("alice", Principal.PrincipalType.USER),
+              new HashSet<>(Arrays.asList(visibleNs, hiddenNs)));
+      String body = entityGson.toJson(visReq);
+      HttpResponse response = HttpRequests.execute(
+          HttpRequest.builder(HttpMethod.POST, url).withBody(body).build(),
+          new DefaultHttpRequestConfig(false));
+      Assert.assertEquals(response.getResponseBodyAsString(), 200, response.getResponseCode());
+      String respBody = response.getResponseBodyAsString();
+      Type mapType = new TypeToken<Map<EntityId, AuthorizationResponse>>() { }.getType();
+      Map<EntityId, AuthorizationResponse> parsed = entityGson.fromJson(respBody, mapType);
+      Assert.assertEquals(2, parsed.size());
+      Assert.assertEquals(AuthorizationResponse.AuthorizationStatus.NOT_REQUIRED,
+          parsed.get(visibleNs).isAuthorized());
+      Assert.assertEquals(AuthorizationResponse.AuthorizationStatus.UNAUTHORIZED,
+          parsed.get(hiddenNs).isAuthorized());
+    } finally {
+      svc.stop();
+    }
+  }
+
+  @Test
+  public void testRuntimeTierAllowedForReadChecksAndDeniedForMutations() throws Exception {
+    NamespaceId targetNs = new NamespaceId("ns1");
+    InternalCallAuthorizer runtimeAuthorizer = allowedTiers -> {
+      if (!allowedTiers.contains(CallerTrustTier.RUNTIME)) {
+        throw new UnauthorizedException("RUNTIME tier denied");
+      }
+      return new VerifiedCaller.Builder(CallerTrustTier.RUNTIME, "runtime").build();
+    };
+    RemotePrivilegesHandler runtimeHandler = new RemotePrivilegesHandler(
+        new NoOpAccessController(),
+        new NoOpAccessController(),
+        runtimeAuthorizer);
+    NettyHttpService svc = NettyHttpService.builder("RemotePrivilegesTierSplitTest")
+        .setHttpHandlers(runtimeHandler)
+        .setExceptionHandler(new HttpExceptionHandler())
+        .build();
+    svc.start();
+    try {
+      InetSocketAddress addr = svc.getBindAddress();
+      URL visUrl = new URL(String.format("http://%s:%d/v1/execute/isVisible",
+          addr.getHostName(), addr.getPort()));
+      Gson entityGson = new GsonBuilder()
+          .registerTypeAdapter(EntityId.class, new EntityIdTypeAdapter())
+          .enableComplexMapKeySerialization()
+          .create();
+      VisibilityRequest visReq = new VisibilityRequest(
+          new Principal("alice", Principal.PrincipalType.USER),
+          Collections.singleton(targetNs));
+      HttpResponse visResp = HttpRequests.execute(
+          HttpRequest.builder(HttpMethod.POST, visUrl).withBody(entityGson.toJson(visReq)).build(),
+          new DefaultHttpRequestConfig(false));
+      Assert.assertEquals(200, visResp.getResponseCode());
+
+      URL grantUrl = new URL(String.format("http://%s:%d/v1/execute/grant",
+          addr.getHostName(), addr.getPort()));
+      HttpResponse grantResp = HttpRequests.execute(
+          HttpRequest.builder(HttpMethod.POST, grantUrl).withBody("[]").build(),
+          new DefaultHttpRequestConfig(false));
+      Assert.assertEquals(403, grantResp.getResponseCode());
+
+      URL listUrl = new URL(String.format("http://%s:%d/v1/execute/listPrivileges",
+          addr.getHostName(), addr.getPort()));
+      HttpResponse listResp = HttpRequests.execute(
+          HttpRequest.builder(HttpMethod.POST, listUrl).withBody("[]").build(),
+          new DefaultHttpRequestConfig(false));
+      Assert.assertEquals(403, listResp.getResponseCode());
+    } finally {
+      svc.stop();
+    }
+  }
+
+  /**
    * Returns one JSON-encoded {@link MethodArgument} with the given type and raw JSON value.
    */
   private static String argument(String type, String valueJson) {
@@ -234,6 +356,20 @@ public class RemotePrivilegesHandlerTest {
         .withBody(body)
         .build();
     return HttpRequests.execute(request, new DefaultHttpRequestConfig(false));
+  }
+
+  @Test
+  public void testEnforceAndIsVisibleRejectNullOrMalformedPayloadsWithBadRequest() throws Exception {
+    for (String endpoint : new String[]{"enforce", "isVisible"}) {
+      for (String badBody : new String[]{"", "null", "{}", "{not-json"}) {
+        HttpRequest req = HttpRequest.builder(HttpMethod.POST, new URL(baseUrl, endpoint))
+            .withBody(badBody)
+            .build();
+        HttpResponse resp = HttpRequests.execute(req, new DefaultHttpRequestConfig(false));
+        Assert.assertEquals("Expected 400 for " + endpoint + " body=" + badBody,
+            400, resp.getResponseCode());
+      }
+    }
   }
 
   /**

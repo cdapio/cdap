@@ -29,19 +29,16 @@ import javax.annotation.Nullable;
  */
 public class GcpWorkloadIdentityInternalAuthenticator implements InternalAuthenticator {
 
-  private volatile GcpMetadataTaskContext gcpMetadataTaskContext;
+  @Nullable
+  private final GcpMetadataTaskContext gcpMetadataTaskContext;
 
   /**
    * Constructs the {@link GcpWorkloadIdentityInternalAuthenticator}.
+   *
+   * @param gcpMetadataTaskContext immutable task context providing caller headers, or {@code null}
    */
-  public GcpWorkloadIdentityInternalAuthenticator(GcpMetadataTaskContext gcpMetadataTaskContext) {
-    this.gcpMetadataTaskContext = gcpMetadataTaskContext;
-  }
-
-  /**
-   * Sets the {@link GcpMetadataTaskContext}.
-   */
-  public void setGcpMetadataTaskContext(@Nullable GcpMetadataTaskContext gcpMetadataTaskContext) {
+  public GcpWorkloadIdentityInternalAuthenticator(
+      @Nullable GcpMetadataTaskContext gcpMetadataTaskContext) {
     this.gcpMetadataTaskContext = gcpMetadataTaskContext;
   }
 

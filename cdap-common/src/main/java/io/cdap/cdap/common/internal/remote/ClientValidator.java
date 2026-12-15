@@ -26,6 +26,11 @@ import io.netty.handler.codec.http.HttpResponseStatus;
 public interface ClientValidator {
 
   /**
+   * Shared no-op validator admitting all requests when internal authentication is disabled.
+   */
+  ClientValidator NO_OP = request -> HttpResponseStatus.OK;
+
+  /**
    * Checks whether the client that sent the given request is authorized to execute a task.
    *
    * @param request the incoming HTTP request

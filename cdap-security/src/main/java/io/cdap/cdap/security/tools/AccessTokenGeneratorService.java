@@ -28,26 +28,34 @@ import io.cdap.cdap.common.HttpExceptionHandler;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
+import io.cdap.cdap.common.guice.NoOpAuditLogModule;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.runtime.DaemonMain;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.security.auth.AccessToken;
 import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HttpResponder;
 import io.cdap.http.NettyHttpService;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.EnumSet;
+import java.util.Set;
 import javax.ws.rs.DefaultValue;
 import javax.ws.rs.GET;
 import javax.ws.rs.Path;
@@ -120,6 +128,9 @@ public class AccessTokenGeneratorService extends DaemonMain {
   @Path(Constants.Gateway.INTERNAL_API_VERSION_3 + "/accesstoken")
   public static class TokenGeneratorHttpHandler extends AbstractHttpHandler {
 
+    private static final Set<UserIdentity.IdentifierType> ALLOWED_IDENTIFIER_TYPES =
+        EnumSet.of(UserIdentity.IdentifierType.INTERNAL, UserIdentity.IdentifierType.EXTERNAL);
+
     private final CConfiguration cConf;
     private final TokenManager tokenManager;
     private final Codec<AccessToken> tokenCodec;
@@ -132,23 +143,43 @@ public class AccessTokenGeneratorService extends DaemonMain {
       this.tokenCodec = tokenCodec;
     }
 
+    /**
+     * Generates a signed access token restricted strictly to {@code INTERNAL} or {@code EXTERNAL}
+     * identifier types (rejecting worker, preview, runtime, and delegation token types).
+     */
     @GET
     @Path("/")
     public void getToken(FullHttpRequest request, HttpResponder responder,
         @QueryParam("username") String username,
         @QueryParam("identifierType") @DefaultValue("INTERNAL") String identifierType)
         throws IOException, BadRequestException {
+      String trimmedUsername = username == null ? null : username.trim();
+      if (trimmedUsername == null || trimmedUsername.isEmpty()) {
+        throw new BadRequestException("Query parameter 'username' must not be empty.");
+      }
       UserIdentity.IdentifierType type;
       try {
-        type = UserIdentity.IdentifierType.valueOf(identifierType);
+        type = UserIdentity.IdentifierType.valueOf(identifierType.trim());
       } catch (IllegalArgumentException e) {
         throw new BadRequestException(String.format("Invalid identifierType. Valid values: %s",
-            Joiner.on(',').join(UserIdentity.IdentifierType.values())));
+            Joiner.on(',').join(ALLOWED_IDENTIFIER_TYPES)));
+      }
+      if (!ALLOWED_IDENTIFIER_TYPES.contains(type)) {
+        throw new BadRequestException(String.format("Invalid identifierType. Valid values: %s",
+            Joiner.on(',').join(ALLOWED_IDENTIFIER_TYPES)));
+      }
+      if (type == UserIdentity.IdentifierType.INTERNAL
+          && Constants.Security.Authentication.RUNTIME_IDENTITY.equals(trimmedUsername)) {
+        throw new BadRequestException("Cannot mint INTERNAL token for reserved runtime identity.");
       }
       long expirationTime = cConf.getLong(Constants.Security.TOKEN_EXPIRATION);
+      if (expirationTime <= 0L) {
+        throw new BadRequestException("Configured token expiration time must be positive.");
+      }
       long issueTime = System.currentTimeMillis();
-      long expireTime = issueTime + expirationTime;
-      UserIdentity userIdentity = new UserIdentity(username, type,
+      long expireTime = Long.MAX_VALUE - issueTime < expirationTime
+          ? Long.MAX_VALUE : issueTime + expirationTime;
+      UserIdentity userIdentity = new UserIdentity(trimmedUsername, type,
           Collections.emptyList(),
           issueTime, expireTime);
       AccessToken token = tokenManager.signIdentifier(userIdentity);
@@ -161,6 +192,9 @@ public class AccessTokenGeneratorService extends DaemonMain {
     return Guice.createInjector(
         new ConfigModule(cConf),
         new IOModule(),
+        new NoOpAuditLogModule(),
+        new UserCredentialAeadEncryptionModule(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new AbstractModule() {
           @Override
           protected void configure() {
@@ -210,16 +244,39 @@ public class AccessTokenGeneratorService extends DaemonMain {
       cConf.setInt(EXEC_POOL_SIZE_CONFIG, (int) commandLine.getParsedOptionValue("e"));
     }
     if (commandLine.hasOption("t")) {
-      cConf.setInt(Constants.Security.TOKEN_EXPIRATION,
-          (int) commandLine.getParsedOptionValue("e"));
+      int expiration = (int) commandLine.getParsedOptionValue("t");
+      if (expiration <= 0) {
+        throw new IllegalArgumentException("Token expiration time must be positive.");
+      }
+      cConf.setInt(Constants.Security.TOKEN_EXPIRATION, expiration);
+    }
+
+    String configuredHost = cConf.getTrimmed(ADDRESS_CONFIG);
+    String bindHost = (configuredHost == null || configuredHost.isEmpty())
+        ? ADDRESS_DEFAULT : configuredHost;
+    InetAddress[] bindAddresses = InetAddress.getAllByName(bindHost);
+    if (bindAddresses.length == 0) {
+      throw new IllegalArgumentException(
+          String.format("AccessTokenGeneratorService bind address '%s' resolved to no addresses.",
+              bindHost));
+    }
+    for (InetAddress bindAddress : bindAddresses) {
+      if (!bindAddress.isLoopbackAddress()) {
+        throw new IllegalArgumentException(
+            String.format("AccessTokenGeneratorService must bind strictly to a loopback address "
+                + "(got '%s' -> '%s').", bindHost, bindAddress.getHostAddress()));
+      }
     }
 
     Injector injector = createInjector(cConf);
 
     this.handler = injector.getInstance(TokenGeneratorHttpHandler.class);
     SConfiguration sConf = injector.getInstance(SConfiguration.class);
-    NettyHttpService.Builder builder = NettyHttpService.builder("accesstoken.generator")
-        .setHost(cConf.get(ADDRESS_CONFIG, ADDRESS_DEFAULT))
+    CommonNettyHttpServiceFactory serviceFactory =
+        injector.getInstance(CommonNettyHttpServiceFactory.class);
+    NettyHttpService.Builder builder = serviceFactory.builder("accesstoken.generator",
+            ChannelAuthenticationMode.LOOPBACK_LOCAL)
+        .setHost(bindHost)
         .setPort(cConf.getInt(PORT_CONFIG, PORT_DEFAULT))
         .setExecThreadPoolSize(cConf.getInt(EXEC_POOL_SIZE_CONFIG, EXEC_POOL_SIZE_DEFAULT))
         .setWorkerThreadPoolSize(cConf.getInt(WORKER_POOL_SIZE_CONFIG, WORKER_POOL_SIZE_DEFAULT))

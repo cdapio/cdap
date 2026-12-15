@@ -52,6 +52,7 @@ import io.cdap.cdap.common.conf.Constants.Service;
 import io.cdap.cdap.common.encryption.guice.DataStorageAeadEncryptionModule;
 import io.cdap.cdap.common.feature.DefaultFeatureFlagsProvider;
 import io.cdap.cdap.common.guice.RemoteAuthenticatorModules;
+import io.cdap.cdap.common.internal.remote.RemoteTaskExecutorModule;
 import io.cdap.cdap.common.runtime.RuntimeModule;
 import io.cdap.cdap.common.utils.Networks;
 import io.cdap.cdap.config.guice.ConfigStoreModule;
@@ -442,6 +443,7 @@ public final class AppFabricServiceRuntimeModule extends RuntimeModule {
               .build(Key.get(ConfiguratorFactory.class,
                   Names.named(AppFabric.FACTORY_IMPLEMENTATION_LOCAL)))
       );
+      install(new RemoteTaskExecutorModule());
       install(
           new FactoryModuleBuilder()
               .implement(Configurator.class, RemoteConfigurator.class)
@@ -510,7 +512,7 @@ public final class AppFabricServiceRuntimeModule extends RuntimeModule {
         Multibinder<HttpHandler> handlerBinder = Multibinder.newSetBinder(
             binder(), HttpHandler.class, Names.named(Constants.AppFabric.SERVER_HANDLERS_BINDING));
 
-        CommonHandlers.add(handlerBinder);
+        CommonHandlers.add(handlerBinder, Constants.Service.APP_FABRIC_HTTP);
         handlerBinder.addBinding().to(ConfigHandler.class);
         handlerBinder.addBinding().to(VersionHandler.class);
         handlerBinder.addBinding().to(UsageHandler.class);
@@ -570,7 +572,7 @@ public final class AppFabricServiceRuntimeModule extends RuntimeModule {
 
         Multibinder<HttpHandler> processorHandlerBinder = Multibinder.newSetBinder(
             binder(), HttpHandler.class, Names.named(AppFabric.PROCESSOR_HANDLERS_BINDING));
-        CommonHandlers.add(processorHandlerBinder);
+        CommonHandlers.add(processorHandlerBinder, Constants.Service.APP_FABRIC_PROCESSOR);
         processorHandlerBinder.addBinding().to(ProgramRuntimeHttpHandler.class);
         processorHandlerBinder.addBinding().to(BootstrapHttpHandler.class);
         processorHandlerBinder.addBinding().to(ProgramScheduleHttpHandler.class);

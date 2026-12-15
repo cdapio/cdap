@@ -25,8 +25,7 @@ import io.cdap.cdap.app.guice.ProgramRunnerRuntimeModule;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
-import io.cdap.cdap.common.encryption.AeadCipher;
-import io.cdap.cdap.common.encryption.NoOpAeadCipher;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
@@ -50,6 +49,8 @@ import io.cdap.cdap.metrics.guice.MetricsClientRuntimeModule;
 import io.cdap.cdap.metrics.guice.MetricsHandlerModule;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.authorization.AuthorizationEnforcementModule;
+import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.guice.SecureStoreServerModule;
 import java.io.File;
 import javax.annotation.Nullable;
@@ -86,8 +87,9 @@ public final class AppFabricTestModule extends AbstractModule {
 
   @Override
   protected void configure() {
-    bind(AeadCipher.class).annotatedWith(Names.named("UserCredentialEncryption")).to(
-        NoOpAeadCipher.class);
+    install(new UserCredentialAeadEncryptionModule());
+    install(new CoreSecurityRuntimeModule().getInMemoryModules());
+    install(new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT));
     install(new DataFabricModules().getInMemoryModules());
     install(new DataSetsModules().getStandaloneModules());
     install(new TransactionExecutorModule());
