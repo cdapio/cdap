@@ -23,11 +23,15 @@ import io.cdap.cdap.api.metrics.MetricsCollectionService;
 import io.cdap.cdap.api.service.worker.RunnableTaskContext;
 import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
 import io.cdap.cdap.common.BadRequestException;
+import io.cdap.cdap.common.ForbiddenException;
 import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.NotImplementedException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.Constants.TaskWorker;
+import io.cdap.cdap.common.security.auth.EndpointAuth;
+import io.cdap.cdap.common.security.auth.WorkerRoleTokenSupplier;
+import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.common.utils.GcpMetadataTaskContextUtil;
 import io.cdap.cdap.proto.BasicThrowable;
 import io.cdap.cdap.proto.codec.BasicThrowableCodec;
@@ -50,6 +54,7 @@ import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.IOException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -139,9 +144,31 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       DiscoveryServiceClient discoveryServiceClient, Consumer<String> stopper,
       MetricsCollectionService metricsCollectionService,
       ClientValidator clientValidator) {
+    this(cConf, discoveryService, discoveryServiceClient, stopper, metricsCollectionService,
+        clientValidator, null);
+  }
+
+  /**
+   * Constructs the {@link TaskWorkerHttpHandlerInternal} sharing the pod's singleton
+   * {@link WorkerRoleTokenSupplier}.
+   *
+   * @param cConf cluster configuration
+   * @param discoveryService discovery service
+   * @param discoveryServiceClient discovery service client
+   * @param stopper shutdown callback
+   * @param metricsCollectionService metrics collection service
+   * @param clientValidator validator verifying caller client tokens before admitting tasks
+   * @param workerRoleTokenSupplier optional singleton worker role token supplier
+   */
+  public TaskWorkerHttpHandlerInternal(CConfiguration cConf,
+      DiscoveryService discoveryService,
+      DiscoveryServiceClient discoveryServiceClient, Consumer<String> stopper,
+      MetricsCollectionService metricsCollectionService,
+      ClientValidator clientValidator,
+      @Nullable WorkerRoleTokenSupplier workerRoleTokenSupplier) {
     this(cConf,
         new RunnableTaskLauncher(cConf, discoveryService, discoveryServiceClient,
-            metricsCollectionService),
+            metricsCollectionService, workerRoleTokenSupplier),
         stopper, metricsCollectionService, clientValidator);
   }
 
@@ -262,6 +289,9 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
    */
   @POST
   @Path("/run")
+  @EndpointAuth(
+      workerExternal = {WorkerScope.TASK_WORKER},
+      workerDelegation = {WorkerScope.TASK_WORKER})
   public void run(FullHttpRequest request, HttpResponder responder) {
     if (!validateClient(request, responder,
         "Only CDAP system services can run tasks on task workers")) {
@@ -290,6 +320,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
     }
 
     long startTime = System.currentTimeMillis();
+    String taskId = request.headers().get(Constants.Security.Headers.TASK_ID);
     RunnableTaskRequest runnableTaskRequest;
     RunnableTaskContext runnableTaskContext;
     NamespaceId namespaceId;
@@ -299,20 +330,28 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       runnableTaskRequest = GSON.fromJson(
           request.content().toString(StandardCharsets.UTF_8),
           RunnableTaskRequest.class);
+      if (runnableTaskRequest == null) {
+        throw new IllegalArgumentException("Missing RunnableTaskRequest payload");
+      }
       runnableTaskContext = new RunnableTaskContext(runnableTaskRequest);
       namespaceId = new NamespaceId(getTaskNamespace(runnableTaskRequest));
+      validateHeaderNamespaceMatchesBody(request, namespaceId);
+    } catch (ForbiddenException ex) {
+      LOG.debug("Rejected task {} due to namespace header/body mismatch: {}",
+          taskId, ex.getMessage());
+      failTask(responder, HttpResponseStatus.FORBIDDEN, ex, startTime, null, false);
+      return;
     } catch (Exception ex) {
-      LOG.error("Failed to run task {}",
-          request.content().toString(StandardCharsets.UTF_8), ex);
+      LOG.error("Failed to parse task request (taskId={})", taskId, ex);
       failTask(responder, HttpResponseStatus.INTERNAL_SERVER_ERROR, ex, startTime, null, false);
       return;
     }
 
     try {
       launchAndRespond(request, responder, startTime, runnableTaskRequest, runnableTaskContext,
-          () -> GcpMetadataTaskContextUtil.setGcpMetadataTaskContext(namespaceId, cConf));
+          () -> GcpMetadataTaskContextUtil.setGcpMetadataTaskContext(namespaceId, cConf, taskId));
     } finally {
-      clearCredentialAfterUnleasedTask(namespaceId);
+      clearCredentialAfterUnleasedTask(namespaceId, taskId);
     }
   }
 
@@ -334,6 +373,7 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
     }
 
     long startTime = System.currentTimeMillis();
+    String taskId = request.headers().get(Constants.Security.Headers.TASK_ID);
     RunnableTaskRequest runnableTaskRequest;
     RunnableTaskContext runnableTaskContext;
     LeaseManager.AdmissionStatus status;
@@ -343,14 +383,22 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       runnableTaskRequest = GSON.fromJson(
           request.content().toString(StandardCharsets.UTF_8),
           RunnableTaskRequest.class);
+      if (runnableTaskRequest == null) {
+        throw new IllegalArgumentException("Missing RunnableTaskRequest payload");
+      }
       runnableTaskContext = new RunnableTaskContext(runnableTaskRequest);
       NamespaceId namespaceId = new NamespaceId(getTaskNamespace(runnableTaskRequest));
+      validateHeaderNamespaceMatchesBody(request, namespaceId);
       // LeaseManager checks mustRestart atomically inside its short monitor before
       // transitioning to INITIALIZING/ACTIVE, while running sidecar HTTP I/O outside the lock.
-      status = leaseManager.admitTask(namespaceId);
+      status = leaseManager.admitTask(namespaceId, taskId);
+    } catch (ForbiddenException ex) {
+      LOG.debug("Rejected leased task {} due to namespace header/body mismatch: {}",
+          taskId, ex.getMessage());
+      failTask(responder, HttpResponseStatus.FORBIDDEN, ex, startTime, null, false);
+      return;
     } catch (Exception ex) {
-      LOG.error("Failed to admit task {}",
-          request.content().toString(StandardCharsets.UTF_8), ex);
+      LOG.error("Failed to admit task (taskId={})", taskId, ex);
       // A null request tells the completion consumer there is no lease to release.
       failTask(responder, HttpResponseStatus.INTERNAL_SERVER_ERROR, ex, startTime, null, false);
       return;
@@ -364,6 +412,35 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
     }
 
     launchAndRespond(request, responder, startTime, runnableTaskRequest, runnableTaskContext, null);
+  }
+
+  /**
+   * Verifies that the authenticated {@code X-CDAP-Namespace} header matches the namespace declared
+   * in the JSON {@link RunnableTaskRequest} body so an attacker cannot desynchronize dispatch
+   * admission or lease routing from the executed task payload.
+   */
+  private void validateHeaderNamespaceMatchesBody(FullHttpRequest request,
+      NamespaceId bodyNamespace) throws ForbiddenException {
+    List<String> headerValues =
+        request.headers().getAll(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE);
+    boolean internalAuthEnabled = cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED);
+    if (headerValues.isEmpty()) {
+      if (internalAuthEnabled) {
+        throw new ForbiddenException(
+            "Missing required " + Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE + " header");
+      }
+      return;
+    }
+    if (headerValues.size() != 1) {
+      throw new ForbiddenException(
+          "Duplicate " + Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE + " header");
+    }
+    String headerNamespace = headerValues.get(0);
+    if (headerNamespace == null || !headerNamespace.equals(bodyNamespace.getNamespace())) {
+      throw new ForbiddenException(
+          "Header " + Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE
+              + " does not match task request namespace");
+    }
   }
 
   @FunctionalInterface
@@ -405,8 +482,9 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
       failTask(responder, HttpResponseStatus.NOT_IMPLEMENTED,
           new NotImplementedException(ex.getMessage()), startTime, runnableTaskRequest, true);
     } catch (Exception ex) {
-      LOG.error("Failed to run task {}",
-          request.content().toString(StandardCharsets.UTF_8), ex);
+      LOG.error("Failed to run task class {} (taskId={})",
+          runnableTaskRequest.getClassName(),
+          request.headers().get(Constants.Security.Headers.TASK_ID), ex);
       // Potentially ran user code, hence terminate the runner.
       failTask(responder, HttpResponseStatus.INTERNAL_SERVER_ERROR, ex, startTime,
           runnableTaskRequest, true);
@@ -470,9 +548,9 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
    * fails, the worker is restarted so the credential does not outlive the namespace that provisioned
    * it.
    */
-  private void clearCredentialAfterUnleasedTask(NamespaceId namespaceId) {
+  private void clearCredentialAfterUnleasedTask(NamespaceId namespaceId, @Nullable String taskId) {
     try {
-      GcpMetadataTaskContextUtil.clearGcpMetadataTaskContext(cConf);
+      GcpMetadataTaskContextUtil.clearGcpMetadataTaskContext(cConf, taskId);
     } catch (IOException e) {
       // The task's completion releases its slot, possibly later; failing here must not release it
       // again.
@@ -564,6 +642,10 @@ public class TaskWorkerHttpHandlerInternal extends AbstractHttpHandler {
    */
   @GET
   @Path("/token")
+  // Verified below via clientValidator (X-CDAP-Worker-Client-Token TASK_DISPATCH token checked by
+  // the ArtifactLocalizer sidecar), because TaskWorker has no TokenManager signing key and token
+  // callers do not present w1: task-delegation X-CDAP-Runtime-Token headers.
+  @EndpointAuth(allowAnonymous = true)
   public void token(io.netty.handler.codec.http.HttpRequest request,
       HttpResponder responder) {
     if (!validateClient(request, responder,

@@ -25,7 +25,7 @@ import io.cdap.cdap.sourcecontrol.operationrunner.SourceControlOperationRunner;
  *  Guice module for source control management classes.
  */
 public class SourceControlModule extends AbstractModule {
-  
+
   @Override
   protected void configure() {
     bind(SourceControlOperationRunner.class).toProvider(SourceControlOperationRunnerProvider.class);

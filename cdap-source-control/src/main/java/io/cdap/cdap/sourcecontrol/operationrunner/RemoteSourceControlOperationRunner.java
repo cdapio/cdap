@@ -20,18 +20,19 @@ import com.google.common.util.concurrent.AbstractIdleService;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.inject.Singleton;
-import com.google.inject.name.Named;
-import io.cdap.cdap.api.metrics.MetricsCollectionService;
 import io.cdap.cdap.api.service.worker.RemoteExecutionException;
 import io.cdap.cdap.api.service.worker.RemoteTaskException;
 import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
 import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
-import io.cdap.cdap.common.encryption.AeadCipher;
-import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
-import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.internal.remote.RemoteTaskExecutor;
+import io.cdap.cdap.common.internal.remote.RemoteTaskExecutorFactory;
+import io.cdap.cdap.common.internal.remote.TaskDelegationSpec;
+import io.cdap.cdap.proto.sourcecontrol.AuthConfig;
+import io.cdap.cdap.proto.sourcecontrol.PatConfig;
+import io.cdap.cdap.proto.sourcecontrol.RepositoryConfig;
+import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.sourcecontrol.ApplicationManager;
 import io.cdap.cdap.sourcecontrol.AuthenticationConfigException;
 import io.cdap.cdap.sourcecontrol.NoChangesToPushException;
@@ -43,6 +44,7 @@ import io.cdap.cdap.sourcecontrol.worker.PushAppTask;
 import io.cdap.common.http.HttpRequestConfig;
 import java.nio.charset.StandardCharsets;
 import java.util.function.Consumer;
+import javax.annotation.Nullable;
 import javax.inject.Inject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -72,29 +74,34 @@ public class RemoteSourceControlOperationRunner extends
   private final RemoteExceptionProvider<NoChangesToPushException> noChangeToPushExceptionProvider =
     new RemoteExceptionProvider<>(NoChangesToPushException.class, NoChangesToPushException::new);
 
+  /**
+   * Creates a {@link RemoteSourceControlOperationRunner} backed by an injected
+   * {@link RemoteTaskExecutorFactory}.
+   */
   @Inject
-  RemoteSourceControlOperationRunner(CConfiguration cConf, MetricsCollectionService metricsCollectionService,
-                                     RemoteClientFactory remoteClientFactory,
-      @Named(UserCredentialAeadEncryptionModule.USER_CREDENTIAL_ENCRYPTION) AeadCipher userEncryptionAeadCipher) {
+  RemoteSourceControlOperationRunner(CConfiguration cConf,
+      RemoteTaskExecutorFactory remoteTaskExecutorFactory) {
     int readTimeout = cConf.getInt(Constants.TaskWorker.SOURCE_CONTROL_HTTP_CLIENT_READ_TIMEOUT_MS);
     int connectTimeout = cConf.getInt(Constants.TaskWorker.SOURCE_CONTROL_HTTP_CLIENT_CONNECTION_TIMEOUT_MS);
     HttpRequestConfig httpRequestConfig = new HttpRequestConfig(connectTimeout, readTimeout, false);
-    this.remoteTaskExecutor = new RemoteTaskExecutor(cConf, metricsCollectionService, remoteClientFactory,
-                                                     RemoteTaskExecutor.Type.TASK_WORKER, httpRequestConfig,
-                                                     userEncryptionAeadCipher);
+    this.remoteTaskExecutor = remoteTaskExecutorFactory.create(
+        RemoteTaskExecutor.Type.TASK_WORKER, httpRequestConfig);
   }
 
   @Override
   public PushAppsResponse push(PushAppOperationRequest pushRequest) throws NoChangesToPushException,
     AuthenticationConfigException {
     try {
+      String namespace = pushRequest.getNamespaceId().getNamespace();
       RunnableTaskRequest request = RunnableTaskRequest.getBuilder(PushAppTask.class.getName())
           .withParam(GSON.toJson(pushRequest))
-          .withNamespace(pushRequest.getNamespaceId().getNamespace())
+          .withNamespace(namespace)
           .build();
 
       LOG.trace("Pushing application {} to linked repository", pushRequest.getApp());
-      byte[] result = remoteTaskExecutor.runTask(request);
+      TaskDelegationSpec delegationSpec = buildDelegationSpec(
+          namespace, pushRequest.getRepositoryConfig());
+      byte[] result = remoteTaskExecutor.runTask(request, delegationSpec);
       return GSON.fromJson(new String(result, StandardCharsets.UTF_8), PushAppsResponse.class);
     } catch (RemoteExecutionException e) {
       throw propagateRemoteException(e, noChangeToPushExceptionProvider, authConfigExceptionProvider);
@@ -114,13 +121,16 @@ public class RemoteSourceControlOperationRunner extends
   public PullAppResponse<?> pull(PullAppOperationRequest pullRequest) throws NotFoundException,
     AuthenticationConfigException {
     try {
+      String namespace = pullRequest.getApp().getNamespace();
       RunnableTaskRequest request = RunnableTaskRequest.getBuilder(PullAppTask.class.getName())
           .withParam(GSON.toJson(pullRequest))
-          .withNamespace(pullRequest.getApp().getNamespace())
+          .withNamespace(namespace)
           .build();
 
       LOG.trace("Pulling application {} from linked repository", pullRequest.getApp());
-      byte[] result = remoteTaskExecutor.runTask(request);
+      TaskDelegationSpec delegationSpec = buildDelegationSpec(
+          namespace, pullRequest.getRepositoryConfig());
+      byte[] result = remoteTaskExecutor.runTask(request, delegationSpec);
       return GSON.fromJson(new String(result, StandardCharsets.UTF_8), PullAppResponse.class);
     } catch (RemoteExecutionException e) {
       throw propagateRemoteException(e, gitAppNotFoundExceptionProvider, authConfigExceptionProvider);
@@ -139,18 +149,40 @@ public class RemoteSourceControlOperationRunner extends
   public RepositoryAppsResponse list(NamespaceRepository nameSpaceRepository)
     throws AuthenticationConfigException, NotFoundException {
     try {
+      String namespace = nameSpaceRepository.getNamespaceId().getNamespace();
       RunnableTaskRequest request = RunnableTaskRequest.getBuilder(ListAppsTask.class.getName())
           .withParam(GSON.toJson(nameSpaceRepository))
-          .withNamespace(nameSpaceRepository.getNamespaceId().getNamespace())
+          .withNamespace(namespace)
           .build();
       LOG.trace("Listing applications for namespace {} in linked repository", nameSpaceRepository.getNamespaceId());
-      byte[] result = remoteTaskExecutor.runTask(request);
+      TaskDelegationSpec delegationSpec = buildDelegationSpec(
+          namespace, nameSpaceRepository.getRepositoryConfig());
+      byte[] result = remoteTaskExecutor.runTask(request, delegationSpec);
       return GSON.fromJson(new String(result, StandardCharsets.UTF_8), RepositoryAppsResponse.class);
     } catch (RemoteExecutionException e) {
       throw propagateRemoteException(e, notFoundExceptionProvider, authConfigExceptionProvider);
     } catch (Exception ex) {
       throw new SourceControlException(ex.getMessage(), ex);
     }
+  }
+
+  /**
+   * Builds a {@link TaskDelegationSpec} scoped to the repository namespace and exact Git PAT
+   * secure key name (if PAT auth is configured).
+   */
+  private static TaskDelegationSpec buildDelegationSpec(String namespace,
+      @Nullable RepositoryConfig repositoryConfig) {
+    String patSecretName = null;
+    if (repositoryConfig != null) {
+      AuthConfig authConfig = repositoryConfig.getAuth();
+      if (authConfig != null) {
+        PatConfig patConfig = authConfig.getPatConfig();
+        if (patConfig != null) {
+          patSecretName = patConfig.getPasswordName();
+        }
+      }
+    }
+    return TaskDelegationSpec.of(namespace, patSecretName, SecurityRequestContext.getUserId());
   }
 
   /**
