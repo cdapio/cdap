@@ -52,6 +52,8 @@ final class TrustTierAccessPolicy {
   private static final String OAUTH_REFRESH_TOKEN_KEY_PREFIX = "oauthrefreshtoken-";
   private static final Set<Permission> READ_ONLY_PERMISSIONS = Collections.unmodifiableSet(
       EnumSet.of(StandardPermission.GET, StandardPermission.LIST));
+  private static final Set<Permission> RUNTIME_CONNECTION_PERMISSIONS = Collections.unmodifiableSet(
+      EnumSet.of(StandardPermission.GET, StandardPermission.USE));
   private static final Set<Permission> RUNTIME_DATASET_PERMISSIONS = Collections.unmodifiableSet(
       EnumSet.of(
           StandardPermission.GET,
@@ -199,11 +201,11 @@ final class TrustTierAccessPolicy {
 
   /**
    * Evaluates the {@link CallerTrustTier#RUNTIME} tier policy: strictly run-scoped resources in the
-   * bound run's namespace (including {@code GET} on named {@link EntityType#SYSTEM_APP_ENTITY}
-   * connections), read-only access to {@code NamespaceId.SYSTEM} artifacts and system services,
-   * and exact {@code GET} on the {@code NamespaceId.SYSTEM} OAuth refresh-token secure key matched
-   * by an exchanged token's {@code oauth:<provider>/<credential>} claim. Cross-namespace entities,
-   * {@code system} writes, and admin operations are rejected.
+   * bound run's namespace (including {@code GET} and {@code USE} on named
+   * {@link EntityType#SYSTEM_APP_ENTITY} connections), read-only access to {@code NamespaceId.SYSTEM}
+   * artifacts and system services, and exact {@code GET} on the {@code NamespaceId.SYSTEM} OAuth
+   * refresh-token secure key matched by an exchanged token's {@code oauth:<provider>/<credential>}
+   * claim. Cross-namespace entities, {@code system} writes, and admin operations are rejected.
    */
   boolean isRuntimeAllowed(EntityId entity, Set<? extends Permission> permissions,
       VerifiedCaller caller) {
@@ -235,9 +237,9 @@ final class TrustTierAccessPolicy {
 
     EntityType type = entity.getEntityType();
     if (type == EntityType.SYSTEM_APP_ENTITY) {
-      // Allow GET on named system-app entities (such as connections) in the bound namespace;
-      // LIST and mutations remain denied.
-      return permissions.equals(Collections.singleton(StandardPermission.GET));
+      // Allow GET and USE on named system-app entities (such as connections resolved with
+      // ?requireUse=true) in the bound namespace; LIST and mutations remain denied.
+      return RUNTIME_CONNECTION_PERMISSIONS.containsAll(permissions);
     }
     if (type == EntityType.DATASET) {
       if (RUNTIME_DATASET_PERMISSIONS.containsAll(permissions)) {

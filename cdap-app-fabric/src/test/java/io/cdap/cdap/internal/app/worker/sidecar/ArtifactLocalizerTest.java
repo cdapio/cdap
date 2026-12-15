@@ -96,7 +96,7 @@ public class ArtifactLocalizerTest extends AppFabricTestBase {
     ArtifactLocalizer localizer = createArtifactLocalizer(mockManager, mockClient);
     localizer.preloadArtifacts(new HashSet<>(Arrays.asList("cdap-data-pipeline", "wrangler")), 2);
 
-    String downloadUrlFormat = "namespaces/default/artifacts/%s/versions/%s/download?scope=SYSTEM";
+    String downloadUrlFormat = "namespaces/system/artifacts/%s/versions/%s/download?scope=SYSTEM";
 
     Mockito.verify(mockClient)
         .openConnection(HttpMethod.GET,

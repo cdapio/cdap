@@ -29,8 +29,8 @@ import org.junit.Test;
 /**
  * Security unit tests for {@link SystemServiceEndpointAuthPolicyFragment} covering raw-path
  * segment anchoring against {@code %2F} smuggling, strict {@code (appName, serviceName)} scoping,
- * read-only connection access, exclusion of {@code TASK_DELEGATION} from system OAuth reads, and
- * {@code allowSystemNamespace} behavior.
+ * read-only connection access, exclusion of {@code TASK_DELEGATION} from Studio connection and
+ * system OAuth reads, and {@code allowSystemNamespace} behavior.
  */
 public class SystemServiceEndpointAuthPolicyFragmentTest {
 
@@ -60,17 +60,19 @@ public class SystemServiceEndpointAuthPolicyFragmentTest {
     Assert.assertTrue(getRule.isAllowSystemNamespace());
     Assert.assertTrue(getRule.isAllowed(RUNTIME_CALLER));
     Assert.assertTrue(getRule.isAllowed(TW_EXTERNAL));
-    Assert.assertTrue(getRule.isAllowed(TW_DELEGATION));
+    Assert.assertFalse("Connection read must deny TASK_DELEGATION",
+        getRule.isAllowed(TW_DELEGATION));
 
-    // Connection collection listing (2-segment contexts/<ns>/connections) must deny RUNTIME while
-    // permitting SYSTEM, EXTERNAL_USER, and worker-delegated callers
+    // Connection collection listing (2-segment contexts/<ns>/connections) must deny RUNTIME and
+    // TASK_DELEGATION while permitting SYSTEM, EXTERNAL_USER, and worker-wrapped EXTERNAL_USER.
     String listPath =
         "/v3/namespaces/system/apps/pipeline/services/studio/methods/v1/contexts/ns1/connections";
     EndpointAuthRule listRule = studioPolicy.resolve(key("GET"), listPath);
     Assert.assertTrue(listRule.isAllowSystemNamespace());
     Assert.assertFalse("Connection listing must deny RUNTIME", listRule.isAllowed(RUNTIME_CALLER));
     Assert.assertTrue(listRule.isAllowed(TW_EXTERNAL));
-    Assert.assertTrue(listRule.isAllowed(TW_DELEGATION));
+    Assert.assertFalse("Connection listing must deny TASK_DELEGATION",
+        listRule.isAllowed(TW_DELEGATION));
 
     // POST on connections (including /test, /browse, /sample, /specification) must stay SYSTEM/EXTERNAL_USER only
     for (String postPath : new String[] {

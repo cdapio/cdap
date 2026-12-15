@@ -68,8 +68,10 @@ final class SystemServiceEndpointAuthPolicyFragment {
 
     // Allow /namespaces/system on the hosting system service route prefix while StrictCredentialVerifier
     // continues binding every /contexts/<ns> segment strictly to the caller's bound namespace (never
-    // exempting "system").
-    EndpointAuthRule delegatedReadRule = new EndpointAuthRule.Builder()
+    // exempting "system"). TASK_DELEGATION carries no per-connection or per-OAuth scope, so Studio
+    // connection and OAuth reads exclude TASK_DELEGATION while keeping worker-wrapped EXTERNAL_USER
+    // and scoped RUNTIME callers.
+    EndpointAuthRule delegatedStudioReadRule = new EndpointAuthRule.Builder()
         .allowDirectTiers(
             CallerTrustTier.SYSTEM,
             CallerTrustTier.EXTERNAL_USER,
@@ -77,13 +79,10 @@ final class SystemServiceEndpointAuthPolicyFragment {
         .allowWorkerWrappedExternal(
             WorkerScope.TASK_WORKER,
             WorkerScope.PREVIEW_RUNNER)
-        .allowWorkerWrappedTaskDelegation(
-            WorkerScope.TASK_WORKER,
-            WorkerScope.PREVIEW_RUNNER)
         .allowSystemNamespace()
         .build();
-    // Studio connection listing (2-segment contexts/<ns>/connections) excludes RUNTIME, matching
-    // DefaultAccessEnforcer which denies LIST on SYSTEM_APP_ENTITY for runtime callers.
+    // Studio connection listing (2-segment contexts/<ns>/connections) excludes RUNTIME (matching
+    // TrustTierAccessPolicy) and TASK_DELEGATION (which has no per-connection scope).
     EndpointAuthRule delegatedConnectionListRule = new EndpointAuthRule.Builder()
         .allowDirectTiers(
             CallerTrustTier.SYSTEM,
@@ -91,19 +90,19 @@ final class SystemServiceEndpointAuthPolicyFragment {
         .allowWorkerWrappedExternal(
             WorkerScope.TASK_WORKER,
             WorkerScope.PREVIEW_RUNNER)
-        .allowWorkerWrappedTaskDelegation(
-            WorkerScope.TASK_WORKER,
-            WorkerScope.PREVIEW_RUNNER)
         .allowSystemNamespace()
         .build();
-    // OAuth credential reads access system secure store entries under /namespaces/system without a
-    // /contexts/<ns> segment, so TASK_DELEGATION (which is scoped to named user secrets) is excluded.
-    EndpointAuthRule delegatedOAuthReadRule = new EndpointAuthRule.Builder()
+    // Dataprep directive config is non-secret read-only configuration needed by both user-delegated
+    // and system-delegated tasks as well as remote runtimes.
+    EndpointAuthRule delegatedDataprepConfigRule = new EndpointAuthRule.Builder()
         .allowDirectTiers(
             CallerTrustTier.SYSTEM,
             CallerTrustTier.EXTERNAL_USER,
             CallerTrustTier.RUNTIME)
         .allowWorkerWrappedExternal(
+            WorkerScope.TASK_WORKER,
+            WorkerScope.PREVIEW_RUNNER)
+        .allowWorkerWrappedTaskDelegation(
             WorkerScope.TASK_WORKER,
             WorkerScope.PREVIEW_RUNNER)
         .allowSystemNamespace()
@@ -122,16 +121,17 @@ final class SystemServiceEndpointAuthPolicyFragment {
         .addDynamicRule(
             (method, rawPath) -> "GET".equalsIgnoreCase(method)
                 && (isStudioConnectionGetPath(appName, serviceName, methodPrefix, rawPath)
-                    || isDataprepConfigPath(appName, serviceName, methodsBase, rawPath)),
-            delegatedReadRule)
+                    || isStudioOAuthCredentialReadPath(appName, serviceName, methodPrefix,
+                        rawPath)),
+            delegatedStudioReadRule)
         .addDynamicRule(
             (method, rawPath) -> "GET".equalsIgnoreCase(method)
                 && isStudioConnectionListPath(appName, serviceName, methodPrefix, rawPath),
             delegatedConnectionListRule)
         .addDynamicRule(
             (method, rawPath) -> "GET".equalsIgnoreCase(method)
-                && isStudioOAuthCredentialReadPath(appName, serviceName, methodPrefix, rawPath),
-            delegatedOAuthReadRule)
+                && isDataprepConfigPath(appName, serviceName, methodsBase, rawPath),
+            delegatedDataprepConfigRule)
         .addDynamicRule(
             (method, rawPath) -> ("GET".equalsIgnoreCase(method) || "PUT".equalsIgnoreCase(method))
                 && isDeltaAssessorStatePath(appName, serviceName, methodPrefix, rawPath),
