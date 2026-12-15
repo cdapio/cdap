@@ -142,28 +142,30 @@ public final class TokenClaimsCodec {
   }
 
   /**
-   * Builds the group-claim list for a {@code TASK_DISPATCH} admission token authorizing a single
-   * {@code POST /v3Internal/worker/run} request for {@code taskId} in {@code namespace}.
+   * Builds the group-claim list for a short-lived {@code TASK_DISPATCH} admission token authorizing
+   * {@code POST /v3Internal/worker/run} for {@code taskId} in {@code namespace}.
    *
    * @param taskId unique task dispatch ID
-   * @param namespace target namespace (or {@code null} when not namespace-scoped)
+   * @param namespace non-blank target namespace (must not have leading or trailing whitespace)
    * @return immutable list of claims
    */
-  public List<String> encodeTaskDispatchClaims(String taskId, @Nullable String namespace) {
+  public List<String> encodeTaskDispatchClaims(String taskId, String namespace) {
     validateNonEmptyClaimValue(taskId, "taskId");
+    validateNonEmptyClaimValue(namespace, "namespace");
+    if (!namespace.equals(namespace.trim())) {
+      throw new IllegalArgumentException(
+          "namespace claim must not have leading or trailing whitespace");
+    }
     List<String> claims = new ArrayList<>(3);
     claims.add(OP_PREFIX + TASK_DISPATCH_OP_RUN);
     claims.add(TASK_PREFIX + taskId);
-    if (namespace != null && !namespace.isEmpty()) {
-      validateNonEmptyClaimValue(namespace, "namespace");
-      claims.add(NS_PREFIX + namespace);
-    }
+    claims.add(NS_PREFIX + namespace);
     return Collections.unmodifiableList(claims);
   }
 
   /**
-   * Builds the group-claim list for a {@code TASK_DISPATCH} admission token authorizing a single
-   * {@code GET /v3Internal/worker/token} request. Disjoint from {@link #TASK_DISPATCH_OP_RUN} so
+   * Builds the group-claim list for a short-lived {@code TASK_DISPATCH} admission token authorizing
+   * {@code GET /v3Internal/worker/token}. Disjoint from {@link #TASK_DISPATCH_OP_RUN} so
    * task-execution dispatch tokens cannot be replayed against the metadata token endpoint.
    *
    * @param requestId unique request identifier

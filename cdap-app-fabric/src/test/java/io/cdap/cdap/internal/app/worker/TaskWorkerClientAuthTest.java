@@ -42,6 +42,7 @@ import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.security.auth.CredentialVerifier;
+import io.cdap.cdap.common.security.auth.TokenClaimsCodec;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.internal.app.worker.sidecar.ArtifactLocalizer;
 import io.cdap.cdap.internal.app.worker.sidecar.ArtifactLocalizerService;
@@ -50,9 +51,10 @@ import io.cdap.cdap.security.auth.AccessToken;
 import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
+import io.cdap.cdap.security.auth.context.SystemInternalTokenIssuer;
+import io.cdap.cdap.security.auth.verifier.DefaultTaskDelegationTokenIssuer;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.guice.HttpServerSecurityModule;
-import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.common.http.HttpRequest;
 import io.cdap.common.http.HttpRequests;
@@ -96,12 +98,13 @@ public class TaskWorkerClientAuthTest {
   private static final Gson GSON = new Gson();
   private static final MetricsCollectionService METRICS = new NoOpMetricsCollectionService();
   private static final long ONE_MINUTE = TimeUnit.MINUTES.toMillis(1);
+  private static final TokenClaimsCodec CLAIMS_CODEC = new TokenClaimsCodec();
 
   private TaskWorkerService taskWorkerService;
   private ArtifactLocalizerService artifactLocalizerService;
   private TokenManager tokenManager;
   private Codec<AccessToken> accessTokenCodec;
-  private AuthenticationContext authenticationContext;
+  private DefaultTaskDelegationTokenIssuer dispatchIssuer;
 
   @After
   public void afterTest() {
@@ -135,7 +138,9 @@ public class TaskWorkerClientAuthTest {
     Services.startAndWait(otherTokenManager);
     try {
       String expectedIdentity = UserGroupInformation.getCurrentUser().getShortUserName();
-      String systemToken = getSystemClientToken();
+      String runDispatchToken = getRunDispatchToken("task-1", "testNamespace");
+      String tokenEndpointDispatchToken = getWorkerTokenDispatchToken("req-1");
+      List<String> runClaims = CLAIMS_CODEC.encodeTaskDispatchClaims("task-1", "testNamespace");
 
       List<String> clientTokens = Arrays.asList(
           null,
@@ -143,25 +148,57 @@ public class TaskWorkerClientAuthTest {
           "CDAP-Internal AAAA",
           "CDAP-Internal BP7///8P",
           "CDAP-Internal BAE=",
-          systemToken.replace("CDAP-Internal", "CDAP-External"),
-          internalToken(tokenManager, expectedIdentity, UserIdentity.IdentifierType.INTERNAL,
-              -ONE_MINUTE),
-          internalToken(otherTokenManager, expectedIdentity, UserIdentity.IdentifierType.INTERNAL,
-              ONE_MINUTE),
-          internalToken(tokenManager, "user", UserIdentity.IdentifierType.EXTERNAL, ONE_MINUTE),
+          runDispatchToken.replace("CDAP-Internal", "CDAP-External"),
+          // Raw SYSTEM INTERNAL token must be rejected on /worker/run.
+          signedToken(tokenManager, expectedIdentity, UserIdentity.IdentifierType.INTERNAL,
+              Collections.emptyList(), ONE_MINUTE),
+          // Token-endpoint (op:token) dispatch token must be rejected on /worker/run.
+          tokenEndpointDispatchToken,
+          // Unscoped TASK_DISPATCH token without op/task/ns claims must be rejected.
+          signedToken(tokenManager, expectedIdentity, UserIdentity.IdentifierType.TASK_DISPATCH,
+              Collections.emptyList(), ONE_MINUTE),
+          // Expired dispatch token.
+          signedToken(tokenManager, expectedIdentity, UserIdentity.IdentifierType.TASK_DISPATCH,
+              runClaims, -ONE_MINUTE),
+          // Wrong signing key.
+          signedToken(otherTokenManager, expectedIdentity,
+              UserIdentity.IdentifierType.TASK_DISPATCH, runClaims, ONE_MINUTE),
+          signedToken(tokenManager, "user", UserIdentity.IdentifierType.EXTERNAL,
+              runClaims, ONE_MINUTE),
           // A program run token.
-          internalToken(tokenManager, Constants.Security.Authentication.RUNTIME_IDENTITY,
-              UserIdentity.IdentifierType.INTERNAL, TimeUnit.DAYS.toMillis(365)),
+          signedToken(tokenManager, Constants.Security.Authentication.RUNTIME_IDENTITY,
+              UserIdentity.IdentifierType.INTERNAL, Collections.emptyList(),
+              TimeUnit.DAYS.toMillis(365)),
           // Another internal identity not on the system service allowlist.
-          internalToken(tokenManager, "other-internal-service",
-              UserIdentity.IdentifierType.INTERNAL, ONE_MINUTE));
+          signedToken(tokenManager, "other-internal-service",
+              UserIdentity.IdentifierType.TASK_DISPATCH, runClaims, ONE_MINUTE));
       for (String clientToken : clientTokens) {
         Assert.assertEquals(String.valueOf(clientToken), HttpURLConnection.HTTP_FORBIDDEN,
             runTask(clientToken).getResponseCode());
       }
 
+      // Token endpoint rejects missing and op:run tokens, and admits op:token (501 since
+      // metadataServiceEndpoint is unset in this test, proving auth succeeded).
+      Assert.assertEquals(HttpURLConnection.HTTP_FORBIDDEN,
+          fetchWorkerToken(null).getResponseCode());
+      Assert.assertEquals(HttpURLConnection.HTTP_FORBIDDEN,
+          fetchWorkerToken(runDispatchToken).getResponseCode());
+      Assert.assertEquals(HttpURLConnection.HTTP_NOT_IMPLEMENTED,
+          fetchWorkerToken(tokenEndpointDispatchToken).getResponseCode());
+
+      // Missing X-CDAP-Task-Id or X-CDAP-Namespace must be rejected on /worker/run.
+      Assert.assertEquals(HttpURLConnection.HTTP_FORBIDDEN,
+          runTask(TaskWorkerServiceTest.TestRunnableClass.class.getName(),
+              runDispatchToken, null, "testNamespace").getResponseCode());
+      Assert.assertEquals(HttpURLConnection.HTTP_FORBIDDEN,
+          runTask(TaskWorkerServiceTest.TestRunnableClass.class.getName(),
+              runDispatchToken, "task-1", null).getResponseCode());
+      Assert.assertEquals(HttpURLConnection.HTTP_FORBIDDEN,
+          runTask(TaskWorkerServiceTest.TestRunnableClass.class.getName(),
+              runDispatchToken, "task-1", "").getResponseCode());
+
       // Rejected tasks do not take the only task slot.
-      Assert.assertEquals(HttpURLConnection.HTTP_OK, runTask(systemToken).getResponseCode());
+      Assert.assertEquals(HttpURLConnection.HTTP_OK, runTask(runDispatchToken).getResponseCode());
     } finally {
       Services.stopAndWait(otherTokenManager);
     }
@@ -254,11 +291,11 @@ public class TaskWorkerClientAuthTest {
 
     Assert.assertEquals(HttpURLConnection.HTTP_OK, runTask(null).getResponseCode());
 
-    // ArtifactLocalizerService does not require TokenManager or expose /validateClient when
+    // ArtifactLocalizerService does not require TokenManager or expose /validateClient/run when
     // disabled.
     startSidecar(cConf, new InMemoryDiscoveryService(), Guice.createInjector());
     URL validateUrl = new URL("http", InetAddress.getLoopbackAddress().getHostName(),
-        artifactLocalizerService.getPort(), "/v3Internal/worker/validateClient");
+        artifactLocalizerService.getPort(), "/v3Internal/worker/validateClient/run");
     HttpResponse response = HttpRequests.execute(HttpRequest.post(validateUrl).build(),
         new DefaultHttpRequestConfig(false));
     Assert.assertEquals(HttpURLConnection.HTTP_NOT_FOUND, response.getResponseCode());
@@ -283,7 +320,8 @@ public class TaskWorkerClientAuthTest {
     tokenManager = injector.getInstance(TokenManager.class);
     accessTokenCodec = injector.getInstance(Key.get(new TypeLiteral<Codec<AccessToken>>() {
     }));
-    authenticationContext = injector.getInstance(AuthenticationContext.class);
+    dispatchIssuer = new DefaultTaskDelegationTokenIssuer(
+        new SystemInternalTokenIssuer(cConf, accessTokenCodec, tokenManager), CLAIMS_CODEC);
     if (startTokenManager) {
       Services.startAndWait(tokenManager);
     }
@@ -334,21 +372,39 @@ public class TaskWorkerClientAuthTest {
         new AuthenticationContextModules().getMasterModule());
   }
 
-  private String getSystemClientToken() {
-    SecurityRequestContext.reset();
-    Credential credential = authenticationContext.getPrincipal().getFullCredential();
-    Assert.assertNotNull(credential);
-    Assert.assertEquals(Credential.CredentialType.INTERNAL, credential.getType());
+  private String getSystemClientToken() throws IOException {
+    return getRunDispatchToken("task-1", "testNamespace");
+  }
+
+  private String getRunDispatchToken(String taskId, String namespace) throws IOException {
+    Credential credential = dispatchIssuer.mintTaskDispatchToken(taskId, namespace, ONE_MINUTE);
     return credential.getType().getQualifiedName() + " " + credential.getValue();
   }
 
-  private String internalToken(TokenManager signer, String username,
-      UserIdentity.IdentifierType identifierType, long lifetimeMillis) throws IOException {
+  private String getWorkerTokenDispatchToken(String requestId) throws IOException {
+    Credential credential = dispatchIssuer.mintWorkerTokenDispatchToken(requestId, ONE_MINUTE);
+    return credential.getType().getQualifiedName() + " " + credential.getValue();
+  }
+
+  private String signedToken(TokenManager signer, String username,
+      UserIdentity.IdentifierType identifierType, List<String> groups, long lifetimeMillis)
+      throws IOException {
     long now = System.currentTimeMillis();
-    UserIdentity identity = new UserIdentity(username, identifierType, Collections.emptyList(),
+    UserIdentity identity = new UserIdentity(username, identifierType, groups,
         now, now + lifetimeMillis);
     return "CDAP-Internal " + Base64.getEncoder().encodeToString(
         accessTokenCodec.encode(signer.signIdentifier(identity)));
+  }
+
+  private HttpResponse fetchWorkerToken(@Nullable String clientToken) throws IOException {
+    InetSocketAddress address = taskWorkerService.getBindAddress();
+    URL url = new URL(String.format("http://%s:%d/v3Internal/worker/token",
+        address.getHostName(), address.getPort()));
+    HttpRequest.Builder builder = HttpRequest.get(url);
+    if (clientToken != null) {
+      builder.addHeader(Constants.Security.Headers.WORKER_CLIENT_TOKEN, clientToken);
+    }
+    return HttpRequests.execute(builder.build(), new DefaultHttpRequestConfig(false));
   }
 
   private HttpResponse runTask(@Nullable String clientToken) throws IOException {
@@ -357,6 +413,11 @@ public class TaskWorkerClientAuthTest {
 
   private HttpResponse runTask(String taskClassName, @Nullable String clientToken)
       throws IOException {
+    return runTask(taskClassName, clientToken, "task-1", "testNamespace");
+  }
+
+  private HttpResponse runTask(String taskClassName, @Nullable String clientToken,
+      @Nullable String taskId, @Nullable String namespace) throws IOException {
     InetSocketAddress address = taskWorkerService.getBindAddress();
     RunnableTaskRequest request = RunnableTaskRequest.getBuilder(taskClassName)
         .withParam("0").withNamespace("testNamespace").build();
@@ -365,6 +426,12 @@ public class TaskWorkerClientAuthTest {
     HttpRequest.Builder builder = HttpRequest.post(url).withBody(GSON.toJson(request));
     if (clientToken != null) {
       builder.addHeader(Constants.Security.Headers.WORKER_CLIENT_TOKEN, clientToken);
+    }
+    if (taskId != null) {
+      builder.addHeader(Constants.Security.Headers.TASK_ID, taskId);
+    }
+    if (namespace != null) {
+      builder.addHeader(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, namespace);
     }
     return HttpRequests.execute(builder.build(), new DefaultHttpRequestConfig(false));
   }

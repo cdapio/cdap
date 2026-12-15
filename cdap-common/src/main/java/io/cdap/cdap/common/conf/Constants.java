@@ -1877,6 +1877,16 @@ public final class Constants {
        * pods, {@code RUNTIME} in program containers).
        */
       public static final String SERVICE_INTERNAL_AUTHENTICATOR = "service-internal";
+      /**
+       * TTL in milliseconds for short-lived {@code TASK_DISPATCH} caller-attestation tokens
+       * carried in {@code X-CDAP-Worker-Client-Token}.
+       */
+      public static final String TASK_DISPATCH_TOKEN_TTL_MS =
+          "security.authentication.task.dispatch.token.ttl.ms";
+      /**
+       * Default TTL (60 seconds) for short-lived {@code TASK_DISPATCH} caller-attestation tokens.
+       */
+      public static final long DEFAULT_TASK_DISPATCH_TOKEN_TTL_MS = 60L * 1000L;
     }
 
     /**

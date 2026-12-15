@@ -21,12 +21,17 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.inject.Inject;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.security.auth.TaskWorkerClientAuthHeaders;
 import io.cdap.cdap.logging.publisher.DefaultLogPublisherContext;
 import io.cdap.cdap.logging.publisher.LogPublisherExtensionLoader;
 import io.cdap.cdap.spi.logs.LogPublisher;
 import io.cdap.cdap.spi.logs.LogPublisherContext;
+import java.util.Collections;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -43,6 +48,8 @@ public class ExtensionLogAppender extends LogAppender {
   final AtomicReference<LogPublisher> publisher;
   private final String provider;
   private final CConfiguration cConf;
+  private volatile Supplier<Map<String, String>> tokenAuthHeadersSupplier = Collections::emptyMap;
+  private volatile TaskWorkerClientAuthHeaders taskWorkerClientAuthHeaders;
 
   /**
    * Constructs an ExtensionLogAppender with the given configuration.
@@ -58,15 +65,54 @@ public class ExtensionLogAppender extends LogAppender {
   }
 
   /**
+   * Injects {@link TaskWorkerClientAuthHeaders} used to authenticate remote token-endpoint calls
+   * made by log publisher extensions.
+   *
+   * @param authHeaders remote token-endpoint authentication header supplier
+   */
+  @Inject
+  public void setTaskWorkerClientAuthHeaders(TaskWorkerClientAuthHeaders authHeaders) {
+    TaskWorkerClientAuthHeaders checked = Objects.requireNonNull(authHeaders, "authHeaders");
+    this.taskWorkerClientAuthHeaders = checked;
+    this.tokenAuthHeadersSupplier = checked;
+  }
+
+  /**
    * Starts the appender and initializes the log publisher.
    */
   @Override
   public void start() {
     LogPublisher newPublisher = loadLogPublisher();
     publisher.getAndSet(newPublisher).close();
-    publisher.get().initialize(new DefaultLogPublisherContext(cConf, provider));
+    try {
+      publisher.get().initialize(
+          new DefaultLogPublisherContext(cConf, provider, () -> tokenAuthHeadersSupplier.get()));
+    } catch (RuntimeException e) {
+      TaskWorkerClientAuthHeaders authHeaders = taskWorkerClientAuthHeaders;
+      if (authHeaders != null && !authHeaders.isAvailable() && hasIllegalStateCause(e)) {
+        LOG.warn("Disabling {} because log publisher '{}' requires TaskWorker token endpoint "
+            + "authentication which is unavailable in this process: {}",
+            APPENDER_NAME, provider, e.getMessage());
+        publisher.getAndSet(NO_OP_LOG_PUBLISHER).close();
+      } else {
+        throw e;
+      }
+    }
     super.start();
     LOG.info("Successfully started {}.", APPENDER_NAME);
+  }
+
+  /**
+   * Returns {@code true} if {@code throwable} or any cause in its chain is an
+   * {@link IllegalStateException}.
+   */
+  private boolean hasIllegalStateCause(Throwable throwable) {
+    for (Throwable current = throwable; current != null; current = current.getCause()) {
+      if (current instanceof IllegalStateException) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
