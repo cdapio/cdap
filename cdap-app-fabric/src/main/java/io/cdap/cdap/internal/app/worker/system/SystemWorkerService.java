@@ -30,6 +30,7 @@ import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.security.HttpsEnabler;
 import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.InternalSystemContextRunner;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.internal.provision.ProvisioningService;
 import io.cdap.cdap.security.auth.TokenManager;
@@ -75,7 +76,8 @@ public class SystemWorkerService extends AbstractIdleService {
       @Constants.AppFabric.RemoteExecution TwillRunnerService remoteTwillRunnerService,
       ProvisioningService provisioningService, Injector injector,
       AuthenticationContext authenticationContext,
-      @Named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER) AccessEnforcer internalAccessEnforcer) {
+      @Named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER) AccessEnforcer internalAccessEnforcer,
+      InternalSystemContextRunner systemContextRunner) {
     this.discoveryService = discoveryService;
     this.tokenManager = tokenManager;
     this.twillRunnerService = twillRunnerService;
@@ -97,7 +99,7 @@ public class SystemWorkerService extends AbstractIdleService {
         })
         .setHttpHandlers(
             new SystemWorkerHttpHandlerInternal(cConf, metricsCollectionService, injector,
-                authenticationContext, internalAccessEnforcer));
+                authenticationContext, internalAccessEnforcer, systemContextRunner));
 
     if (cConf.getBoolean(Constants.Security.SSL.INTERNAL_ENABLED)) {
       new HttpsEnabler().configureKeyStore(cConf, sConf).enable(builder);
