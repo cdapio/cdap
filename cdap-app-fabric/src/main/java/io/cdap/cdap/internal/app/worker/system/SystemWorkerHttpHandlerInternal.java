@@ -27,12 +27,12 @@ import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.internal.remote.RunnableTaskLauncher;
 import io.cdap.cdap.common.internal.remote.TaskDetails;
+import io.cdap.cdap.common.security.auth.InternalSystemContextRunner;
 import io.cdap.cdap.proto.BasicThrowable;
 import io.cdap.cdap.proto.codec.BasicThrowableCodec;
 import io.cdap.cdap.proto.id.InstanceId;
 import io.cdap.cdap.proto.security.ApplicationPermission;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
-import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.BodyProducer;
@@ -45,6 +45,7 @@ import io.netty.handler.codec.http.EmptyHttpHeaders;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.nio.charset.StandardCharsets;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.annotation.Nullable;
 import javax.ws.rs.POST;
@@ -77,26 +78,28 @@ public class SystemWorkerHttpHandlerInternal extends AbstractHttpHandler {
   private final MetricsCollectionService metricsCollectionService;
   private final AuthenticationContext authenticationContext;
   private final AccessEnforcer internalAccessEnforcer;
+  private final InternalSystemContextRunner systemContextRunner;
 
   public SystemWorkerHttpHandlerInternal(CConfiguration cConf,
       MetricsCollectionService metricsCollectionService,
       Injector injector, AuthenticationContext authenticationContext,
-      AccessEnforcer internalAccessEnforcer) {
+      AccessEnforcer internalAccessEnforcer,
+      InternalSystemContextRunner systemContextRunner) {
     this.runnableTaskLauncher = new RunnableTaskLauncher(injector);
     this.metricsCollectionService = metricsCollectionService;
     this.requestLimit = cConf.getInt(Constants.SystemWorker.REQUEST_LIMIT);
     this.authenticationContext = authenticationContext;
     this.internalAccessEnforcer = internalAccessEnforcer;
+    this.systemContextRunner = Objects.requireNonNull(systemContextRunner, "systemContextRunner");
   }
 
   @POST
   @Path("/run")
   public void run(FullHttpRequest request, HttpResponder responder) {
-    // Perform a permission check to ensure the caller is part of the system, then unset the SecurityRequestContext to
-    // force the system worker to use its system context.
+    // Perform a permission check to ensure the caller is part of the system before running the
+    // task under the system worker's own identity.
     internalAccessEnforcer.enforce(InstanceId.SELF, authenticationContext.getPrincipal(),
         ApplicationPermission.EXECUTE);
-    SecurityRequestContext.reset();
 
     if (requestProcessedCount.incrementAndGet() > requestLimit) {
       responder.sendStatus(HttpResponseStatus.TOO_MANY_REQUESTS);
@@ -110,7 +113,10 @@ public class SystemWorkerHttpHandlerInternal extends AbstractHttpHandler {
         RunnableTaskRequest.class);
     RunnableTaskContext runnableTaskContext = new RunnableTaskContext(runnableTaskRequest);
     try {
-      runnableTaskLauncher.launchRunnableTask(runnableTaskContext);
+      systemContextRunner.runAsSystem(() -> {
+        runnableTaskLauncher.launchRunnableTask(runnableTaskContext);
+        return null;
+      });
     } catch (Exception e) {
       new TaskDetails(metricsCollectionService, startTime, false, null).emitMetrics(false);
 

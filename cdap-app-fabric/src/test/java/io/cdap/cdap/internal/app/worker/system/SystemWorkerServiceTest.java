@@ -17,7 +17,9 @@
 package io.cdap.cdap.internal.app.worker.system;
 
 import com.google.gson.Gson;
+import com.google.inject.AbstractModule;
 import com.google.inject.Guice;
+import com.google.inject.Inject;
 import com.google.inject.Injector;
 import io.cdap.cdap.api.metrics.MetricsCollectionService;
 import io.cdap.cdap.api.service.worker.RunnableTask;
@@ -26,21 +28,36 @@ import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
+import io.cdap.cdap.common.guice.NoOpAuditLogModule;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.http.DefaultHttpRequestConfig;
+import io.cdap.cdap.common.http.DefaultInternalSystemContextRunner;
+import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RunnableTaskModule;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.security.auth.CallerIdentityAccessor;
+import io.cdap.cdap.common.security.auth.InternalSystemContextRunner;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.twill.NoopTwillRunnerService;
 import io.cdap.cdap.internal.app.services.http.AppFabricTestBase;
 import io.cdap.cdap.internal.provision.ProvisioningService;
 import io.cdap.cdap.proto.BasicThrowable;
+import io.cdap.cdap.proto.id.EntityId;
+import io.cdap.cdap.proto.security.Credential;
+import io.cdap.cdap.proto.security.Permission;
+import io.cdap.cdap.proto.security.Principal;
 import io.cdap.cdap.security.auth.TokenManager;
+import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.auth.context.AuthenticationTestContext;
 import io.cdap.cdap.security.guice.FileBasedCoreSecurityModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
+import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
+import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
+import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 import io.cdap.cdap.security.spi.authorization.NoOpAccessController;
 import io.cdap.cdap.security.tools.AuthenticationTool;
 import io.cdap.common.http.HttpRequest;
@@ -59,6 +76,8 @@ import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicReference;
+import org.apache.hadoop.conf.Configuration;
 import org.apache.twill.discovery.InMemoryDiscoveryService;
 import org.junit.After;
 import org.junit.Assert;
@@ -117,7 +136,8 @@ public class SystemWorkerServiceTest extends AppFabricTestBase {
         Guice.createInjector(
             new RunnableTaskModule(discoveryService, discoveryService,
                 new NoOpMetricsCollectionService())),
-        new AuthenticationTestContext(), new NoOpAccessController());
+        new AuthenticationTestContext(), new NoOpAccessController(),
+        new DefaultInternalSystemContextRunner());
     Services.startAndWait(service);
     this.systemWorkerService = service;
   }
@@ -293,6 +313,98 @@ public class SystemWorkerServiceTest extends AppFabricTestBase {
     Assert.assertEquals(concurrentRequests, okResponse + conflictResponse);
   }
 
+  @Test
+  public void testRunTaskWithInternalAuthClearsCallerContextAndMintsSystemPrincipal()
+      throws Exception {
+    File keyDir = TEMP_FOLDER.newFolder();
+    File keyFile = new File(keyDir, "key");
+
+    CConfiguration cConf = createCconf();
+    cConf.setBoolean(Constants.Security.ENABLED, true);
+    cConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
+    cConf.set(Constants.Security.CFG_FILE_BASED_KEYFILE_PATH, keyFile.getAbsolutePath());
+    new AuthenticationTool().generateKeyFile(cConf, keyFile.toPath());
+    SConfiguration sConf = createSconf();
+
+    Injector securityInjector = Guice.createInjector(
+        new IOModule(),
+        new ConfigModule(cConf, new Configuration(), sConf),
+        new FileBasedCoreSecurityModule(),
+        new InMemoryDiscoveryModule(),
+        new NoOpAuditLogModule(),
+        new UserCredentialAeadEncryptionModule(),
+        new AuthenticationContextModules().getMasterModule(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
+        new AbstractModule() {
+          @Override
+          protected void configure() {
+            bind(MetricsCollectionService.class).toInstance(metricsCollectionService);
+          }
+        });
+
+    TokenManager tokenManager = securityInjector.getInstance(TokenManager.class);
+    CommonNettyHttpServiceFactory httpServiceFactory =
+        securityInjector.getInstance(CommonNettyHttpServiceFactory.class);
+    AuthenticationContext authContext = securityInjector.getInstance(AuthenticationContext.class);
+    InternalSystemContextRunner systemContextRunner =
+        securityInjector.getInstance(InternalSystemContextRunner.class);
+    CallerIdentityAccessor callerIdentityAccessor =
+        securityInjector.getInstance(CallerIdentityAccessor.class);
+    InternalAuthenticator internalAuthenticator =
+        securityInjector.getInstance(InternalAuthenticator.class);
+
+    InMemoryDiscoveryService discoveryService = new InMemoryDiscoveryService();
+    Injector taskInjector = Guice.createInjector(
+        new RunnableTaskModule(discoveryService, discoveryService,
+            new NoOpMetricsCollectionService()),
+        new AbstractModule() {
+          @Override
+          protected void configure() {
+            bind(AuthenticationContext.class).toInstance(authContext);
+            bind(CallerIdentityAccessor.class).toInstance(callerIdentityAccessor);
+          }
+        });
+
+    AtomicReference<Principal> enforcedCaller = new AtomicReference<>();
+    AccessEnforcer recordingEnforcer = new NoOpAccessController() {
+      @Override
+      public void enforce(EntityId entity, Principal principal, Permission permission) {
+        enforcedCaller.set(principal);
+      }
+    };
+
+    SystemWorkerService authService = new SystemWorkerService(cConf, sConf,
+        discoveryService, metricsCollectionService, httpServiceFactory, tokenManager,
+        new NoopTwillRunnerService(), new NoopTwillRunnerService(),
+        getInjector().getInstance(ProvisioningService.class), taskInjector, authContext,
+        recordingEnforcer, systemContextRunner);
+    Services.startAndWait(authService);
+    try {
+      InetSocketAddress addr = authService.getBindAddress();
+      URI uri = URI.create(String.format("http://%s:%s", addr.getHostName(), addr.getPort()));
+
+      RunnableTaskRequest req = RunnableTaskRequest.getBuilder(
+          SystemIdentityVerifyingRunnableTask.class.getName()).build();
+      HttpRequest.Builder requestBuilder = HttpRequest.post(
+          uri.resolve("/v3Internal/system/run").toURL()).withBody(GSON.toJson(req));
+      internalAuthenticator.applyInternalAuthenticationHeaders(requestBuilder::addHeader);
+
+      HttpResponse response = HttpRequests.execute(
+          requestBuilder.build(), new DefaultHttpRequestConfig(false));
+      Assert.assertEquals(
+          "Expected HTTP 200 but got: " + response.getResponseBodyAsString(),
+          HttpURLConnection.HTTP_OK, response.getResponseCode());
+      Assert.assertFalse(response.getResponseBodyAsString().isEmpty());
+
+      Principal caller = enforcedCaller.get();
+      Assert.assertNotNull(caller);
+      Assert.assertNotNull(caller.getFullCredential());
+      Assert.assertEquals(Credential.CredentialType.INTERNAL, caller.getFullCredential().getType());
+    } finally {
+      Services.stopAndWait(authService);
+    }
+  }
+
 
   public static class TestRunnableClass implements RunnableTask {
 
@@ -302,6 +414,37 @@ public class SystemWorkerServiceTest extends AppFabricTestBase {
         Thread.sleep(Integer.parseInt(context.getParam()));
       }
       context.writeResult(context.getParam().getBytes(StandardCharsets.UTF_8));
+    }
+  }
+
+  public static class SystemIdentityVerifyingRunnableTask implements RunnableTask {
+
+    private final AuthenticationContext authenticationContext;
+    private final CallerIdentityAccessor callerIdentityAccessor;
+
+    @Inject
+    SystemIdentityVerifyingRunnableTask(AuthenticationContext authenticationContext,
+        CallerIdentityAccessor callerIdentityAccessor) {
+      this.authenticationContext = authenticationContext;
+      this.callerIdentityAccessor = callerIdentityAccessor;
+    }
+
+    @Override
+    public void run(RunnableTaskContext context) throws Exception {
+      Assert.assertFalse("VerifiedCallerContext must be cleared while running task",
+          callerIdentityAccessor.isRequestThread());
+      Assert.assertNull("SecurityRequestContext userId must be cleared while running task",
+          SecurityRequestContext.getUserId());
+      Assert.assertNull("SecurityRequestContext credential must be cleared while running task",
+          SecurityRequestContext.getUserCredential());
+
+      Principal principal = authenticationContext.getPrincipal();
+      Assert.assertNotNull(principal);
+      Assert.assertNotNull(principal.getFullCredential());
+      Assert.assertEquals(Credential.CredentialType.INTERNAL,
+          principal.getFullCredential().getType());
+      Assert.assertFalse(principal.getFullCredential().getValue().isEmpty());
+      context.writeResult(principal.getName().getBytes(StandardCharsets.UTF_8));
     }
   }
 
