@@ -24,6 +24,7 @@ import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.inject.AbstractModule;
 import com.google.inject.Guice;
 import com.google.inject.Injector;
+import com.google.inject.Key;
 import com.google.inject.Module;
 import io.cdap.cdap.api.feature.FeatureFlagsProvider;
 import io.cdap.cdap.app.guice.AuditLogWriterModule;
@@ -59,9 +60,11 @@ import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
 import io.cdap.cdap.security.guice.CoreSecurityModule;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.cdap.security.guice.HttpServerSecurityModule;
+import io.cdap.cdap.security.impersonation.SecurityUtil;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import org.apache.hadoop.conf.Configuration;
@@ -72,6 +75,7 @@ import org.apache.twill.common.Threads;
 import org.apache.twill.discovery.DiscoveryService;
 import org.apache.twill.discovery.DiscoveryServiceClient;
 import org.apache.twill.internal.ServiceListenerAdapter;
+import org.apache.twill.zookeeper.ZKClientService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -86,6 +90,7 @@ public class ArtifactLocalizerTwillRunnable extends AbstractTwillRunnable {
 
   private ArtifactLocalizerService artifactLocalizerService;
   private LogAppenderInitializer logAppenderInitializer;
+  private ZKClientService zkClientService;
   private TokenManager tokenManager;
 
   public ArtifactLocalizerTwillRunnable(String cConfFileName, String hConfFileName) {
@@ -200,9 +205,19 @@ public class ArtifactLocalizerTwillRunnable extends AbstractTwillRunnable {
   @Override
   public void destroy() {
     try {
-      Services.stopAndWait(tokenManager);
+      if (tokenManager != null) {
+        Services.stopAndWait(tokenManager);
+      }
     } finally {
-      logAppenderInitializer.close();
+      try {
+        if (zkClientService != null) {
+          Services.stopAndWait(zkClientService);
+        }
+      } finally {
+        if (logAppenderInitializer != null) {
+          logAppenderInitializer.close();
+        }
+      }
     }
   }
 
@@ -211,6 +226,19 @@ public class ArtifactLocalizerTwillRunnable extends AbstractTwillRunnable {
     CConfiguration cConf = CConfiguration.create();
     cConf.clear();
     cConf.addResource(new File(getArgument("cConf")).toURI().toURL());
+
+    if (SecurityUtil.isInternalAuthEnabled(cConf)
+        && WorkerTokenIssuer.resolveWorkerSidecarRole(cConf) == null) {
+      throw new IllegalStateException(
+          "ArtifactLocalizerTwillRunnable requires "
+              + Constants.Security.Authentication.SIDECAR_WORKER_ROLE
+              + " to be set to TASK_WORKER or PREVIEW_RUNNER when internal auth is enabled");
+    }
+
+    String configuredPodId = cConf.getTrimmed(Constants.Security.Authentication.SIDECAR_POD_ID);
+    if (configuredPodId == null || configuredPodId.isEmpty()) {
+      cConf.set(Constants.Security.Authentication.SIDECAR_POD_ID, resolvePodId());
+    }
 
     Configuration hConf = new Configuration();
     hConf.clear();
@@ -227,9 +255,29 @@ public class ArtifactLocalizerTwillRunnable extends AbstractTwillRunnable {
         Constants.Service.ARTIFACT_LOCALIZER);
     LoggingContextAccessor.setLoggingContext(loggingContext);
 
+    if (injector.getExistingBinding(Key.get(ZKClientService.class)) != null) {
+      zkClientService = injector.getInstance(ZKClientService.class);
+      Services.startAndWait(zkClientService);
+    }
+
     tokenManager = injector.getInstance(TokenManager.class);
     Services.startAndWait(tokenManager);
 
     artifactLocalizerService = injector.getInstance(ArtifactLocalizerService.class);
+  }
+
+  /**
+   * Resolves a stable pod identifier for sidecar-minted worker role tokens.
+   */
+  private String resolvePodId() {
+    String hostname = System.getenv("HOSTNAME");
+    if (hostname != null && !hostname.trim().isEmpty()) {
+      return hostname.trim();
+    }
+    TwillContext context = getContext();
+    if (context != null) {
+      return context.getRunId().getId() + "-" + context.getInstanceId();
+    }
+    return "local-sidecar-" + UUID.randomUUID();
   }
 }

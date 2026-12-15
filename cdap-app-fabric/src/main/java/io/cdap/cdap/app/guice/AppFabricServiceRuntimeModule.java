@@ -52,6 +52,7 @@ import io.cdap.cdap.common.conf.Constants.Service;
 import io.cdap.cdap.common.encryption.guice.DataStorageAeadEncryptionModule;
 import io.cdap.cdap.common.feature.DefaultFeatureFlagsProvider;
 import io.cdap.cdap.common.guice.RemoteAuthenticatorModules;
+import io.cdap.cdap.common.internal.remote.RemoteTaskExecutorModule;
 import io.cdap.cdap.common.runtime.RuntimeModule;
 import io.cdap.cdap.common.utils.Networks;
 import io.cdap.cdap.config.guice.ConfigStoreModule;
@@ -442,6 +443,7 @@ public final class AppFabricServiceRuntimeModule extends RuntimeModule {
               .build(Key.get(ConfiguratorFactory.class,
                   Names.named(AppFabric.FACTORY_IMPLEMENTATION_LOCAL)))
       );
+      install(new RemoteTaskExecutorModule());
       install(
           new FactoryModuleBuilder()
               .implement(Configurator.class, RemoteConfigurator.class)

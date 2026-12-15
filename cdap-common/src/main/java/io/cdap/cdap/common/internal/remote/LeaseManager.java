@@ -85,6 +85,20 @@ public class LeaseManager {
    * @throws IOException if initializing or refreshing the credential fails; no state is leaked
    */
   public AdmissionStatus admitTask(NamespaceId namespace) throws IOException {
+    return admitTask(namespace, null);
+  }
+
+  /**
+   * Admits a task with an optional {@code taskId}, initializing the namespace's credential if the
+   * worker was idle or refreshing the caller's auth context if the lease is already active.
+   *
+   * @param namespace target namespace
+   * @param taskId optional task identifier matching {@code X-CDAP-Task-Id}
+   * @return {@link AdmissionStatus#SUCCESS} if the task may run, otherwise the rejection reason
+   * @throws IOException if initializing or refreshing the credential fails; no state is leaked
+   */
+  public AdmissionStatus admitTask(NamespaceId namespace, @Nullable String taskId)
+      throws IOException {
     boolean wasIdle;
     synchronized (this) {
       AdmissionStatus status = evaluateAdmission(namespace);
@@ -103,17 +117,17 @@ public class LeaseManager {
 
     // The credential calls go over the network, so they run without the lock.
     if (wasIdle) {
-      initializeLease(namespace);
+      initializeLease(namespace, taskId);
     } else {
-      refreshActiveLease(namespace);
+      refreshActiveLease(namespace, taskId);
     }
     return AdmissionStatus.SUCCESS;
   }
 
   /** Initializes the credential for an idle worker, then makes the lease active. */
-  private void initializeLease(NamespaceId namespace) throws IOException {
+  private void initializeLease(NamespaceId namespace, @Nullable String taskId) throws IOException {
     try {
-      credentialContext.initialize(namespace);
+      credentialContext.initialize(namespace, taskId);
     } catch (Throwable t) {
       abortInitializing();
       throw t;
@@ -140,9 +154,10 @@ public class LeaseManager {
   }
 
   /** Refreshes the caller's auth context on an active lease, giving the slot back on failure. */
-  private void refreshActiveLease(NamespaceId namespace) throws IOException {
+  private void refreshActiveLease(NamespaceId namespace, @Nullable String taskId)
+      throws IOException {
     try {
-      credentialContext.refresh(namespace);
+      credentialContext.refresh(namespace, taskId);
     } catch (Throwable t) {
       try {
         releaseTask(namespace);

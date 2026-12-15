@@ -23,6 +23,8 @@ import io.cdap.cdap.api.service.worker.RunnableTask;
 import io.cdap.cdap.api.service.worker.RunnableTaskContext;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.guice.ConfigModule;
+import io.cdap.cdap.common.security.auth.WorkerRoleTokenSupplier;
+import javax.annotation.Nullable;
 import org.apache.twill.discovery.DiscoveryService;
 import org.apache.twill.discovery.DiscoveryServiceClient;
 
@@ -46,10 +48,28 @@ public class RunnableTaskLauncher {
       DiscoveryService discoveryService,
       DiscoveryServiceClient discoveryServiceClient,
       MetricsCollectionService metricsCollectionService) {
+    this(cConf, discoveryService, discoveryServiceClient, metricsCollectionService, null);
+  }
+
+  /**
+   * Creates a new {@link RunnableTaskLauncher} sharing the pod's singleton
+   * {@link WorkerRoleTokenSupplier}.
+   *
+   * @param cConf CDAP configuration
+   * @param discoveryService Discovery service
+   * @param discoveryServiceClient Discovery service client
+   * @param metricsCollectionService Metrics collection service
+   * @param workerRoleTokenSupplier optional pod worker role token supplier
+   */
+  public RunnableTaskLauncher(CConfiguration cConf,
+      DiscoveryService discoveryService,
+      DiscoveryServiceClient discoveryServiceClient,
+      MetricsCollectionService metricsCollectionService,
+      @Nullable WorkerRoleTokenSupplier workerRoleTokenSupplier) {
     injector = Guice.createInjector(
         new ConfigModule(cConf),
         new RunnableTaskModule(discoveryService, discoveryServiceClient,
-            metricsCollectionService)
+            metricsCollectionService, workerRoleTokenSupplier)
     );
   }
 

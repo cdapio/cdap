@@ -147,13 +147,9 @@ public class RemoteArtifactRepositoryReader implements ArtifactRepositoryReader 
   @Override
   public InputStream newInputStream(Id.Artifact artifactId) throws IOException, NotFoundException {
     String namespaceId = artifactId.getNamespace().getId();
-    ArtifactScope scope = ArtifactScope.USER;
-    // Cant use 'system' as the namespace in the request because that generates an error, the namespace doesnt matter
-    // as long as it exists. Using default because it will always be there
-    if (NamespaceId.SYSTEM.getNamespace().equalsIgnoreCase(namespaceId)) {
-      namespaceId = NamespaceId.DEFAULT.getNamespace();
-      scope = ArtifactScope.SYSTEM;
-    }
+    ArtifactScope scope = NamespaceId.SYSTEM.getNamespace().equals(namespaceId)
+        ? ArtifactScope.SYSTEM
+        : ArtifactScope.USER;
     String url = String.format("namespaces/%s/artifacts/%s/versions/%s/download?scope=%s",
         namespaceId,
         artifactId.getName(),

@@ -37,7 +37,14 @@ import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.discovery.URIScheme;
 import io.cdap.cdap.common.encryption.AeadCipher;
+import com.google.inject.Guice;
+import io.cdap.cdap.common.conf.SConfiguration;
+import io.cdap.cdap.common.encryption.CredentialCipherService;
 import io.cdap.cdap.common.encryption.NoOpAeadCipher;
+import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
+import io.cdap.cdap.common.guice.ConfigModule;
+import io.cdap.cdap.common.internal.remote.DefaultRemoteTaskExecutorFactory;
+import io.cdap.cdap.common.internal.remote.RemoteTaskExecutorFactory;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
 import io.cdap.cdap.common.id.Id;
 import io.cdap.cdap.common.internal.remote.DefaultInternalAuthenticator;
@@ -107,7 +114,7 @@ public class RemoteConfiguratorTest {
   private static NettyHttpService httpService;
   private static RemoteClientFactory remoteClientFactory;
   private static MetricsCollectionService metricsCollectionService;
-  private static AeadCipher aeadCipher;
+  private static RemoteTaskExecutorFactory remoteTaskExecutorFactory;
 
   @BeforeClass
   public static void init() throws Exception {
@@ -150,7 +157,12 @@ public class RemoteConfiguratorTest {
     discoveryService.register(URIScheme.createDiscoverable(Constants.Service.TASK_WORKER, httpService));
     discoveryService.register(URIScheme.createDiscoverable(Constants.Service.APP_FABRIC_HTTP, httpService));
     metricsCollectionService = new NoOpMetricsCollectionService();
-    aeadCipher = new NoOpAeadCipher();
+    CredentialCipherService cipherService = Guice.createInjector(
+        new ConfigModule(cConf, new org.apache.hadoop.conf.Configuration(), SConfiguration.create()),
+        new UserCredentialAeadEncryptionModule()
+    ).getInstance(CredentialCipherService.class);
+    remoteTaskExecutorFactory = new DefaultRemoteTaskExecutorFactory(
+        cConf, metricsCollectionService, remoteClientFactory, cipherService);
   }
 
   @AfterClass
@@ -180,8 +192,7 @@ public class RemoteConfiguratorTest {
       .setApplicationClass(new ApplicationClass(AllProgramsApp.class.getName(), "", null))
       .build();
 
-    Configurator configurator = new RemoteConfigurator(cConf, metricsCollectionService, info,
-        remoteClientFactory, aeadCipher);
+    Configurator configurator = new RemoteConfigurator(cConf, info, remoteTaskExecutorFactory);
 
     // Extract response from the configurator.
     ListenableFuture<ConfigResponse> result = configurator.config();
@@ -218,8 +229,7 @@ public class RemoteConfiguratorTest {
       .setApplicationClass(new ApplicationClass(AllProgramsApp.class.getName(), "", null))
       .build();
 
-    Configurator configurator = new RemoteConfigurator(cConf, metricsCollectionService, info,
-        remoteClientFactory, aeadCipher);
+    Configurator configurator = new RemoteConfigurator(cConf, info, remoteTaskExecutorFactory);
 
     // Expect the future.get would throw an exception
     configurator.config().get(10, TimeUnit.SECONDS);
@@ -244,8 +254,7 @@ public class RemoteConfiguratorTest {
       .setConfigString(GSON.toJson("invalid"))
       .build();
 
-    Configurator configurator = new RemoteConfigurator(cConf, metricsCollectionService, info,
-        remoteClientFactory, aeadCipher);
+    Configurator configurator = new RemoteConfigurator(cConf, info, remoteTaskExecutorFactory);
 
     // Expect the future.get would throw an exception
     configurator.config().get(10, TimeUnit.SECONDS);
