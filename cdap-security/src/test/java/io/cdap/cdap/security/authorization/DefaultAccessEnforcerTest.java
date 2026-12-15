@@ -235,6 +235,23 @@ public class DefaultAccessEnforcerTest extends AuthorizationTestBase {
   public void testAuthorizationDisabled() throws IOException, AccessException {
     CConfiguration cConfCopy = CConfiguration.copy(CCONF);
     cConfCopy.setBoolean(Constants.Security.Authorization.ENABLED, false);
+    // With security.enabled=true, security.internal.auth.enabled defaults to true:
+    // unverified credential-less principals are rejected, while verified EXTERNAL_USER
+    // principals bypass external RBAC extension checks.
+    ControllerWrapper internalAuthWrapper = createControllerWrapper(cConfCopy, SCONF, null);
+    assertAuthorizationFailure(internalAuthWrapper.defaultAccessEnforcer, NS, ALICE,
+        StandardPermission.UPDATE);
+    Principal verifiedAlice = new Principal(ALICE.getName(), Principal.PrincipalType.USER, null,
+        new Credential(signToken(ALICE.getName(), IdentifierType.EXTERNAL, Collections.emptyList()),
+            Credential.CredentialType.EXTERNAL));
+    internalAuthWrapper.defaultAccessEnforcer.enforce(NS, verifiedAlice, StandardPermission.UPDATE);
+    verify(internalAuthWrapper.mockMetricsContext, times(0))
+        .increment(any(String.class), any(Long.class));
+    verify(internalAuthWrapper.mockMetricsContext, times(0))
+        .gauge(any(String.class), any(Long.class));
+
+    // When internal auth is also disabled, credential-less principals bypass enforcement.
+    cConfCopy.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, false);
     verifyDisabled(cConfCopy);
   }
 
