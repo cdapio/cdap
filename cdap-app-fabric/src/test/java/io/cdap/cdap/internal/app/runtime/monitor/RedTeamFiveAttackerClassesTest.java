@@ -95,6 +95,7 @@ import io.cdap.cdap.proto.Notification;
 import io.cdap.cdap.proto.ProgramRunStatus;
 import io.cdap.cdap.proto.ProgramType;
 import io.cdap.cdap.proto.id.ArtifactId;
+import io.cdap.cdap.proto.id.ConnectionEntityId;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.ProfileId;
 import io.cdap.cdap.proto.id.ProgramRunId;
@@ -234,6 +235,8 @@ public class RedTeamFiveAttackerClassesTest {
     grantAndTrack(
         Authorizable.fromEntityId(new NamespaceId(NS1).secureKey("oauthrefreshtoken-github-cred1")),
         alice, EnumSet.of(StandardPermission.GET));
+    grantAndTrack(Authorizable.fromEntityId(new ConnectionEntityId(NS1, "c1")),
+        alice, EnumSet.of(StandardPermission.GET, StandardPermission.USE));
     grantAndTrack(Authorizable.fromEntityId(new NamespaceId(NS2).secureKey("k1")), bob,
         EnumSet.of(StandardPermission.GET, StandardPermission.UPDATE, StandardPermission.DELETE));
 
@@ -567,6 +570,12 @@ public class RedTeamFiveAttackerClassesTest {
         PUT_SECRET_BODY));
     Assert.assertEquals(403, callOn(studioServerAddr, "GET",
         "/v3/namespaces/system/apps/pipeline/services/studio/methods/v1/oauth/provider/github/credential/cred1",
+        Constants.Security.Authentication.TASK_DELEGATION_IDENTITY, wrappedDelHdr, null));
+    Assert.assertEquals(403, callOn(studioServerAddr, "GET",
+        "/v3/namespaces/system/apps/pipeline/services/studio/methods/v1/contexts/ns1/connections/c1",
+        Constants.Security.Authentication.TASK_DELEGATION_IDENTITY, wrappedDelHdr, null));
+    Assert.assertEquals(403, callOn(studioServerAddr, "GET",
+        "/v3/namespaces/system/apps/pipeline/services/studio/methods/v1/contexts/ns1/connections",
         Constants.Security.Authentication.TASK_DELEGATION_IDENTITY, wrappedDelHdr, null));
 
     // TASK_WORKER token replayed at MANAGED edge is rejected
@@ -974,8 +983,7 @@ public class RedTeamFiveAttackerClassesTest {
     @Path("/v3/namespaces/system/apps/pipeline/services/studio/methods/v1/contexts/{ns}/connections")
     public void listConnections(HttpRequest request, HttpResponder responder,
         @PathParam("ns") String ns) throws Exception {
-      authorizer.requireTier(CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER,
-          CallerTrustTier.TASK_DELEGATION);
+      authorizer.requireTier(CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER);
       responder.sendString(HttpResponseStatus.OK, ns);
     }
 
@@ -984,7 +992,9 @@ public class RedTeamFiveAttackerClassesTest {
     public void getContextConnection(HttpRequest request, HttpResponder responder,
         @PathParam("ns") String ns, @PathParam("conn") String conn) throws Exception {
       authorizer.requireTier(CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER,
-          CallerTrustTier.TASK_DELEGATION, CallerTrustTier.RUNTIME);
+          CallerTrustTier.RUNTIME);
+      accessEnforcer.enforce(new ConnectionEntityId(ns, conn), authenticationContext.getPrincipal(),
+          EnumSet.of(StandardPermission.GET, StandardPermission.USE));
       responder.sendString(HttpResponseStatus.OK, ns + "/" + conn);
     }
 

@@ -559,6 +559,8 @@ public class AuthorizationTest extends TestBase {
   }
 
   private void testSystemDatasetAccessFromService(ServiceManager serviceManager) throws Exception {
+    grantAndAssertSuccess(NamespaceId.SYSTEM.dataset("store"), ALICE, ALL_STANDARD_PERMISSIONS);
+    cleanUpEntities.add(NamespaceId.SYSTEM.dataset("store"));
     addDatasetInstance(NamespaceId.SYSTEM.dataset("store"), "keyValueTable");
 
     // give bob write permission on the dataset
@@ -703,6 +705,10 @@ public class AuthorizationTest extends TestBase {
   }
 
   private void testCrossNsSystemDatasetAccessWithAuthMapReduce(MapReduceManager mrManager) throws Exception {
+    grantAndAssertSuccess(NamespaceId.SYSTEM.dataset("table1"), ALICE, ALL_STANDARD_PERMISSIONS);
+    grantAndAssertSuccess(NamespaceId.SYSTEM.dataset("table2"), ALICE, ALL_STANDARD_PERMISSIONS);
+    cleanUpEntities.add(NamespaceId.SYSTEM.dataset("table1"));
+    cleanUpEntities.add(NamespaceId.SYSTEM.dataset("table2"));
     addDatasetInstance(NamespaceId.SYSTEM.dataset("table1"), "keyValueTable").create();
     addDatasetInstance(NamespaceId.SYSTEM.dataset("table2"), "keyValueTable").create();
     NamespaceMeta otherNs = new NamespaceMeta.Builder().setName("otherNS").build();
@@ -750,10 +756,10 @@ public class AuthorizationTest extends TestBase {
 
     // verify that the program fails
     assertProgramFailure(argsForMr, mrManager);
-    assertDatasetIsEmpty(NamespaceId.SYSTEM, "table2");
 
     // switch to back to ALICE
     actAsExternalUser(ALICE.getName());
+    assertDatasetIsEmpty(NamespaceId.SYSTEM, "table2");
 
     // cleanup
     deleteDatasetInstance(NamespaceId.SYSTEM.dataset("table1"));
@@ -1000,6 +1006,10 @@ public class AuthorizationTest extends TestBase {
   }
 
   private void testCrossNsSystemDatasetAccessWithAuthSpark(SparkManager sparkManager) throws Exception {
+    grantAndAssertSuccess(NamespaceId.SYSTEM.dataset("table1"), ALICE, ALL_STANDARD_PERMISSIONS);
+    grantAndAssertSuccess(NamespaceId.SYSTEM.dataset("table2"), ALICE, ALL_STANDARD_PERMISSIONS);
+    cleanUpEntities.add(NamespaceId.SYSTEM.dataset("table1"));
+    cleanUpEntities.add(NamespaceId.SYSTEM.dataset("table2"));
     addDatasetInstance(NamespaceId.SYSTEM.dataset("table1"), "keyValueTable").create();
     addDatasetInstance(NamespaceId.SYSTEM.dataset("table2"), "keyValueTable").create();
     NamespaceMeta otherNs = new NamespaceMeta.Builder().setName("otherNS").build();
@@ -1051,10 +1061,10 @@ public class AuthorizationTest extends TestBase {
     addDummyData(otherNs.getNamespaceId(), "otherTable");
 
     assertProgramFailure(args, sparkManager);
-    assertDatasetIsEmpty(NamespaceId.SYSTEM, "table2");
 
     // switch to back to ALICE
     actAsExternalUser(ALICE.getName());
+    assertDatasetIsEmpty(NamespaceId.SYSTEM, "table2");
 
     // cleanup
     deleteDatasetInstance(NamespaceId.SYSTEM.dataset("table1"));

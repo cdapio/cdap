@@ -14,9 +14,8 @@
  * the License.
  */
 
-package io.cdap.cdap.master.environment.k8s;
+package io.cdap.cdap.common.encryption;
 
-import io.cdap.cdap.common.encryption.AesGcmTestAeadCipher;
 import io.cdap.cdap.security.spi.encryption.AeadCipherContext;
 import io.cdap.cdap.security.spi.encryption.AeadCipherCryptor;
 import io.cdap.cdap.security.spi.encryption.CipherException;
@@ -24,10 +23,10 @@ import io.cdap.cdap.security.spi.encryption.CipherInitializationException;
 import io.cdap.cdap.security.spi.encryption.CipherOperationException;
 
 /**
- * In-memory AES-256-GCM {@link AeadCipherCryptor} registered via ServiceLoader for
- * {@link MasterServiceMainTestBase} when {@code security.enabled=true}. Delegates directly to
- * {@link AesGcmTestAeadCipher} with a process-wide deterministic test key so all in-process K8s
- * test services share one AEAD key without duplicating cipher code.
+ * In-memory AES-256-GCM {@link AeadCipherCryptor} registered via ServiceLoader for tests running
+ * with {@code security.enabled=true}. Delegates directly to {@link AesGcmTestAeadCipher} with a
+ * process-wide deterministic test key so in-process test services share one AEAD key without
+ * duplicating cipher code.
  */
 public final class TestAesGcmCipherCryptor implements AeadCipherCryptor {
 

@@ -90,6 +90,7 @@ import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -687,9 +688,10 @@ public class AuthorizationDelegationAndCacheSecurityTest {
 
   /**
    * Verifies {@link DefaultAccessEnforcer} enforces least-privilege {@code RUNTIME} rules for
-   * {@link EntityType#SYSTEM_APP_ENTITY} connections (same-namespace {@code GET} only) and
-   * {@code NamespaceId.SYSTEM} OAuth refresh-token secure keys (exact {@code GET} matching the
-   * exchanged token's {@code oauth:<provider>/<credential>} claim only).
+   * {@link EntityType#SYSTEM_APP_ENTITY} connections (same-namespace {@code GET} and {@code USE}
+   * only), denies {@code StandardPermission.USE} on connections for {@code TASK_DELEGATION}, and
+   * enforces {@code NamespaceId.SYSTEM} OAuth refresh-token secure keys (exact {@code GET} matching
+   * the exchanged token's {@code oauth:<provider>/<credential>} claim only).
    */
   @Test
   public void testDefaultAccessEnforcerRuntimeConnectionsAndScopedOAuthRefreshKey()
@@ -716,22 +718,38 @@ public class AuthorizationDelegationAndCacheSecurityTest {
     Principal plainRt = new Principal("runtime", Principal.PrincipalType.USER,
         new Credential(plainRtToken, Credential.CredentialType.INTERNAL));
 
-    // Connections (SYSTEM_APP_ENTITY): GET allowed in bound namespace; LIST, mutations, and
-    // cross-namespace/system GET denied.
+    // Connections (SYSTEM_APP_ENTITY): GET and USE allowed in bound namespace (matching
+    // ConnectionHandler ?requireUse=true); LIST, mutations, and cross-namespace/system denied.
     ConnectionEntityId ns1Conn = new ConnectionEntityId("ns1", "conn-1");
     enforcer.enforce(ns1Conn, plainRt, StandardPermission.GET);
+    enforcer.enforce(ns1Conn, plainRt, StandardPermission.USE);
+    enforcer.enforce(ns1Conn, plainRt, EnumSet.of(StandardPermission.GET, StandardPermission.USE));
     assertUnauthorized(() -> enforcer.enforce(ns1Conn, plainRt, StandardPermission.LIST));
     assertUnauthorized(() -> enforcer.enforce(ns1Conn, plainRt, StandardPermission.CREATE));
     assertUnauthorized(() -> enforcer.enforce(ns1Conn, plainRt, StandardPermission.UPDATE));
     assertUnauthorized(() -> enforcer.enforce(ns1Conn, plainRt, StandardPermission.DELETE));
-    assertUnauthorized(() -> enforcer.enforce(ns1Conn, plainRt, StandardPermission.USE));
     assertUnauthorized(() -> enforcer.enforceOnParent(
         EntityType.SYSTEM_APP_ENTITY, new NamespaceId("ns1"), plainRt, StandardPermission.LIST));
     assertUnauthorized(() -> enforcer.enforce(
         new ConnectionEntityId("ns2", "conn-1"), plainRt, StandardPermission.GET));
     assertUnauthorized(() -> enforcer.enforce(
+        new ConnectionEntityId("ns2", "conn-1"), plainRt, StandardPermission.USE));
+    assertUnauthorized(() -> enforcer.enforce(
         new ConnectionEntityId(NamespaceId.SYSTEM.getNamespace(), "conn-1"),
         plainRt, StandardPermission.GET));
+    assertUnauthorized(() -> enforcer.enforce(
+        new ConnectionEntityId(NamespaceId.SYSTEM.getNamespace(), "conn-1"),
+        plainRt, StandardPermission.USE));
+
+    // TASK_DELEGATION has no per-connection scope and must be denied StandardPermission.USE on
+    // connections even inside its bound namespace.
+    String tdToken = signTokenWithGroups("task-delegation", IdentifierType.TASK_DELEGATION,
+        claimsCodec.encodeTaskDelegationClaims("task-conn", "ns1", "alice", null));
+    Principal tdPrincipal = new Principal("task-delegation", Principal.PrincipalType.USER,
+        new Credential(tdToken, Credential.CredentialType.INTERNAL));
+    assertUnauthorized(() -> enforcer.enforce(ns1Conn, tdPrincipal, StandardPermission.USE));
+    assertUnauthorized(() -> enforcer.enforce(
+        ns1Conn, tdPrincipal, EnumSet.of(StandardPermission.GET, StandardPermission.USE)));
 
     // Plain RUNTIME token cannot read ANY system-namespace secure key (including OAuth keys)
     assertUnauthorized(() -> enforcer.enforce(
