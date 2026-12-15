@@ -93,7 +93,7 @@ public class EndpointAuthAnnotationScannerTest {
     EndpointAuthPolicyFragment scanned = new EndpointAuthAnnotationScanner()
         .scanHandlers(Collections.singletonList(new SampleHandler()));
 
-    Assert.assertEquals(3, scanned.getHandlerRules().size());
+    Assert.assertEquals(4, scanned.getHandlerRules().size());
     ServiceEndpointAuthPolicy policy = new ServiceEndpointAuthPolicy()
         .mergeWithAnnotations(scanned);
 
@@ -119,6 +119,13 @@ public class EndpointAuthAnnotationScannerTest {
     Assert.assertTrue(delegatedRule.isAllowed(PR_WRAPPED_DELEGATION));
     Assert.assertFalse(delegatedRule.isAllowed(TW_WRAPPED_DELEGATION));
     Assert.assertFalse(delegatedRule.isAllowed(TASK_WORKER));
+    Assert.assertFalse(delegatedRule.isAllowSystemNamespace());
+
+    EndpointAuthRule systemArtifactRule = policy.resolve(
+        new HandlerKey(SampleHandler.class, "readSystemArtifact", "GET"),
+        "/v3/namespaces/system/artifacts/a");
+    Assert.assertTrue(systemArtifactRule.isAllowSystemNamespace());
+    Assert.assertTrue(systemArtifactRule.isAllowed(TW_WRAPPED_USER));
 
     // Unannotated internal method falls back to SYSTEM-only prefix default.
     EndpointAuthRule unannotated = policy.resolve(
@@ -387,6 +394,16 @@ public class EndpointAuthAnnotationScannerTest {
         workerExternal = {WorkerScope.TASK_WORKER, WorkerScope.PREVIEW_RUNNER},
         workerDelegation = {WorkerScope.PREVIEW_RUNNER})
     public void readResource(HttpRequest request, HttpResponder responder) {
+      responder.sendStatus(HttpResponseStatus.OK);
+    }
+
+    @GET
+    @Path("/v3/namespaces/system/artifacts/a")
+    @EndpointAuth(
+        tiers = {CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER},
+        workerExternal = {WorkerScope.TASK_WORKER},
+        allowSystemNamespace = true)
+    public void readSystemArtifact(HttpRequest request, HttpResponder responder) {
       responder.sendStatus(HttpResponseStatus.OK);
     }
 

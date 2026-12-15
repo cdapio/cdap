@@ -30,8 +30,8 @@ public enum ChannelAuthenticationMode {
 
   /**
    * Internal service router ({@code InternalRouterService}) verifying caller credentials and
-   * forwarding verified headers intact to allowlisted downstream services without stripping Layer-2
-   * worker wrapping.
+   * forwarding verified headers intact to allowlisted downstream services without stripping worker
+   * envelope wrapping.
    */
   PROXY_PASSTHROUGH,
 

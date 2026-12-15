@@ -52,7 +52,6 @@ public final class VerifiedCaller {
   private final boolean readOnlyDelegation;
   @Nullable
   private final String userIp;
-  private final boolean legacyRuntimeToken;
   @Nullable
   private final String credentialDigest;
 
@@ -70,7 +69,6 @@ public final class VerifiedCaller {
     this.allowedOAuthCredential = builder.allowedOAuthCredential;
     this.readOnlyDelegation = builder.readOnlyDelegation;
     this.userIp = builder.userIp;
-    this.legacyRuntimeToken = builder.legacyRuntimeToken;
     this.credentialDigest = builder.credentialDigest;
   }
 
@@ -103,18 +101,18 @@ public final class VerifiedCaller {
   }
 
   /**
-   * Returns the verified Layer-1 credential (ciphertext for encrypted external credentials, or
-   * signed token for internal/managed credentials), never a plaintext external bearer token.
+   * Returns the verified unwrapped-envelope credential (ciphertext for encrypted external
+   * credentials, or signed token for internal/managed credentials), never a plaintext external
+   * bearer token.
    *
-   * @return optional Layer-1 credential
+   * @return optional verified credential
    */
   public Optional<Credential> getCredential() {
     return Optional.ofNullable(credential);
   }
 
   /**
-   * Returns the worker scope if this caller arrived via a Layer-2 {@code w1:} worker-wrapped
-   * credential.
+   * Returns the worker scope if this caller arrived via a {@code w1:} worker-wrapped credential.
    *
    * @return optional worker scope
    */
@@ -217,16 +215,6 @@ public final class VerifiedCaller {
   }
 
   /**
-   * Returns {@code true} if this caller authenticated using a legacy v2 {@code (INTERNAL, "runtime")}
-   * token during upgrade cutover.
-   *
-   * @return {@code true} for legacy v2 runtime tokens
-   */
-  public boolean isLegacyRuntimeToken() {
-    return legacyRuntimeToken;
-  }
-
-  /**
    * Returns an in-memory, non-reversible SHA-256 digest of the cryptographically verified
    * underlying credential (for example, the decrypted bearer token inside a randomized AEAD
    * ciphertext), if computed by the {@link CredentialVerifier}. Never serialized or logged.
@@ -238,7 +226,7 @@ public final class VerifiedCaller {
   }
 
   /**
-   * Constructs a {@link Principal} carrying this caller's verified principal name and Layer-1
+   * Constructs a {@link Principal} carrying this caller's verified principal name and verified
    * credential.
    *
    * @return verified {@link Principal}
@@ -257,7 +245,6 @@ public final class VerifiedCaller {
     }
     VerifiedCaller that = (VerifiedCaller) o;
     return readOnlyDelegation == that.readOnlyDelegation
-        && legacyRuntimeToken == that.legacyRuntimeToken
         && trustTier == that.trustTier
         && Objects.equals(principalName, that.principalName)
         && credentialsEqual(credential, that.credential)
@@ -280,7 +267,7 @@ public final class VerifiedCaller {
         credential == null ? null : credential.getValue(),
         delegatedViaWorker, boundRunId,
         boundNamespace, podId, taskId, onBehalfOfUser, allowedSecureKey, allowedOAuthCredential,
-        readOnlyDelegation, userIp, legacyRuntimeToken, credentialDigest);
+        readOnlyDelegation, userIp, credentialDigest);
   }
 
   /**
@@ -308,7 +295,6 @@ public final class VerifiedCaller {
         + ", podId='" + podId + '\''
         + ", taskId='" + taskId + '\''
         + ", readOnlyDelegation=" + readOnlyDelegation
-        + ", legacyRuntimeToken=" + legacyRuntimeToken
         + '}';
   }
 
@@ -340,7 +326,6 @@ public final class VerifiedCaller {
     private boolean readOnlyDelegation;
     @Nullable
     private String userIp;
-    private boolean legacyRuntimeToken;
     @Nullable
     private String credentialDigest;
 
@@ -372,14 +357,13 @@ public final class VerifiedCaller {
       this.allowedOAuthCredential = source.allowedOAuthCredential;
       this.readOnlyDelegation = source.readOnlyDelegation;
       this.userIp = source.userIp;
-      this.legacyRuntimeToken = source.legacyRuntimeToken;
       this.credentialDigest = source.credentialDigest;
     }
 
     /**
-     * Sets the Layer-1 verified credential.
+     * Sets the verified credential.
      *
-     * @param credential Layer-1 credential or {@code null}
+     * @param credential verified credential or {@code null}
      * @return this builder
      */
     public Builder setCredential(@Nullable Credential credential) {
@@ -388,7 +372,7 @@ public final class VerifiedCaller {
     }
 
     /**
-     * Sets the worker scope for Layer-2 worker-wrapped credentials.
+     * Sets the worker scope for {@code w1:} worker-wrapped credentials.
      *
      * @param delegatedViaWorker worker scope or {@code null}
      * @return this builder
@@ -499,17 +483,6 @@ public final class VerifiedCaller {
      */
     public Builder setUserIp(@Nullable String userIp) {
       this.userIp = userIp;
-      return this;
-    }
-
-    /**
-     * Marks whether this caller authenticated with a legacy v2 runtime token during cutover.
-     *
-     * @param legacyRuntimeToken {@code true} for legacy v2 runtime tokens
-     * @return this builder
-     */
-    public Builder setLegacyRuntimeToken(boolean legacyRuntimeToken) {
-      this.legacyRuntimeToken = legacyRuntimeToken;
       return this;
     }
 

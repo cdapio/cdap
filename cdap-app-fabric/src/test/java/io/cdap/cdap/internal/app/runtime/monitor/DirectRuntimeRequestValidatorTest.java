@@ -30,7 +30,6 @@ import io.cdap.cdap.api.artifact.ArtifactVersion;
 import io.cdap.cdap.api.common.Bytes;
 import io.cdap.cdap.api.metrics.MetricsCollectionService;
 import io.cdap.cdap.api.metrics.MetricsContext;
-import io.cdap.cdap.api.retry.RetryableException;
 import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.api.service.ServiceUnavailableException;
 import io.cdap.cdap.app.store.Store;
@@ -1497,9 +1496,9 @@ public class DirectRuntimeRequestValidatorTest {
         try {
           realFetcher.getRunRecordMeta(runId);
           Assert.fail("Expected RemoteProgramRunRecordFetcher with caller RUNTIME token to fail");
-        } catch (RetryableException expected) {
-          Assert.assertTrue(expected.getMessage()
-              .contains("Invalid internal access token type; got 'RUNTIME', want 'INTERNAL'"));
+        } catch (UnauthorizedException expected) {
+          Assert.assertTrue(expected.getMessage().contains("Invalid internal access token type"));
+          Assert.assertTrue(expected.getMessage().contains("got 'RUNTIME', want 'INTERNAL'"));
           Assert.assertEquals(
               Credential.CREDENTIAL_TYPE_INTERNAL + " " + runtimeTokenStr,
               receivedTokenHeader.get());
