@@ -38,11 +38,13 @@ import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.guice.InMemoryDiscoveryModule;
 import io.cdap.cdap.common.guice.LocalLocationModule;
 import io.cdap.cdap.common.guice.NamespaceAdminTestModule;
+import io.cdap.cdap.common.guice.NoOpAuditLogModule;
 import io.cdap.cdap.common.guice.RemoteAuthenticatorModules;
-import io.cdap.cdap.common.http.AuthenticationChannelHandler;
+import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
+import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.utils.TimeProvider;
 import io.cdap.cdap.config.Config;
@@ -63,10 +65,12 @@ import io.cdap.cdap.security.auth.AccessTokenCodec;
 import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.auth.context.AuthenticationContextModules;
+import io.cdap.cdap.security.auth.verifier.VerifiedPrincipalResolverModule;
 import io.cdap.cdap.security.authorization.AccessControllerInstantiator;
 import io.cdap.cdap.security.authorization.DefaultAccessEnforcer;
 import io.cdap.cdap.security.authorization.InternalAccessEnforcer;
 import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
+import io.cdap.cdap.security.guice.HttpServerSecurityModule;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authorization.AccessControllerSpi;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
@@ -76,18 +80,15 @@ import io.cdap.cdap.store.StoreDefinition;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.BodyConsumer;
 import io.cdap.http.BodyProducer;
-import io.cdap.http.ChannelPipelineModifier;
 import io.cdap.http.HttpResponder;
 import io.cdap.http.NettyHttpService;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
-import io.netty.channel.ChannelPipeline;
 import io.netty.handler.codec.http.DefaultHttpRequest;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
-import io.netty.util.concurrent.EventExecutor;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -539,8 +540,9 @@ public class RuntimeCallbackAllowlistRefreshTest {
     RuntimeScopes scopes = new RuntimeScopes(
         Collections.emptySet(), Collections.emptySet(),
         ImmutableSet.of("allowed-secret"), false);
+    AtomicInteger fetchCount = new AtomicInteger();
     RuntimeCallbackAllowlist neverLoaded = createToggleableAllowlist(
-        new AtomicReference<>(), new AtomicInteger(), new FakeTicker());
+        new AtomicReference<>(), fetchCount, new FakeTicker());
 
     try (ColdStartWireHarness harness = startColdStartHarness(
         "cold-start-enforced", scopes, neverLoaded, true)) {
@@ -582,14 +584,14 @@ public class RuntimeCallbackAllowlistRefreshTest {
       Assert.assertNull(
           harness.counters.get(RuntimeValidationFailure.API_NOT_ALLOWED.getMetricName()));
 
-      // 5. Malformed path -> 403, not forwarded, api_not_allowed metric incremented
+      // 5. Malformed traversal path -> 400 Bad Request rejected at routing canonicalization before
+      //    allowlist matching, never forwarded and triggering no extra fetch
       assertWireStatusWithoutTokenFailureHeader(
           harness.hostPort + serviceUri(harness.runId, Constants.Service.SECURE_STORE_SERVICE,
               "/v3/namespaces/default/%2e%2e/securekeys/allowed-secret"),
-          "GET", null, HttpURLConnection.HTTP_FORBIDDEN);
+          "GET", null, HttpURLConnection.HTTP_BAD_REQUEST);
       Assert.assertEquals(1, harness.scopedCalls.get());
-      Assert.assertEquals(Long.valueOf(1L),
-          harness.counters.get(RuntimeValidationFailure.API_NOT_ALLOWED.getMetricName()));
+      Assert.assertEquals(1, fetchCount.get());
     }
   }
 
@@ -791,8 +793,9 @@ public class RuntimeCallbackAllowlistRefreshTest {
           harness.counters.get(RuntimeValidationFailure.API_NOT_ALLOWED.getMetricName()));
     }
 
-    // 3. Wire report-only cold start: forbidden service -> forwarded + metric (0 fetches);
-    //    non-forbidden unknown service -> forwarded without metric (triggers fetch)
+    // 3. Wire report-only cold start: immutable forbidden-service floor still denies forbidden
+    //    service with 403 + metric (0 fetches), while non-forbidden unknown service is forwarded
+    //    without metric (triggers fetch)
     AtomicInteger reportOnlyFetches = new AtomicInteger();
     RuntimeCallbackAllowlist neverLoadedReportOnly = createToggleableAllowlist(
         new AtomicReference<>(), reportOnlyFetches, new FakeTicker());
@@ -800,8 +803,8 @@ public class RuntimeCallbackAllowlistRefreshTest {
         "cold-start-forbidden-reportonly", emptyScopes, neverLoadedReportOnly, false)) {
       assertWireStatusWithoutTokenFailureHeader(
           harness.hostPort + serviceUri(harness.runId, Constants.Service.METRICS, "/echo"),
-          "GET", null, HttpURLConnection.HTTP_OK);
-      Assert.assertNotNull(harness.capturedHeaders.get());
+          "GET", null, HttpURLConnection.HTTP_FORBIDDEN);
+      Assert.assertNull(harness.capturedHeaders.get());
       Assert.assertEquals(0, reportOnlyFetches.get());
       Assert.assertEquals(Long.valueOf(1L),
           harness.counters.get(RuntimeValidationFailure.API_NOT_ALLOWED.getMetricName()));
@@ -1161,18 +1164,12 @@ public class RuntimeCallbackAllowlistRefreshTest {
       RuntimeCallbackAllowlistHttpHandler allowlistHandler =
           injector.getInstance(RuntimeCallbackAllowlistHttpHandler.class);
 
-      NettyHttpService appFabricService = NettyHttpService.builder(
-              Constants.Service.APP_FABRIC_HTTP)
+      CommonNettyHttpServiceFactory httpServiceFactory =
+          injector.getInstance(CommonNettyHttpServiceFactory.class);
+      NettyHttpService appFabricService = httpServiceFactory.builder(
+              Constants.Service.APP_FABRIC_HTTP, ChannelAuthenticationMode.STRICT)
           .setHost(InetAddress.getLocalHost().getCanonicalHostName())
           .setExceptionHandler(new HttpExceptionHandler())
-          .setChannelPipelineModifier(new ChannelPipelineModifier() {
-            @Override
-            public void modify(ChannelPipeline pipeline) {
-              EventExecutor dispatcherExecutor = pipeline.context("dispatcher").executor();
-              pipeline.addBefore(dispatcherExecutor, "dispatcher", "authenticator",
-                  new AuthenticationChannelHandler(true, false, false, null, null));
-            }
-          })
           .setHttpHandlers(allowlistHandler)
           .build();
       appFabricService.start();
@@ -1234,10 +1231,10 @@ public class RuntimeCallbackAllowlistRefreshTest {
         Assert.assertEquals(Long.valueOf(1L),
             reportCounters.get(RuntimeValidationFailure.API_NOT_ALLOWED.getMetricName()));
 
-        // 3. Legacy token with CDAP-UserId: runtime (as set by RuntimeIdentityHandler) and a
-        //    valid INTERNAL token: forwarded by router, rejected 403 by handler
+        // 3. Non-RUNTIME caller with a legacy INTERNAL "runtime" header is exchanged to a
+        //    run-bound RUNTIME token by RuntimeServiceRoutingHandler and rejected 403 by AppFabric
         RuntimeRequestValidator legacyValidator = (id, req) ->
-            ValidatedRuntimeRequest.legacy(new ProgramRunInfo(ProgramRunStatus.RUNNING));
+            ValidatedRuntimeRequest.system(new ProgramRunInfo(ProgramRunStatus.RUNNING));
         RuntimeServiceRoutingHandler legacyRouter = new RuntimeServiceRoutingHandler(
             discoveryClient,
             legacyValidator,
@@ -1868,10 +1865,13 @@ public class RuntimeCallbackAllowlistRefreshTest {
         new SystemDatasetRuntimeModule().getInMemoryModules(),
         new DataSetsModules().getInMemoryModules(),
         new NamespaceAdminTestModule(),
+        new NoOpAuditLogModule(),
         new StorageModule(),
         new ConfigStoreModule(),
         new CoreSecurityRuntimeModule().getInMemoryModules(),
+        new HttpServerSecurityModule(HttpServerSecurityModule.Profile.STRICT),
         new UserCredentialAeadEncryptionModule(),
+        new VerifiedPrincipalResolverModule(),
         new AuthenticationContextModules().getMasterModule(),
         new AbstractModule() {
           @Override

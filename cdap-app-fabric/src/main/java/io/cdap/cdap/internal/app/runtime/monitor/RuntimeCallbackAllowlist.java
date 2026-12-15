@@ -895,7 +895,14 @@ final class RuntimeCallbackAllowlist {
     return true;
   }
 
-  private static String extractLogPath(String servicePath) {
+  /**
+   * Extracts a sanitized path suitable for logging and validation metrics without query or
+   * fragment components.
+   */
+  static String extractLogPath(@Nullable String servicePath) {
+    if (servicePath == null) {
+      return "";
+    }
     try {
       URI uri = URI.create(servicePath);
       if (uri.getScheme() == null && uri.getRawAuthority() == null && uri.getPath() != null) {

@@ -281,6 +281,18 @@ public class RuntimeServiceRoutingHandler extends AbstractServiceRoutingHandler 
   @Override
   protected void validateTargetService(HttpRequest request, String service)
       throws AccessException, BadRequestException {
+    validateTargetService(request, service, null, null);
+  }
+
+  /**
+   * Validates that {@code service} is permitted as a runtime routing destination, enforcing the
+   * immutable forbidden-service and non-system user-service floors before inspecting bundled or
+   * dynamically loaded extra rules. When rejecting a {@code RUNTIME}-token call, records an
+   * {@link RuntimeValidationFailure#API_NOT_ALLOWED} metric before throwing.
+   */
+  private void validateTargetService(HttpRequest request, String service,
+      @Nullable ProgramRunId runtimeTokenRunId, @Nullable String canonicalServicePath)
+      throws AccessException, BadRequestException {
     if (service == null || service.isEmpty()) {
       throw new BadRequestException("Target service must not be empty");
     }
@@ -290,10 +302,11 @@ public class RuntimeServiceRoutingHandler extends AbstractServiceRoutingHandler 
     }
     // Immutable forbidden-service floor: never permit critical control-plane infrastructure
     // (unless explicitly matched by a bundled rule such as log.saver publish) or non-system user
-    // program services regardless of extra allowlist rules.
+    // program services regardless of extra allowlist rules or report-only mode.
     if ((RuntimeCallbackAllowlist.isForbiddenService(service)
             && !allowlist.hasBundledService(service))
         || (ServiceDiscoverable.isUserService(service) && !isSystemAppService(service))) {
+      reportDisallowedServiceFailure(runtimeTokenRunId, service, request, canonicalServicePath);
       throw new UnauthorizedException(String.format(
           "Runtime routing request to forbidden service '%s' is not permitted", service));
     }
@@ -305,16 +318,37 @@ public class RuntimeServiceRoutingHandler extends AbstractServiceRoutingHandler 
       return;
     }
     if (status == RuntimeCallbackAllowlist.ServiceStatus.UNAVAILABLE) {
-      if (validationReporter.isValidationEnabled()) {
-        throw new ServiceUnavailableException(Constants.Service.RUNTIME,
-            "Runtime callback allowlist extra rules have not been loaded yet");
+      if (runtimeTokenRunId != null) {
+        if (validationReporter.isValidationEnabled()) {
+          throw new ServiceUnavailableException(Constants.Service.RUNTIME,
+              "Runtime callback allowlist extra rules have not been loaded yet");
+        }
+        SAMPLED_LOG.debug("Extra runtime callback allowlist rules not yet loaded; allowing target "
+            + "service '{}' in report-only mode", service);
+        return;
       }
-      SAMPLED_LOG.debug("Extra runtime callback allowlist rules not yet loaded; allowing target "
-          + "service '{}' in report-only mode", service);
-      return;
+      throw new UnauthorizedException(String.format(
+          "Runtime routing request to disallowed service '%s' is not permitted", service));
     }
+    reportDisallowedServiceFailure(runtimeTokenRunId, service, request, canonicalServicePath);
     throw new UnauthorizedException(String.format(
         "Runtime routing request to disallowed service '%s' is not permitted", service));
+  }
+
+  /**
+   * Emits an {@link RuntimeValidationFailure#API_NOT_ALLOWED} validation failure event when a
+   * {@code RUNTIME}-token request is rejected at target-service validation.
+   */
+  private void reportDisallowedServiceFailure(@Nullable ProgramRunId runtimeTokenRunId,
+      String service, HttpRequest request, @Nullable String canonicalServicePath) {
+    if (runtimeTokenRunId != null) {
+      validationReporter.reportFailure(
+          RuntimeValidationFailure.API_NOT_ALLOWED,
+          runtimeTokenRunId,
+          service,
+          request.method().name(),
+          RuntimeCallbackAllowlist.extractLogPath(canonicalServicePath));
+    }
   }
 
   @Override
@@ -349,7 +383,8 @@ public class RuntimeServiceRoutingHandler extends AbstractServiceRoutingHandler 
       throw new BadRequestException("Invalid service routing path");
     }
     String canonicalServicePath = extractCanonicalServicePath(request.uri(), prefix);
-    validateTargetService(request, service);
+    ProgramRunId runtimeTokenRunId = validated.isRuntimeToken() ? validated.getTokenRunId() : null;
+    validateTargetService(request, service, runtimeTokenRunId, canonicalServicePath);
 
     if (!validated.isRuntimeToken()) {
       ProgramRunId targetRunId = internalAuthEnabled ? urlRunId : null;
