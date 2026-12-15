@@ -32,7 +32,6 @@ import io.cdap.cdap.api.artifact.ArtifactVersionRange;
 import io.cdap.cdap.api.data.schema.Schema;
 import io.cdap.cdap.api.plugin.PluginClass;
 import io.cdap.cdap.api.plugin.Requirements;
-import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.NamespaceNotFoundException;
 import io.cdap.cdap.common.NotFoundException;
@@ -84,8 +83,6 @@ import javax.ws.rs.Path;
 import javax.ws.rs.PathParam;
 import javax.ws.rs.QueryParam;
 import org.apache.twill.filesystem.Location;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * Internal {@link io.cdap.http.HttpHandler} for managing artifacts.
@@ -94,7 +91,6 @@ import org.slf4j.LoggerFactory;
 @Path(Constants.Gateway.INTERNAL_API_VERSION_3)
 public class ArtifactHttpHandlerInternal extends AbstractHttpHandler {
 
-  private static final Logger LOG = LoggerFactory.getLogger(ArtifactHttpHandlerInternal.class);
   private static final Gson GSON = new GsonBuilder()
       .registerTypeAdapter(Schema.class, new SchemaTypeAdapter())
       .registerTypeAdapter(Requirements.class, new RequirementsCodec())
@@ -141,26 +137,12 @@ public class ArtifactHttpHandlerInternal extends AbstractHttpHandler {
       allowSystemNamespace = true)
   public void listArtifacts(HttpRequest request, HttpResponder responder,
       @PathParam("namespace-id") String namespace) throws Exception {
-    NamespaceId namespaceId;
-    try {
-      namespaceId = new NamespaceId(namespace);
-    } catch (IllegalArgumentException e) {
-      throw new BadRequestException("Invalid namespace: " + namespace, e);
+    NamespaceId namespaceId = parseNamespaceId(namespace);
+    List<ArtifactInfo> result = new ArrayList<>(artifactRepository.getArtifactsInfo(namespaceId));
+    if (!NamespaceId.SYSTEM.equals(namespaceId)) {
+      result.addAll(artifactRepository.getArtifactsInfo(NamespaceId.SYSTEM));
     }
-    try {
-      List<ArtifactInfo> result = new ArrayList<>(artifactRepository.getArtifactsInfo(namespaceId));
-      if (!NamespaceId.SYSTEM.equals(namespaceId)) {
-        result.addAll(artifactRepository.getArtifactsInfo(NamespaceId.SYSTEM));
-      }
-      responder.sendJson(HttpResponseStatus.OK, GSON.toJson(result, ARTIFACT_INFO_LIST_TYPE));
-    } catch (AccessException | NotFoundException e) {
-      throw e;
-    } catch (Exception e) {
-      LOG.warn("Exception reading artifact metadata for namespace {} from the store.", namespace,
-          e);
-      responder.sendString(HttpResponseStatus.INTERNAL_SERVER_ERROR,
-          "Error reading artifact metadata from the store.");
-    }
+    responder.sendJson(HttpResponseStatus.OK, GSON.toJson(result, ARTIFACT_INFO_LIST_TYPE));
   }
 
   @GET
@@ -320,18 +302,9 @@ public class ArtifactHttpHandlerInternal extends AbstractHttpHandler {
     } catch (IllegalArgumentException e) {
       throw new BadRequestException("Invalid artifact identifier: " + e.getMessage(), e);
     }
-    try {
-      ArtifactDetail artifactDetail = artifactRepository.getArtifact(artifactId);
-      responder.sendString(HttpResponseStatus.OK,
-          artifactDetail.getDescriptor().getLocation().toURI().getPath());
-    } catch (AccessException | NotFoundException e) {
-      throw e;
-    } catch (Exception e) {
-      LOG.warn("Exception reading artifact metadata for namespace {} from the store.", namespaceId,
-          e);
-      responder.sendString(HttpResponseStatus.INTERNAL_SERVER_ERROR,
-          "Error reading artifact metadata from the store.");
-    }
+    ArtifactDetail artifactDetail = artifactRepository.getArtifact(artifactId);
+    responder.sendString(HttpResponseStatus.OK,
+        artifactDetail.getDescriptor().getLocation().toURI().getPath());
   }
 
   /**
