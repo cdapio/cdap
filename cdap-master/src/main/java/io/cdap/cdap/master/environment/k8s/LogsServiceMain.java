@@ -108,7 +108,7 @@ public class LogsServiceMain extends AbstractServiceMain<EnvironmentOptions> {
                 (binder(), HttpHandler.class, Names.named(Constants.LogSaver.LOG_SAVER_HANDLER));
             handlerBinder.addBinding().to(LogHttpHandler.class);
             handlerBinder.addBinding().to(ErrorClassificationHttpHandler.class);
-            CommonHandlers.add(handlerBinder);
+            CommonHandlers.add(handlerBinder, Constants.Service.LOGSAVER);
             bind(ProgramRunRecordFetcher.class).to(RemoteProgramRunRecordFetcher.class);
 
             bind(LogBufferService.class).in(Scopes.SINGLETON);

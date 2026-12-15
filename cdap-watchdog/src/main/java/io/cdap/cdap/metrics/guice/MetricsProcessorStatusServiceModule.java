@@ -36,7 +36,7 @@ public class MetricsProcessorStatusServiceModule extends PrivateModule {
     Multibinder<HttpHandler> handlerBinder = Multibinder.newSetBinder
         (binder(), HttpHandler.class,
             Names.named(Constants.MetricsProcessor.METRICS_PROCESSOR_STATUS_HANDLER));
-    CommonHandlers.add(handlerBinder);
+    CommonHandlers.add(handlerBinder, Constants.Service.METRICS_PROCESSOR);
     expose(MetricsProcessorStatusService.class);
   }
 }
