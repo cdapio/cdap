@@ -35,6 +35,7 @@ import io.cdap.cdap.app.program.ProgramDescriptor;
 import io.cdap.cdap.app.runtime.ProgramOptions;
 import io.cdap.cdap.app.runtime.ProgramStateWriter;
 import io.cdap.cdap.app.store.Store;
+import io.cdap.cdap.common.ProgramRunForbiddenException;
 import io.cdap.cdap.common.app.RunIds;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
@@ -417,6 +418,42 @@ public class ProgramLifecycleServiceRuntimeTokenTest {
         captureProvisioningOptions().getArguments()
             .getOption(ProgramOptionConstants.RUNTIME_SCOPES));
     Assert.assertEquals(RuntimeScopes.wildcardAll(), errorScopes);
+  }
+
+  @Test
+  public void testUserProgramLaunchDisabledRejectsNativeNonSystemAllowsSystemAndIsolated()
+      throws Exception {
+    cConf.setBoolean(Constants.AppFabric.USER_PROGRAM_LAUNCH_DISABLED, true);
+    ProgramLifecycleService disabledService = newLifecycleService(connectionPropertiesFetcher);
+    stubApp(appSpecWithProp("val"));
+
+    // 1. Non-system user program with NATIVE profile (distinct ProfileId instance -> tests equals)
+    //    must throw ProgramRunForbiddenException.
+    Map<String, String> nativeArgs = Collections.singletonMap(
+        SystemArguments.PROFILE_NAME, ProfileId.NATIVE.getScopedName());
+    try {
+      disabledService.createProgramOptions(WORKFLOW_ID, nativeArgs, Collections.emptyMap(), false);
+      Assert.fail("Expected ProgramRunForbiddenException for non-system NATIVE launch");
+    } catch (ProgramRunForbiddenException expected) {
+      // expected
+    }
+
+    // 2. Non-system user program with isolated Dataproc profile must succeed.
+    Map<String, String> dataprocArgs = Collections.singletonMap(
+        SystemArguments.PROFILE_NAME, DATAPROC_PROFILE_ID.getScopedName());
+    ProgramOptions isolatedOpts = disabledService.createProgramOptions(
+        WORKFLOW_ID, dataprocArgs, Collections.emptyMap(), false);
+    Assert.assertNotNull(isolatedOpts);
+
+    // 3. System-namespace program with NATIVE profile (distinct NamespaceId("system") instance)
+    //    must succeed.
+    ProgramId systemWorkflow = new NamespaceId("system").app("sysApp", "1.0")
+        .workflow("DataPipelineWorkflow");
+    ApplicationSpecification sysSpec = appSpecWithProp("val");
+    Mockito.when(store.getApplication(systemWorkflow.getParent())).thenReturn(sysSpec);
+    ProgramOptions systemOpts = disabledService.createProgramOptions(
+        systemWorkflow, nativeArgs, Collections.emptyMap(), false);
+    Assert.assertNotNull(systemOpts);
   }
 
   private void stubApp(ApplicationSpecification appSpec) throws Exception {

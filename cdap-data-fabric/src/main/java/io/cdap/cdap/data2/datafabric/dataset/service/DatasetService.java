@@ -32,6 +32,9 @@ import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.security.HttpsEnabler;
 import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
+import io.cdap.cdap.common.security.auth.ImpersonationCredentialIssuer;
+import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
+import io.cdap.cdap.common.security.auth.InternalSystemContextRunner;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.data2.metrics.DatasetMetricsReporter;
 import io.cdap.http.ChannelPipelineModifier;
@@ -79,14 +82,21 @@ public class DatasetService extends AbstractService {
       @Named(Constants.Service.DATASET_MANAGER) ChannelAuthenticationMode authenticationMode,
       Set<DatasetMetricsReporter> metricReporters,
       DatasetTypeService datasetTypeService,
-      DatasetInstanceService datasetInstanceService) {
+      DatasetInstanceService datasetInstanceService,
+      InternalCallAuthorizer internalCallAuthorizer,
+      ImpersonationCredentialIssuer impersonationCredentialIssuer,
+      InternalSystemContextRunner internalSystemContextRunner) {
     this.cConf = cConf;
     this.typeService = datasetTypeService;
-    DatasetTypeHandler datasetTypeHandler = new DatasetTypeHandler(datasetTypeService);
+    DatasetImpersonationEnforcer impersonationEnforcer = new DatasetImpersonationEnforcer(
+        internalCallAuthorizer, impersonationCredentialIssuer, internalSystemContextRunner);
+    DatasetTypeHandler datasetTypeHandler = new DatasetTypeHandler(
+        datasetTypeService, impersonationEnforcer);
     DatasetInstanceHandler datasetInstanceHandler = new DatasetInstanceHandler(
-        datasetInstanceService);
+        datasetInstanceService, impersonationEnforcer);
     CommonNettyHttpServiceBuilder builder = commonNettyHttpServiceFactory.builder(
-        Constants.Service.DATASET_MANAGER, authenticationMode);
+        Constants.Service.DATASET_MANAGER, authenticationMode)
+        .setResolvedHandlerAuthEnabled(cConf.getBoolean(Constants.Security.INTERNAL_AUTH_ENABLED));
     if (LOG.isTraceEnabled()) {
       builder.addChannelPipelineModifier(new ChannelPipelineModifier() {
         @Override

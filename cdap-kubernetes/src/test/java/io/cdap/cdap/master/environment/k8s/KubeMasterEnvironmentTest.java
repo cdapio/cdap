@@ -25,6 +25,7 @@ import static org.mockito.Mockito.when;
 import io.cdap.cdap.k8s.common.TemporaryLocalFileProvider;
 import io.cdap.cdap.k8s.runtime.KubeTwillRunnerService;
 import io.cdap.cdap.k8s.util.WorkloadIdentityUtil;
+import io.cdap.cdap.master.spi.MasterOptionConstants;
 import io.cdap.cdap.master.spi.environment.spark.SparkConfig;
 import io.cdap.cdap.master.spi.environment.spark.SparkSubmitContext;
 import io.kubernetes.client.openapi.apis.CoreV1Api;
@@ -36,6 +37,7 @@ import io.kubernetes.client.openapi.models.V1ObjectMeta;
 import io.kubernetes.client.openapi.models.V1Pod;
 import io.kubernetes.client.openapi.models.V1PodSpec;
 import io.kubernetes.client.openapi.models.V1ProjectedVolumeSource;
+import io.kubernetes.client.openapi.models.V1SecretVolumeSource;
 import io.kubernetes.client.openapi.models.V1ServiceAccountTokenProjection;
 import io.kubernetes.client.openapi.models.V1Volume;
 import io.kubernetes.client.openapi.models.V1VolumeMount;
@@ -336,6 +338,80 @@ public class KubeMasterEnvironmentTest {
         loaded.getMetadata().getLabels());
     Assert.assertEquals(Collections.singletonMap("pool", "default"),
         loaded.getSpec().getNodeSelector());
+  }
+
+  @Test
+  public void testHostSecretVolumesMountedOnlyForSystemNamespaceSparkSubmissions() throws Exception {
+    File dummyFile = temporaryFolder.newFile();
+    V1Volume secretVolume = new V1Volume()
+        .name("cdap-master-secret")
+        .secret(new V1SecretVolumeSource().secretName("cdap-master-secret"));
+    V1VolumeMount secretMount = new V1VolumeMount()
+        .name("cdap-master-secret")
+        .mountPath("/etc/cdap/master-secret")
+        .readOnly(true);
+    kubeMasterEnvironment.setPodInfo(new PodInfo(
+        "pod-info", "pod-info-dir", dummyFile.getAbsolutePath(),
+        dummyFile.getAbsolutePath(), UUID.randomUUID().toString(),
+        dummyFile.getAbsolutePath(), dummyFile.getAbsolutePath(),
+        KUBE_NAMESPACE, Collections.emptyMap(),
+        Collections.emptyList(), "service-account", "runtime-class",
+        Collections.singletonList(secretVolume), "container-label-name", "container-image",
+        Collections.singletonList(secretMount), Collections.emptyList(), null,
+        "image-pull-policy"));
+
+    // User namespace Spark submission must NOT mount host master secret volumes.
+    Map<String, String> userConfig = new HashMap<>();
+    userConfig.put(MasterOptionConstants.RUNTIME_NAMESPACE, "default");
+    SparkConfig userSparkConfig = kubeMasterEnvironment.generateSparkSubmitConfig(
+        new SparkSubmitContext(Collections.emptyMap(), userConfig, 1, 1));
+    V1Pod userDriver = Yaml.loadAs(
+        new File(userSparkConfig.getConfigs().get(KubeMasterEnvironment.SPARK_KUBERNETES_DRIVER_POD_TEMPLATE)),
+        V1Pod.class);
+    V1Pod userExecutor = Yaml.loadAs(
+        new File(userSparkConfig.getConfigs().get(KubeMasterEnvironment.SPARK_KUBERNETES_EXECUTOR_POD_TEMPLATE)),
+        V1Pod.class);
+    assertVolumeAbsent(userDriver, "cdap-master-secret");
+    assertVolumeAbsent(userExecutor, "cdap-master-secret");
+
+    // Unspecified runtime namespace also fails closed (must NOT mount host master secrets).
+    SparkConfig unspecifiedSparkConfig = kubeMasterEnvironment.generateSparkSubmitConfig(
+        new SparkSubmitContext(Collections.emptyMap(), Collections.emptyMap(), 1, 1));
+    V1Pod unspecifiedDriver = Yaml.loadAs(
+        new File(unspecifiedSparkConfig.getConfigs().get(KubeMasterEnvironment.SPARK_KUBERNETES_DRIVER_POD_TEMPLATE)),
+        V1Pod.class);
+    V1Pod unspecifiedExecutor = Yaml.loadAs(
+        new File(unspecifiedSparkConfig.getConfigs().get(KubeMasterEnvironment.SPARK_KUBERNETES_EXECUTOR_POD_TEMPLATE)),
+        V1Pod.class);
+    assertVolumeAbsent(unspecifiedDriver, "cdap-master-secret");
+    assertVolumeAbsent(unspecifiedExecutor, "cdap-master-secret");
+
+    // System namespace Spark submission retains host secret mounts.
+    Map<String, String> systemConfig = new HashMap<>();
+    systemConfig.put(MasterOptionConstants.RUNTIME_NAMESPACE, "system");
+    SparkConfig systemSparkConfig = kubeMasterEnvironment.generateSparkSubmitConfig(
+        new SparkSubmitContext(Collections.emptyMap(), systemConfig, 1, 1));
+    V1Pod systemDriver = Yaml.loadAs(
+        new File(systemSparkConfig.getConfigs().get(KubeMasterEnvironment.SPARK_KUBERNETES_DRIVER_POD_TEMPLATE)),
+        V1Pod.class);
+    V1Pod systemExecutor = Yaml.loadAs(
+        new File(systemSparkConfig.getConfigs().get(KubeMasterEnvironment.SPARK_KUBERNETES_EXECUTOR_POD_TEMPLATE)),
+        V1Pod.class);
+    assertContainsVolume(systemDriver, secretVolume);
+    assertContainersContainVolumeMount(systemDriver, secretMount);
+    assertContainsVolume(systemExecutor, secretVolume);
+    assertContainersContainVolumeMount(systemExecutor, secretMount);
+  }
+
+  private void assertVolumeAbsent(V1Pod pod, String volumeName) {
+    for (V1Volume volume : pod.getSpec().getVolumes()) {
+      Assert.assertNotEquals(volumeName, volume.getName());
+    }
+    for (V1Container container : pod.getSpec().getContainers()) {
+      for (V1VolumeMount mount : container.getVolumeMounts()) {
+        Assert.assertNotEquals(volumeName, mount.getName());
+      }
+    }
   }
 
   private void assertNoEmptyMapsInPodTemplateYaml(File... podTemplateFiles) throws IOException {

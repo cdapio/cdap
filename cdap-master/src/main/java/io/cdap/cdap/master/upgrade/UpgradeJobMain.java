@@ -28,7 +28,6 @@ import io.cdap.cdap.client.config.ConnectionConfig;
 import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.conf.CConfiguration;
-import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.service.Retries;
 import io.cdap.cdap.common.service.RetryStrategies;
 import io.cdap.cdap.common.service.RetryStrategy;
@@ -40,7 +39,6 @@ import io.cdap.cdap.proto.id.ApplicationId;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.ScheduleId;
 import io.cdap.cdap.proto.id.WorkflowId;
-import io.cdap.cdap.security.impersonation.SecurityUtil;
 import java.io.IOException;
 import java.lang.reflect.Type;
 import java.util.List;
@@ -82,30 +80,31 @@ public class UpgradeJobMain {
             .setConnectionConfig(connectionConfig)
             .setAppListPageSize(APP_LIST_PAGE_SIZE);
 
-    // If used in proxy mode, attach a user ID header to upgrade jobs.
+    // If used in proxy mode, attach verified internal token (when internal auth is enabled)
+    // and optional proxy user ID header to upgrade jobs.
     CConfiguration cConf = CConfiguration.create();
-    if (SecurityUtil.isProxySecurity(cConf)) {
-      String proxyUserID = cConf.get(Constants.Security.Authentication.PROXY_USER_ID_HEADER);
-      if (proxyUserID == null) {
-        throw new RuntimeException("Invalid proxy user ID header");
+    try (UpgradeClientAuthenticator authenticator = new UpgradeClientAuthenticator(cConf)) {
+      try {
+        authenticator.configureAuthentication(clientConfigBuilder);
+      } catch (IOException e) {
+        throw new RuntimeException("Failed to configure upgrade client authentication.", e);
       }
-      clientConfigBuilder.addAdditionalHeader(proxyUserID, UpgradeUserIDProvider.getUserID());
-    }
 
-    ClientConfig clientConfig = clientConfigBuilder.build();
+      ClientConfig clientConfig = clientConfigBuilder.build();
 
-    RetryStrategy retryStrategy =
-        RetryStrategies.timeLimit(120, TimeUnit.SECONDS,
-            RetryStrategies.exponentialDelay(500, 5000, TimeUnit.MILLISECONDS));
+      RetryStrategy retryStrategy =
+          RetryStrategies.timeLimit(120, TimeUnit.SECONDS,
+              RetryStrategies.exponentialDelay(500, 5000, TimeUnit.MILLISECONDS));
 
-    try {
-      Retries.callWithRetries(
-          () -> {
-            suspendSchedulesAndStopPipelines(clientConfig);
-            return null;
-          }, retryStrategy, e -> e instanceof IOException || e instanceof NotFoundException);
-    } catch (Exception e) {
-      throw new RuntimeException("Failed to prepare instance for upgrade.", e);
+      try {
+        Retries.callWithRetries(
+            () -> {
+              suspendSchedulesAndStopPipelines(clientConfig);
+              return null;
+            }, retryStrategy, e -> e instanceof IOException || e instanceof NotFoundException);
+      } catch (Exception e) {
+        throw new RuntimeException("Failed to prepare instance for upgrade.", e);
+      }
     }
   }
 
