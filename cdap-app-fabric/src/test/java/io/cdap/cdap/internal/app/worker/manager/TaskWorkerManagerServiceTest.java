@@ -21,13 +21,28 @@ import com.google.common.util.concurrent.Service;
 import com.google.inject.ConfigurationException;
 import com.google.inject.Guice;
 import com.google.inject.Injector;
+import com.google.inject.Key;
+import com.google.inject.TypeLiteral;
 import com.google.inject.name.Names;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.conf.SConfiguration;
 import io.cdap.cdap.common.discovery.URIScheme;
+import io.cdap.cdap.common.guice.ConfigModule;
+import io.cdap.cdap.common.guice.IOModule;
+import io.cdap.cdap.common.internal.remote.ClientValidator;
+import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.security.HttpsEnabler;
+import io.cdap.cdap.common.security.auth.TokenClaimsCodec;
 import io.cdap.cdap.common.service.Services;
+import io.cdap.cdap.internal.app.worker.sidecar.TaskDispatchClientValidator;
+import io.cdap.cdap.proto.security.Credential;
+import io.cdap.cdap.security.auth.AccessToken;
+import io.cdap.cdap.security.auth.TokenManager;
+import io.cdap.cdap.security.auth.UserIdentity;
+import io.cdap.cdap.security.auth.context.SystemInternalTokenIssuer;
+import io.cdap.cdap.security.auth.verifier.DefaultTaskDelegationTokenIssuer;
+import io.cdap.cdap.security.guice.CoreSecurityRuntimeModule;
 import io.cdap.http.AbstractHttpHandler;
 import io.cdap.http.HttpResponder;
 import io.cdap.http.NettyHttpService;
@@ -40,11 +55,15 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import java.util.Collections;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.annotation.Nullable;
 import javax.net.ssl.HttpsURLConnection;
 import javax.ws.rs.POST;
 import javax.ws.rs.Path;
+import org.apache.hadoop.security.UserGroupInformation;
 import org.apache.twill.common.Cancellable;
 import org.apache.twill.discovery.Discoverable;
 import org.apache.twill.discovery.DiscoveryService;
@@ -145,6 +164,7 @@ public class TaskWorkerManagerServiceTest {
       binder.bind(DiscoveryServiceClient.class)
           .annotatedWith(Names.named(TaskWorkerManagerService.WORKER_DISCOVERY))
           .toInstance(discoveryService);
+      binder.bind(ClientValidator.class).toInstance(ClientValidator.NO_OP);
     });
 
     Assert.assertSame(injector.getInstance(TaskWorkerManagerService.class),
@@ -159,14 +179,125 @@ public class TaskWorkerManagerServiceTest {
       binder.bind(SConfiguration.class).toInstance(SConfiguration.create());
       binder.bind(DiscoveryService.class).toInstance(discoveryService);
       binder.bind(DiscoveryServiceClient.class).toInstance(discoveryService);
+      binder.bind(ClientValidator.class).toInstance(ClientValidator.NO_OP);
     });
 
     injector.getInstance(TaskWorkerManagerService.class);
   }
 
+  @Test
+  public void testStartFailsClosedWithoutClientValidatorWhenInternalAuthEnabled() {
+    cConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
+    TaskWorkerManagerService service = new TaskWorkerManagerService(
+        cConf, SConfiguration.create(), discoveryService, discoveryService, ClientValidator.NO_OP);
+    try {
+      Services.startAndWait(service);
+      Assert.fail("Expected startup failure when internal auth is enabled with NO_OP validator");
+    } catch (RuntimeException expected) {
+      Assert.assertTrue(expected.getCause() instanceof IllegalStateException);
+    }
+  }
+
+  @Test
+  public void testFrontDoorClientAuthEnforcedBeforeLeasingAndPingRemainsOpen() throws Exception {
+    cConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
+    Injector securityInjector = Guice.createInjector(
+        new ConfigModule(cConf),
+        new IOModule(),
+        new CoreSecurityRuntimeModule().getInMemoryModules());
+    TokenManager tokenManager = securityInjector.getInstance(TokenManager.class);
+    Codec<AccessToken> codec = securityInjector.getInstance(
+        Key.get(new TypeLiteral<Codec<AccessToken>>() {
+        }));
+    Services.startAndWait(tokenManager);
+    TaskWorkerManagerService service = new TaskWorkerManagerService(
+        cConf, SConfiguration.create(), discoveryService, discoveryService,
+        new TaskDispatchClientValidator(cConf, tokenManager, codec));
+    Services.startAndWait(service);
+    try {
+      // Readiness probe stays open without any token.
+      InetSocketAddress manager = managerDiscoverable().getSocketAddress();
+      HttpURLConnection pingConn = (HttpURLConnection) new URL(
+          "http", manager.getHostString(), manager.getPort(), "/ping").openConnection();
+      try {
+        Assert.assertEquals(HttpURLConnection.HTTP_OK, pingConn.getResponseCode());
+      } finally {
+        pingConn.disconnect();
+      }
+
+      // Malformed percent-encoded GET /%zz returns 400 cleanly without crashing.
+      HttpURLConnection badUriConn = (HttpURLConnection) new URL(
+          "http", manager.getHostString(), manager.getPort(), "/%zz").openConnection();
+      try {
+        Assert.assertEquals(HttpURLConnection.HTTP_BAD_REQUEST, badUriConn.getResponseCode());
+      } finally {
+        badUriConn.disconnect();
+      }
+
+      // Missing token is rejected with 403 before touching the worker.
+      Assert.assertEquals(HttpURLConnection.HTTP_FORBIDDEN, sendTaskRequest(null));
+      Assert.assertEquals(0, workerHandler.requests.get());
+
+      // Raw SYSTEM INTERNAL token is rejected with 403 before touching the worker.
+      String systemUser = UserGroupInformation.getCurrentUser().getShortUserName();
+      String rawInternalToken = buildSignedToken(
+          tokenManager, codec, systemUser, UserIdentity.IdentifierType.INTERNAL);
+      Assert.assertEquals(HttpURLConnection.HTTP_FORBIDDEN, sendTaskRequest(rawInternalToken));
+      Assert.assertEquals(0, workerHandler.requests.get());
+
+      DefaultTaskDelegationTokenIssuer dispatchIssuer = new DefaultTaskDelegationTokenIssuer(
+          new SystemInternalTokenIssuer(cConf, codec, tokenManager), new TokenClaimsCodec());
+
+      // Token-endpoint (op:token) dispatch token is rejected on /worker/run.
+      Credential tokenOpCred = dispatchIssuer.mintWorkerTokenDispatchToken(
+          "req-1", TimeUnit.MINUTES.toMillis(1));
+      String tokenOpHeader = tokenOpCred.getType().getQualifiedName() + " "
+          + tokenOpCred.getValue();
+      Assert.assertEquals(HttpURLConnection.HTTP_FORBIDDEN, sendTaskRequest(tokenOpHeader));
+      Assert.assertEquals(0, workerHandler.requests.get());
+
+      // TWM never proxies GET /v3Internal/worker/token even with an op:token credential.
+      HttpURLConnection tokenProxyConn = (HttpURLConnection) new URL(
+          "http", manager.getHostString(), manager.getPort(),
+          "/v3Internal/worker/token").openConnection();
+      try {
+        tokenProxyConn.setRequestMethod("GET");
+        tokenProxyConn.setRequestProperty(
+            Constants.Security.Headers.WORKER_CLIENT_TOKEN, tokenOpHeader);
+        Assert.assertEquals(HttpURLConnection.HTTP_FORBIDDEN, tokenProxyConn.getResponseCode());
+      } finally {
+        tokenProxyConn.disconnect();
+      }
+
+      // Namespace-mismatched op:run token is rejected before leasing.
+      Credential wrongNsCred = dispatchIssuer.mintTaskDispatchToken(
+          "task-1", "ns2", TimeUnit.MINUTES.toMillis(1));
+      Assert.assertEquals(HttpURLConnection.HTTP_FORBIDDEN, sendTaskRequest(
+          wrongNsCred.getType().getQualifiedName() + " " + wrongNsCred.getValue()));
+      Assert.assertEquals(0, workerHandler.requests.get());
+
+      // Valid op:run TASK_DISPATCH token bound to ns1 is admitted and forwarded to the worker.
+      Credential runCred = dispatchIssuer.mintTaskDispatchToken(
+          "task-1", "ns1", TimeUnit.MINUTES.toMillis(1));
+      String dispatchToken = runCred.getType().getQualifiedName() + " " + runCred.getValue();
+      Assert.assertEquals(TASK_RESULT, runTask(dispatchToken));
+      Assert.assertEquals(1, workerHandler.requests.get());
+
+      // Stopped TokenManager fails closed with 503 without touching the worker.
+      Services.stopAndWait(tokenManager);
+      Assert.assertEquals(HttpURLConnection.HTTP_UNAVAILABLE, sendTaskRequest(dispatchToken));
+      Assert.assertEquals(1, workerHandler.requests.get());
+    } finally {
+      Services.stopAndWait(service);
+      if (tokenManager.isRunning()) {
+        Services.stopAndWait(tokenManager);
+      }
+    }
+  }
+
   private TaskWorkerManagerService startService() {
     TaskWorkerManagerService service = new TaskWorkerManagerService(
-        cConf, SConfiguration.create(), discoveryService, discoveryService);
+        cConf, SConfiguration.create(), discoveryService, discoveryService, ClientValidator.NO_OP);
     Services.startAndWait(service);
     Assert.assertTrue(discoveryService.discover(Constants.Service.TASK_WORKER_MANAGER)
         .iterator().hasNext());
@@ -183,6 +314,10 @@ public class TaskWorkerManagerServiceTest {
    * @throws IOException if the request fails or the manager answers anything other than 200
    */
   private String runTask() throws IOException {
+    return runTask(null);
+  }
+
+  private String runTask(@Nullable String workerClientToken) throws IOException {
     InetSocketAddress manager = managerDiscoverable().getSocketAddress();
     URL url = new URL("http", manager.getHostString(), manager.getPort(), RUN_PATH);
     HttpURLConnection conn = (HttpURLConnection) url.openConnection();
@@ -190,6 +325,10 @@ public class TaskWorkerManagerServiceTest {
       conn.setRequestMethod("POST");
       conn.setDoOutput(true);
       conn.setRequestProperty(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, "ns1");
+      conn.setRequestProperty(Constants.Security.Headers.TASK_ID, "task-1");
+      if (workerClientToken != null) {
+        conn.setRequestProperty(Constants.Security.Headers.WORKER_CLIENT_TOKEN, workerClientToken);
+      }
       conn.getOutputStream().write("{}".getBytes(StandardCharsets.UTF_8));
       int status = conn.getResponseCode();
       if (status != HttpURLConnection.HTTP_OK) {
@@ -201,6 +340,34 @@ public class TaskWorkerManagerServiceTest {
     } finally {
       conn.disconnect();
     }
+  }
+
+  private int sendTaskRequest(@Nullable String workerClientToken) throws IOException {
+    InetSocketAddress manager = managerDiscoverable().getSocketAddress();
+    URL url = new URL("http", manager.getHostString(), manager.getPort(), RUN_PATH);
+    HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+    try {
+      conn.setRequestMethod("POST");
+      conn.setDoOutput(true);
+      conn.setRequestProperty(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, "ns1");
+      conn.setRequestProperty(Constants.Security.Headers.TASK_ID, "task-1");
+      if (workerClientToken != null) {
+        conn.setRequestProperty(Constants.Security.Headers.WORKER_CLIENT_TOKEN, workerClientToken);
+      }
+      conn.getOutputStream().write("{}".getBytes(StandardCharsets.UTF_8));
+      return conn.getResponseCode();
+    } finally {
+      conn.disconnect();
+    }
+  }
+
+  private static String buildSignedToken(TokenManager tokenManager, Codec<AccessToken> codec,
+      String username, UserIdentity.IdentifierType type) throws IOException {
+    long now = System.currentTimeMillis();
+    AccessToken token = tokenManager.signIdentifier(new UserIdentity(
+        username, type, Collections.emptyList(), now, now + TimeUnit.MINUTES.toMillis(1)));
+    return Credential.CREDENTIAL_TYPE_INTERNAL + " "
+        + Base64.getEncoder().encodeToString(codec.encode(token));
   }
 
   /** A task worker that counts the tasks it receives and answers each with {@link #TASK_RESULT}. */

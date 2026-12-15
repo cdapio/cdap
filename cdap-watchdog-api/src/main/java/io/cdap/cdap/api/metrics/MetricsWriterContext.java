@@ -17,6 +17,7 @@
 package io.cdap.cdap.api.metrics;
 
 import io.cdap.cdap.api.PlatformInfo;
+import java.util.Collections;
 import java.util.Map;
 
 /**
@@ -50,5 +51,15 @@ public interface MetricsWriterContext {
    */
   default String getPlatformVersion() {
     return PlatformInfo.getVersion().toString();
+  }
+
+  /**
+   * Returns HTTP authentication headers to attach to remote token-endpoint requests.
+   * Implementations may mint short-lived credentials lazily on each call.
+   *
+   * @return map of HTTP header names to values for remote token-endpoint authentication
+   */
+  default Map<String, String> getTokenEndpointAuthHeaders() {
+    return Collections.emptyMap();
   }
 }

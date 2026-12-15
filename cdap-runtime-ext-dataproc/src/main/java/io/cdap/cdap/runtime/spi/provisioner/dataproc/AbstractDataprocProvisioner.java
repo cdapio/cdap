@@ -50,6 +50,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -120,7 +121,7 @@ public abstract class AbstractDataprocProvisioner implements Provisioner {
   public final ClusterStatus deleteClusterWithStatus(ProvisionerContext context, Cluster cluster)
       throws Exception {
     Map<String, String> properties = createContextProperties(context);
-    DataprocConf conf = DataprocConf.create(properties);
+    DataprocConf conf = createDataprocConf(properties);
 
     // Check to make sure the runtime job is completed before deleting the cluster.
     try (RuntimeJobManager jobManager = createRuntimeJobManager(context, properties, conf)) {
@@ -195,12 +196,38 @@ public abstract class AbstractDataprocProvisioner implements Provisioner {
   }
 
   /**
+   * Returns HTTP authentication headers from the initialized {@link ProvisionerSystemContext} for
+   * remote token-endpoint requests, without triggering property reloads.
+   *
+   * @return map of HTTP header names to values
+   */
+  protected Map<String, String> getTokenEndpointAuthHeaders() {
+    ProvisionerSystemContext context = systemContext;
+    return context == null ? Collections.emptyMap() : context.getTokenEndpointAuthHeaders();
+  }
+
+  /** Stable supplier instance so ComputeEngineCredentials caches per provisioner instance. */
+  private final Supplier<Map<String, String>> tokenEndpointAuthHeadersSupplier =
+      this::getTokenEndpointAuthHeaders;
+
+  /**
+   * Creates a {@link DataprocConf} wired with the system context's remote token-endpoint
+   * authentication header supplier.
+   *
+   * @param properties provisioner context properties
+   * @return validated {@link DataprocConf}
+   */
+  protected DataprocConf createDataprocConf(Map<String, String> properties) {
+    return DataprocConf.create(properties, tokenEndpointAuthHeadersSupplier);
+  }
+
+  /**
    * Provides implementation of {@link RuntimeJobManager}.
    */
   @Override
   public Optional<RuntimeJobManager> getRuntimeJobManager(ProvisionerContext context) {
     Map<String, String> properties = createContextProperties(context);
-    DataprocConf conf = DataprocConf.create(properties);
+    DataprocConf conf = createDataprocConf(properties);
     return Optional.of(createRuntimeJobManager(context, properties, conf));
   }
 

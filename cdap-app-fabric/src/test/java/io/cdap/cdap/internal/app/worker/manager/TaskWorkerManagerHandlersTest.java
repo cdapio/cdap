@@ -29,6 +29,7 @@ import static org.mockito.Mockito.when;
 
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.internal.remote.ClientValidator;
 import io.cdap.cdap.common.internal.remote.TaskWorkerState;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
@@ -119,10 +120,12 @@ public class TaskWorkerManagerHandlersTest {
     leaseManager.getRegistry().put("127.0.0.1:8080", saturatedWorker);
 
     TaskWorkerManagerFrontendHandler frontendHandler =
-        new TaskWorkerManagerFrontendHandler(leaseManager, mockDiscovery, true);
+        new TaskWorkerManagerFrontendHandler(
+            leaseManager, mockDiscovery, true, ClientValidator.NO_OP);
     EmbeddedChannel channel = new EmbeddedChannel(frontendHandler);
 
-    HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/api");
+    HttpRequest req = new DefaultHttpRequest(
+        HttpVersion.HTTP_1_1, HttpMethod.POST, "/v3Internal/worker/run");
     req.headers().set(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, "namespace-A");
 
     channel.writeInbound(req);
@@ -447,8 +450,9 @@ public class TaskWorkerManagerHandlersTest {
 
     EmbeddedChannel channel = new EmbeddedChannel(
         new TaskWorkerManagerFrontendHandler(
-            leaseManager, mockDiscovery, true));
-    channel.writeInbound(new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/api"));
+            leaseManager, mockDiscovery, true, ClientValidator.NO_OP));
+    channel.writeInbound(new DefaultHttpRequest(
+        HttpVersion.HTTP_1_1, HttpMethod.POST, "/v3Internal/worker/run"));
 
     FullHttpResponse response = channel.readOutbound();
     assertEquals(HttpResponseStatus.BAD_REQUEST, response.status());
@@ -475,7 +479,7 @@ public class TaskWorkerManagerHandlersTest {
 
     EmbeddedChannel channel = new EmbeddedChannel(
         new TaskWorkerManagerFrontendHandler(
-            leaseManager, mockDiscovery, true));
+            leaseManager, mockDiscovery, true, ClientValidator.NO_OP));
     // The readiness probe sends no namespace header; a query string must not defeat the match.
     channel.writeInbound(new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET,
         "/ping?probe=readiness"));
@@ -495,18 +499,58 @@ public class TaskWorkerManagerHandlersTest {
   }
 
   @Test
-  public void testOnlyGetPingSkipsTheNamespaceCheck() {
+  public void testOnlyGetPingAndPostWorkerRunAreAllowed() {
+    DiscoveryServiceClient mockDiscovery = mock(DiscoveryServiceClient.class);
+    TaskWorkerLeaseManager leaseManager =
+        new TaskWorkerLeaseManager(CConfiguration.create(), System::nanoTime);
+
+    EmbeddedChannel postPingChannel = new EmbeddedChannel(
+        new TaskWorkerManagerFrontendHandler(
+            leaseManager, mockDiscovery, true, ClientValidator.NO_OP));
+    postPingChannel.writeInbound(new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST,
+        "/ping"));
+
+    FullHttpResponse postPingResponse = postPingChannel.readOutbound();
+    assertEquals(HttpResponseStatus.FORBIDDEN, postPingResponse.status());
+    postPingResponse.release();
+    Mockito.verify(mockDiscovery, Mockito.never()).discover(Mockito.anyString());
+
+    postPingChannel.writeInbound(new DefaultLastHttpContent());
+    assertFalse(postPingChannel.isActive());
+
+    // Worker token endpoint must never be proxied through the manager.
+    EmbeddedChannel tokenChannel = new EmbeddedChannel(
+        new TaskWorkerManagerFrontendHandler(
+            leaseManager, mockDiscovery, true, ClientValidator.NO_OP));
+    HttpRequest tokenReq = new DefaultHttpRequest(
+        HttpVersion.HTTP_1_1, HttpMethod.GET, "/v3Internal/worker/token");
+    tokenReq.headers().set(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, "namespace-A");
+    tokenChannel.writeInbound(tokenReq);
+
+    FullHttpResponse tokenResponse = tokenChannel.readOutbound();
+    assertEquals(HttpResponseStatus.FORBIDDEN, tokenResponse.status());
+    tokenResponse.release();
+    Mockito.verify(mockDiscovery, Mockito.never()).discover(Mockito.anyString());
+
+    tokenChannel.writeInbound(new DefaultLastHttpContent());
+    assertFalse(tokenChannel.isActive());
+  }
+
+  @Test
+  public void testDuplicateNamespaceHeaderIsRejectedBeforeLeasing() {
     DiscoveryServiceClient mockDiscovery = mock(DiscoveryServiceClient.class);
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), System::nanoTime);
 
     EmbeddedChannel channel = new EmbeddedChannel(
         new TaskWorkerManagerFrontendHandler(
-            leaseManager, mockDiscovery, true));
-    channel.writeInbound(new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST,
-        "/ping"));
+            leaseManager, mockDiscovery, true, ClientValidator.NO_OP));
+    HttpRequest req = new DefaultHttpRequest(
+        HttpVersion.HTTP_1_1, HttpMethod.POST, "/v3Internal/worker/run");
+    req.headers().add(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, "namespace-A");
+    req.headers().add(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, "namespace-B");
+    channel.writeInbound(req);
 
-    // A task request to the same path still needs a namespace.
     FullHttpResponse response = channel.readOutbound();
     assertEquals(HttpResponseStatus.BAD_REQUEST, response.status());
     response.release();
@@ -527,8 +571,10 @@ public class TaskWorkerManagerHandlersTest {
       }
     };
     EmbeddedChannel channel = new EmbeddedChannel(new TaskWorkerManagerFrontendHandler(
-        leaseManager, discoveryOf(discoverableAt("127.0.0.1", 11015)), true));
-    HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/api");
+        leaseManager, discoveryOf(discoverableAt("127.0.0.1", 11015)), true,
+        ClientValidator.NO_OP));
+    HttpRequest req = new DefaultHttpRequest(
+        HttpVersion.HTTP_1_1, HttpMethod.POST, "/v3Internal/worker/run");
     req.headers().set(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, "namespace-A");
 
     channel.writeInbound(req);
@@ -547,9 +593,11 @@ public class TaskWorkerManagerHandlersTest {
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), System::nanoTime);
     EmbeddedChannel channel = new EmbeddedChannel(new TaskWorkerManagerFrontendHandler(
-        leaseManager, discoveryOf(discoverableAt("127.0.0.1", 11015)), true));
+        leaseManager, discoveryOf(discoverableAt("127.0.0.1", 11015)), true,
+        ClientValidator.NO_OP));
 
-    HttpRequest first = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/api");
+    HttpRequest first = new DefaultHttpRequest(
+        HttpVersion.HTTP_1_1, HttpMethod.POST, "/v3Internal/worker/run");
     first.headers().set(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, "namespace-A");
     channel.writeInbound(first);
     // Drain the 503 from the first request's failed EmbeddedChannel connect.
@@ -557,7 +605,8 @@ public class TaskWorkerManagerHandlersTest {
     assertTrue(channel.isActive());
 
     // A second pipelined HttpRequest on the same connection is rejected with 400 and closes.
-    HttpRequest second = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/api");
+    HttpRequest second = new DefaultHttpRequest(
+        HttpVersion.HTTP_1_1, HttpMethod.POST, "/v3Internal/worker/run");
     second.headers().set(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, "namespace-A");
     channel.writeInbound(second);
 
@@ -571,7 +620,7 @@ public class TaskWorkerManagerHandlersTest {
   public void testFrontendExceptionCaughtClosesConnection() {
     EmbeddedChannel channel = new EmbeddedChannel(new TaskWorkerManagerFrontendHandler(
         new TaskWorkerLeaseManager(CConfiguration.create(), System::nanoTime),
-        mock(DiscoveryServiceClient.class), true));
+        mock(DiscoveryServiceClient.class), true, ClientValidator.NO_OP));
 
     channel.pipeline().fireExceptionCaught(new RuntimeException("boom"));
 
@@ -1241,8 +1290,9 @@ public class TaskWorkerManagerHandlersTest {
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), clock::get);
     EmbeddedChannel channel = new EmbeddedChannel(new TaskWorkerManagerFrontendHandler(leaseManager,
-        discoveryOf(discoverableAt("127.0.0.1", 11015)), true));
-    HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/api");
+        discoveryOf(discoverableAt("127.0.0.1", 11015)), true, ClientValidator.NO_OP));
+    HttpRequest req = new DefaultHttpRequest(
+        HttpVersion.HTTP_1_1, HttpMethod.POST, "/v3Internal/worker/run");
     req.headers().set(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, "namespace-A");
     // An EmbeddedChannel's event loop can't register the NIO worker channel, so the connect
     // fails at once and runs the failure path.
@@ -1267,9 +1317,9 @@ public class TaskWorkerManagerHandlersTest {
     TaskWorkerLeaseManager leaseManager =
         new TaskWorkerLeaseManager(CConfiguration.create(), System::nanoTime);
     EmbeddedChannel channel = new EmbeddedChannel(new TaskWorkerManagerFrontendHandler(leaseManager,
-        discoveryOf(discoverableAt("127.0.0.1", 11015)), true));
+        discoveryOf(discoverableAt("127.0.0.1", 11015)), true, ClientValidator.NO_OP));
     DefaultFullHttpRequest req = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST,
-        "/api", Unpooled.wrappedBuffer(new byte[16]));
+        "/v3Internal/worker/run", Unpooled.wrappedBuffer(new byte[16]));
     req.headers().set(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, "namespace-A");
 
     channel.writeInbound(req);
@@ -1284,7 +1334,7 @@ public class TaskWorkerManagerHandlersTest {
     EmbeddedChannel channel = new EmbeddedChannel(
         new TaskWorkerManagerFrontendHandler(
             new TaskWorkerLeaseManager(CConfiguration.create(), System::nanoTime),
-            mock(DiscoveryServiceClient.class), true));
+            mock(DiscoveryServiceClient.class), true, ClientValidator.NO_OP));
 
     channel.pipeline(
         ).fireUserEventTriggered(TaskWorkerManagerFrontendHandler.WorkerUnreachableEvent.INSTANCE);
@@ -1307,8 +1357,9 @@ public class TaskWorkerManagerHandlersTest {
 
     EmbeddedChannel channel = new EmbeddedChannel(
         new TaskWorkerManagerFrontendHandler(
-            leaseManager, mockDiscovery, true));
-    HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/api");
+            leaseManager, mockDiscovery, true, ClientValidator.NO_OP));
+    HttpRequest req = new DefaultHttpRequest(
+        HttpVersion.HTTP_1_1, HttpMethod.POST, "/v3Internal/worker/run");
     req.headers().set(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, "namespace-A");
     assertTrue(HttpUtil.isKeepAlive(req));
 
@@ -1396,7 +1447,7 @@ public class TaskWorkerManagerHandlersTest {
             protected void initChannel(LocalChannel ch) {
               ch.pipeline().addLast(
                   new TaskWorkerManagerFrontendHandler(
-                      leaseManager, mockDiscovery, true));
+                      leaseManager, mockDiscovery, true, ClientValidator.NO_OP));
               accepted.complete(ch);
             }
           }).bind(managerAddress).sync().channel();
@@ -1404,7 +1455,8 @@ public class TaskWorkerManagerHandlersTest {
           .handler(new ChannelInboundHandlerAdapter()).connect(managerAddress).sync().channel();
       Channel clientChannel = accepted.get(10, TimeUnit.SECONDS);
 
-      HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/api");
+      HttpRequest req = new DefaultHttpRequest(
+          HttpVersion.HTTP_1_1, HttpMethod.POST, "/v3Internal/worker/run");
       req.headers().set(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, "namespace-A");
       // One event loop task: the connect listener can't run until the client is already gone.
       clientChannel.eventLoop().submit(() -> {
@@ -1467,7 +1519,7 @@ public class TaskWorkerManagerHandlersTest {
               });
               ch.pipeline().addLast(
                   new TaskWorkerManagerFrontendHandler(
-                      leaseManager, mockDiscovery, true));
+                      leaseManager, mockDiscovery, true, ClientValidator.NO_OP));
               accepted.complete(ch);
             }
           }).bind(managerAddress).sync().channel();
@@ -1475,7 +1527,8 @@ public class TaskWorkerManagerHandlersTest {
           .handler(new ChannelInboundHandlerAdapter()).connect(managerAddress).sync().channel();
       Channel clientChannel = accepted.get(10, TimeUnit.SECONDS);
 
-      HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/api");
+      HttpRequest req = new DefaultHttpRequest(
+          HttpVersion.HTTP_1_1, HttpMethod.POST, "/v3Internal/worker/run");
       req.headers().set(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, "namespace-A");
       // One event loop task, so the whole body is queued before the worker connect completes.
       clientChannel.eventLoop().submit(() -> {
@@ -1615,7 +1668,7 @@ public class TaskWorkerManagerHandlersTest {
             protected void initChannel(LocalChannel ch) {
               ch.pipeline().addLast(
                   new TaskWorkerManagerFrontendHandler(
-                      leaseManager, mockDiscovery, true));
+                      leaseManager, mockDiscovery, true, ClientValidator.NO_OP));
               accepted.complete(ch);
             }
           }).bind(managerAddress).sync().channel();
@@ -1632,7 +1685,8 @@ public class TaskWorkerManagerHandlersTest {
           }).connect(managerAddress).sync().channel();
       Channel clientChannel = accepted.get(10, TimeUnit.SECONDS);
 
-      HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/api");
+      HttpRequest req = new DefaultHttpRequest(
+          HttpVersion.HTTP_1_1, HttpMethod.POST, "/v3Internal/worker/run");
       req.headers().set(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, "namespace-A");
       clientChannel.eventLoop().submit(() -> {
         clientChannel.pipeline().fireChannelRead(req);
@@ -1690,7 +1744,7 @@ public class TaskWorkerManagerHandlersTest {
             @Override
             protected void initChannel(LocalChannel ch) {
               ch.pipeline().addLast(new TaskWorkerManagerFrontendHandler(
-                  leaseManager, mockDiscovery, false));
+                  leaseManager, mockDiscovery, false, ClientValidator.NO_OP));
               accepted.complete(ch);
             }
           }).bind(managerAddress).sync().channel();
@@ -1711,8 +1765,8 @@ public class TaskWorkerManagerHandlersTest {
           }).connect(managerAddress).sync().channel();
       Channel clientChannel = accepted.get(10, TimeUnit.SECONDS);
 
-      HttpRequest req =
-          new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/worker/run");
+      HttpRequest req = new DefaultHttpRequest(
+          HttpVersion.HTTP_1_1, HttpMethod.POST, "/v3Internal/worker/run");
       req.headers().set(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, "namespace-A");
       clientChannel.eventLoop().submit(() -> {
         clientChannel.pipeline().fireChannelRead(req);
@@ -1723,7 +1777,7 @@ public class TaskWorkerManagerHandlersTest {
         workerSide.setSoTimeout(10_000);
         BufferedReader reader = new BufferedReader(
             new InputStreamReader(workerSide.getInputStream(), StandardCharsets.US_ASCII));
-        assertEquals("POST /worker/run HTTP/1.1", reader.readLine());
+        assertEquals("POST /v3Internal/worker/run HTTP/1.1", reader.readLine());
         workerSide.getOutputStream().write(
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
                 .getBytes(StandardCharsets.US_ASCII));
@@ -1765,7 +1819,7 @@ public class TaskWorkerManagerHandlersTest {
             @Override
             protected void initChannel(LocalChannel ch) {
               ch.pipeline().addLast(new TaskWorkerManagerFrontendHandler(
-                  leaseManager, mockDiscovery, false));
+                  leaseManager, mockDiscovery, false, ClientValidator.NO_OP));
               accepted.complete(ch);
             }
           }).bind(managerAddress).sync().channel();
@@ -1786,8 +1840,8 @@ public class TaskWorkerManagerHandlersTest {
           }).connect(managerAddress).sync().channel();
       Channel clientChannel = accepted.get(10, TimeUnit.SECONDS);
 
-      HttpRequest req =
-          new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/worker/run");
+      HttpRequest req = new DefaultHttpRequest(
+          HttpVersion.HTTP_1_1, HttpMethod.POST, "/v3Internal/worker/run");
       req.headers().set(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, "namespace-A");
       req.headers().set(Constants.Security.Headers.WORKER_CLIENT_TOKEN, "client-token");
       clientChannel.eventLoop().submit(() -> {
@@ -2117,8 +2171,10 @@ public class TaskWorkerManagerHandlersTest {
     leaseManager.markRejected("127.0.0.1:8080", "ns-A", "ns-A");
 
     EmbeddedChannel channel = new EmbeddedChannel(new TaskWorkerManagerFrontendHandler(
-        leaseManager, discoveryOf(discoverableAt("127.0.0.1", 8080)), true));
-    HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/api");
+        leaseManager, discoveryOf(discoverableAt("127.0.0.1", 8080)), true,
+        ClientValidator.NO_OP));
+    HttpRequest req = new DefaultHttpRequest(
+        HttpVersion.HTTP_1_1, HttpMethod.POST, "/v3Internal/worker/run");
     req.headers().set(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, "ns-A");
     channel.writeInbound(req);
 
@@ -2318,7 +2374,7 @@ public class TaskWorkerManagerHandlersTest {
             @Override
             protected void initChannel(LocalChannel ch) {
               ch.pipeline().addLast(new TaskWorkerManagerFrontendHandler(
-                  leaseManager, mockDiscovery, false));
+                  leaseManager, mockDiscovery, false, ClientValidator.NO_OP));
             }
           }).bind(managerAddress).sync().channel();
 
@@ -2370,7 +2426,8 @@ public class TaskWorkerManagerHandlersTest {
             ReferenceCountUtil.release(msg);
           }
         }).connect(managerAddress).sync().channel();
-    HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/worker/run");
+    HttpRequest req = new DefaultHttpRequest(
+        HttpVersion.HTTP_1_1, HttpMethod.POST, "/v3Internal/worker/run");
     req.headers().set(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, namespace);
     client.write(req);
     client.writeAndFlush(new DefaultLastHttpContent()).sync();
@@ -2379,7 +2436,7 @@ public class TaskWorkerManagerHandlersTest {
       workerSide.setSoTimeout(10_000);
       BufferedReader reader = new BufferedReader(
           new InputStreamReader(workerSide.getInputStream(), StandardCharsets.US_ASCII));
-      assertEquals("POST /worker/run HTTP/1.1", reader.readLine());
+      assertEquals("POST /v3Internal/worker/run HTTP/1.1", reader.readLine());
       String rejection = "HTTP/1.1 429 Too Many Requests\r\n"
           + Constants.TaskWorkerManager.HEADER_LEASED_NAMESPACE + ": " + leasedNamespace + "\r\n"
           + "Content-Length: 0\r\nConnection: close\r\n\r\n";
@@ -2487,9 +2544,10 @@ public class TaskWorkerManagerHandlersTest {
 
     // Frontend pre-connect decode failure answers 400, releases buffer, and closes.
     EmbeddedChannel preConnect = new EmbeddedChannel(new TaskWorkerManagerFrontendHandler(
-        leaseManager, mock(DiscoveryServiceClient.class), true));
+        leaseManager, mock(DiscoveryServiceClient.class), true, ClientValidator.NO_OP));
     DefaultFullHttpRequest badReq = new DefaultFullHttpRequest(
-        HttpVersion.HTTP_1_1, HttpMethod.POST, "/api", Unpooled.wrappedBuffer(new byte[8]));
+        HttpVersion.HTTP_1_1, HttpMethod.POST, "/v3Internal/worker/run",
+        Unpooled.wrappedBuffer(new byte[8]));
     badReq.setDecoderResult(io.netty.handler.codec.DecoderResult.failure(
         new IllegalArgumentException("bad request")));
     preConnect.writeInbound(badReq);
@@ -2520,7 +2578,7 @@ public class TaskWorkerManagerHandlersTest {
     // Netty fails the head, then discards every later byte, so no LastHttpContent ever arrives.
     EmbeddedChannel channel = newCodecChannel();
     channel.writeInbound(Unpooled.copiedBuffer(
-        "POST /worker/run HTTP/1.1\r\n"
+        "POST /v3Internal/worker/run HTTP/1.1\r\n"
             + "Bad Header: value\r\n"
             + "Content-Length: 1024\r\n\r\n",
         StandardCharsets.US_ASCII));
@@ -2533,7 +2591,7 @@ public class TaskWorkerManagerHandlersTest {
   public void testMalformedRequestLineAnswers400AndClosesConnection() {
     EmbeddedChannel channel = newCodecChannel();
     channel.writeInbound(Unpooled.copiedBuffer(
-        "GET /worker/run NOT-HTTP/1.1\r\n\r\n", StandardCharsets.US_ASCII));
+        "GET /v3Internal/worker/run NOT-HTTP/1.1\r\n\r\n", StandardCharsets.US_ASCII));
 
     assertEquals(HttpResponseStatus.BAD_REQUEST, readEncodedStatus(channel));
     assertFalse(channel.isOpen());
@@ -2556,7 +2614,7 @@ public class TaskWorkerManagerHandlersTest {
             @Override
             protected void initChannel(LocalChannel ch) {
               ch.pipeline().addLast(new TaskWorkerManagerFrontendHandler(
-                  leaseManager, mockDiscovery, false));
+                  leaseManager, mockDiscovery, false, ClientValidator.NO_OP));
               accepted.complete(ch);
             }
           }).bind(managerAddress).sync().channel();
@@ -2569,8 +2627,8 @@ public class TaskWorkerManagerHandlersTest {
           }).connect(managerAddress).sync().channel();
       Channel clientChannel = accepted.get(10, TimeUnit.SECONDS);
 
-      HttpRequest req =
-          new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/worker/run");
+      HttpRequest req = new DefaultHttpRequest(
+          HttpVersion.HTTP_1_1, HttpMethod.POST, "/v3Internal/worker/run");
       req.headers().set(Constants.TaskWorkerManager.HEADER_CDAP_NAMESPACE, "namespace-A");
       client.writeAndFlush(req).sync();
 
@@ -2579,7 +2637,7 @@ public class TaskWorkerManagerHandlersTest {
         BufferedReader reader = new BufferedReader(
             new InputStreamReader(workerSide.getInputStream(), StandardCharsets.US_ASCII));
         // The head reached the worker, so the worker connection is established.
-        assertEquals("POST /worker/run HTTP/1.1", reader.readLine());
+        assertEquals("POST /v3Internal/worker/run HTTP/1.1", reader.readLine());
 
         DefaultHttpContent badChunk = new DefaultHttpContent(Unpooled.wrappedBuffer(new byte[8]));
         badChunk.setDecoderResult(io.netty.handler.codec.DecoderResult.failure(
@@ -2617,7 +2675,7 @@ public class TaskWorkerManagerHandlersTest {
         new TaskWorkerLeaseManager(CConfiguration.create(), System::nanoTime);
     return new EmbeddedChannel(new HttpServerCodec(),
         new TaskWorkerManagerFrontendHandler(leaseManager, mock(DiscoveryServiceClient.class),
-            false));
+            false, ClientValidator.NO_OP));
   }
 
   /** Reads the status line of the encoded response written to {@code channel}. */
