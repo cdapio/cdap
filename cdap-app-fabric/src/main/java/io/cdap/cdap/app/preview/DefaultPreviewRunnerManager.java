@@ -24,7 +24,7 @@ import com.google.inject.Guice;
 import com.google.inject.Inject;
 import com.google.inject.Injector;
 import com.google.inject.Module;
-import com.google.inject.Provides;
+import com.google.inject.Provider;
 import com.google.inject.Scopes;
 import com.google.inject.name.Named;
 import com.google.inject.name.Names;
@@ -44,6 +44,7 @@ import io.cdap.cdap.common.guice.preview.PreviewDiscoveryRuntimeModule;
 import io.cdap.cdap.common.internal.remote.DefaultInternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.NoOpInternalAuthenticator;
+import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
 import io.cdap.cdap.common.internal.remote.RemoteTaskExecutorModule;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.common.utils.Networks;
@@ -73,10 +74,14 @@ import io.cdap.cdap.security.guice.preview.PreviewSecureStoreModule;
 import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
+import io.cdap.cdap.security.spi.authenticator.RemoteAuthenticator;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 import io.cdap.cdap.security.spi.authorization.NoOpAccessController;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import org.apache.hadoop.conf.Configuration;
@@ -96,6 +101,10 @@ public class DefaultPreviewRunnerManager extends AbstractIdleService implements
   static final String DISTRIBUTED_RUNNER = "preview.distributed.runner";
 
   private static final Logger LOG = LoggerFactory.getLogger(DefaultPreviewRunnerManager.class);
+  private static final Set<String> PREVIEW_LOCAL_SERVICES = Collections.unmodifiableSet(
+      new HashSet<>(Arrays.asList(
+          Constants.Service.DATASET_MANAGER,
+          Constants.Service.DATASET_EXECUTOR)));
 
   private final CConfiguration previewCConf;
   private final Configuration previewHConf;
@@ -215,7 +224,7 @@ public class DefaultPreviewRunnerManager extends AbstractIdleService implements
         new HttpServerSecurityModule(HttpServerSecurityModule.Profile.PREVIEW_RUNNER),
         authContextModule,
         new PreviewSecureStoreModule(secureStore),
-        new PreviewDiscoveryRuntimeModule(discoveryServiceClient),
+        new PreviewDiscoveryRuntimeModule(discoveryServiceClient, PREVIEW_LOCAL_SERVICES),
         new ConfigStoreModule(),
         effectivePreviewRunnerModule,
         new ProgramRunnerRuntimeModule().getStandaloneModules(),
@@ -249,14 +258,12 @@ public class DefaultPreviewRunnerManager extends AbstractIdleService implements
             bind(AccessEnforcer.class)
                 .annotatedWith(Names.named(DefaultAccessEnforcer.INTERNAL_ACCESS_ENFORCER))
                 .to(NoOpAccessController.class).in(Scopes.SINGLETON);
-          }
-
-          @Provides
-          @Named(Constants.Service.MASTER_SERVICES_BIND_ADDRESS)
-          @SuppressWarnings("unused")
-          public InetAddress providesHostname(CConfiguration cConf) {
-            String address = cConf.get(Constants.Preview.ADDRESS);
-            return Networks.resolve(address, new InetSocketAddress("localhost", 0).getAddress());
+            bind(RemoteClientFactory.class)
+                .toProvider(PreviewRemoteClientFactoryProvider.class)
+                .in(Scopes.SINGLETON);
+            bind(InetAddress.class)
+                .annotatedWith(Names.named(Constants.Service.MASTER_SERVICES_BIND_ADDRESS))
+                .toProvider(PreviewBindAddressProvider.class);
           }
         }
     );
@@ -321,5 +328,57 @@ public class DefaultPreviewRunnerManager extends AbstractIdleService implements
 
     previewRunnerServices.add(previewRunnerService);
     return previewRunnerService;
+  }
+
+  /**
+   * Explicit Guice {@link Provider} constructing the preview-injector {@link RemoteClientFactory}
+   * so loopback-local preview services ({@code dataset.service} and {@code dataset.executor})
+   * bypass the internal router while master-bound services continue routing through it when
+   * enabled.
+   */
+  private static final class PreviewRemoteClientFactoryProvider
+      implements Provider<RemoteClientFactory> {
+
+    private final DiscoveryServiceClient discoveryClient;
+    private final InternalAuthenticator internalAuthenticator;
+    private final RemoteAuthenticator remoteAuthenticator;
+    private final CConfiguration cConf;
+
+    @Inject
+    PreviewRemoteClientFactoryProvider(DiscoveryServiceClient discoveryClient,
+        InternalAuthenticator internalAuthenticator,
+        RemoteAuthenticator remoteAuthenticator,
+        CConfiguration cConf) {
+      this.discoveryClient = discoveryClient;
+      this.internalAuthenticator = internalAuthenticator;
+      this.remoteAuthenticator = remoteAuthenticator;
+      this.cConf = cConf;
+    }
+
+    @Override
+    public RemoteClientFactory get() {
+      return new RemoteClientFactory(discoveryClient, internalAuthenticator,
+          remoteAuthenticator, cConf, PREVIEW_LOCAL_SERVICES);
+    }
+  }
+
+  /**
+   * Explicit Guice {@link Provider} resolving the loopback bind address for in-process preview
+   * services.
+   */
+  private static final class PreviewBindAddressProvider implements Provider<InetAddress> {
+
+    private final CConfiguration cConf;
+
+    @Inject
+    PreviewBindAddressProvider(CConfiguration cConf) {
+      this.cConf = cConf;
+    }
+
+    @Override
+    public InetAddress get() {
+      String address = cConf.get(Constants.Preview.ADDRESS);
+      return Networks.resolve(address, new InetSocketAddress("localhost", 0).getAddress());
+    }
   }
 }

@@ -24,6 +24,10 @@ import io.cdap.cdap.common.conf.Constants.InternalRouter;
 import io.cdap.cdap.common.conf.Constants.Service;
 import io.cdap.cdap.security.spi.authenticator.RemoteAuthenticator;
 import io.cdap.common.http.HttpRequestConfig;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Objects;
+import java.util.Set;
 import org.apache.twill.discovery.DiscoveryServiceClient;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -44,20 +48,40 @@ public class RemoteClientFactory {
   private final RemoteAuthenticator remoteAuthenticator;
   private final String pathPrefix;
   private final boolean internalRouterEnabled;
+  private final Set<String> directServices;
 
   @VisibleForTesting
   public RemoteClientFactory(DiscoveryServiceClient discoveryClient,
       InternalAuthenticator internalAuthenticator) {
     this(discoveryClient, internalAuthenticator, new NoOpRemoteAuthenticator(),
-        "", false);
+        "", false, Collections.emptySet());
   }
 
   @Inject
   public RemoteClientFactory(DiscoveryServiceClient discoveryClient,
       InternalAuthenticator internalAuthenticator,
       RemoteAuthenticator remoteAuthenticator, CConfiguration cConf) {
+    this(discoveryClient, internalAuthenticator, remoteAuthenticator, cConf,
+        Collections.emptySet());
+  }
+
+  /**
+   * Constructs a {@link RemoteClientFactory} configured from {@link CConfiguration}, bypassing
+   * the internal router for {@code directServices}.
+   *
+   * @param discoveryClient discovery client for getting discoverables
+   * @param internalAuthenticator default internal authenticator for outbound requests
+   * @param remoteAuthenticator optional external remote authenticator
+   * @param cConf cluster configuration
+   * @param directServices service names that bypass {@link InternalRouter} and resolve directly
+   *     via {@code discoveryClient}
+   */
+  public RemoteClientFactory(DiscoveryServiceClient discoveryClient,
+      InternalAuthenticator internalAuthenticator,
+      RemoteAuthenticator remoteAuthenticator, CConfiguration cConf,
+      Set<String> directServices) {
     this(discoveryClient, internalAuthenticator, remoteAuthenticator, "",
-        cConf.getBoolean(InternalRouter.CLIENT_ENABLED));
+        cConf.getBoolean(InternalRouter.CLIENT_ENABLED), directServices);
     if (cConf.getBoolean(InternalRouter.CLIENT_ENABLED) && !cConf.getBoolean(
         InternalRouter.SERVER_ENABLED)) {
       throw new IllegalStateException(
@@ -71,7 +95,7 @@ public class RemoteClientFactory {
       InternalAuthenticator internalAuthenticator,
       RemoteAuthenticator remoteAuthenticator) {
     this(discoveryClient, internalAuthenticator, remoteAuthenticator, "",
-        false);
+        false, Collections.emptySet());
   }
 
 
@@ -79,7 +103,7 @@ public class RemoteClientFactory {
       InternalAuthenticator internalAuthenticator,
       RemoteAuthenticator remoteAuthenticator, String pathPrefix) {
     this(discoveryClient, internalAuthenticator, remoteAuthenticator,
-        pathPrefix, false);
+        pathPrefix, false, Collections.emptySet());
   }
 
   /**
@@ -99,11 +123,45 @@ public class RemoteClientFactory {
       InternalAuthenticator internalAuthenticator,
       RemoteAuthenticator remoteAuthenticator, String pathPrefix,
       boolean internalRouterEnabled) {
+    this(discoveryClient, internalAuthenticator, remoteAuthenticator, pathPrefix,
+        internalRouterEnabled, Collections.emptySet());
+  }
+
+  /**
+   * Constructs a {@link RemoteClientFactory} for creating {@link RemoteClient}s
+   * for CDAP services, allowing selected local services to bypass the internal router.
+   *
+   * @param discoveryClient       Discovery client for getting discoverables.
+   * @param internalAuthenticator Default internal authenticator for outbound requests.
+   * @param remoteAuthenticator   Optional external remote authenticator.
+   * @param pathPrefix            URL prefix to be added to the base path of
+   *                              each client.
+   * @param internalRouterEnabled Boolean indicating whether the
+   *                              {@link InternalRouter} service is used for routing.
+   * @param directServices        Service names that always bypass {@link InternalRouter}
+   *                              and resolve directly via {@code discoveryClient}.
+   */
+  public RemoteClientFactory(DiscoveryServiceClient discoveryClient,
+      InternalAuthenticator internalAuthenticator,
+      RemoteAuthenticator remoteAuthenticator, String pathPrefix,
+      boolean internalRouterEnabled, Set<String> directServices) {
     this.discoveryClient = discoveryClient;
     this.internalAuthenticator = internalAuthenticator;
     this.remoteAuthenticator = remoteAuthenticator;
     this.pathPrefix = pathPrefix;
     this.internalRouterEnabled = internalRouterEnabled;
+    Objects.requireNonNull(directServices, "directServices must not be null");
+    Set<String> copied = new HashSet<>(directServices.size());
+    for (String service : directServices) {
+      if (service == null || service.isEmpty()) {
+        throw new IllegalArgumentException(
+            "directServices must not contain null or empty service names");
+      }
+      copied.add(service);
+    }
+    this.directServices = copied.isEmpty()
+        ? Collections.emptySet()
+        : Collections.unmodifiableSet(copied);
   }
 
   /**
@@ -136,7 +194,7 @@ public class RemoteClientFactory {
       HttpRequestConfig httpRequestConfig, String basePath,
       InternalAuthenticator internalAuthenticator) {
     basePath = basePath.startsWith("/") ? pathPrefix + basePath : pathPrefix + "/" + basePath;
-    if (this.internalRouterEnabled) {
+    if (this.internalRouterEnabled && !directServices.contains(discoverableServiceName)) {
       return getClientForInternalRouter(discoverableServiceName,
           httpRequestConfig, basePath, internalAuthenticator);
     }
