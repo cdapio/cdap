@@ -20,19 +20,29 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.any;
+import static org.mockito.Mockito.anyLong;
+import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
+import io.cdap.cdap.common.security.auth.TaskDelegationTokenIssuer;
+import io.cdap.cdap.common.security.auth.TaskWorkerClientAuthHeaders;
 import io.cdap.cdap.logging.publisher.DefaultLogPublisherContext;
 import io.cdap.cdap.logging.publisher.LogPublisherExtensionLoader;
+import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.spi.logs.LogPublisher;
+import io.cdap.cdap.spi.logs.LogPublisherContext;
+import java.util.Collections;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.powermock.api.mockito.PowerMockito;
@@ -125,5 +135,46 @@ public class ExtensionLogAppenderTest {
     appender.start();
 
     assertEquals("NoOpPublisher", appender.publisher.get().getName());
+  }
+
+  @Test
+  public void testStartSkipsLogPublisherWhenTaskWorkerAuthUnavailable() {
+    when(mockLoader.get("testProvider")).thenReturn(mockLogPublisher);
+    // Internal auth on without a TaskDelegationTokenIssuer, as in secret-less worker containers.
+    appender.setTaskWorkerClientAuthHeaders(newTaskWorkerClientAuthHeaders(true));
+
+    appender.start();
+
+    verify(mockLoader, never()).get(any());
+    verify(mockLogPublisher, never()).initialize(any());
+    assertEquals("NoOpPublisher", appender.publisher.get().getName());
+    assertTrue(appender.isStarted());
+  }
+
+  @Test
+  public void testStartInitializesLogPublisherWhenTaskWorkerAuthAvailable() throws Exception {
+    when(mockLoader.get("testProvider")).thenReturn(mockLogPublisher);
+    // Internal auth on with a TaskDelegationTokenIssuer bound, as in system services.
+    TaskDelegationTokenIssuer issuer = mock(TaskDelegationTokenIssuer.class);
+    when(issuer.mintWorkerTokenDispatchToken(anyString(), anyLong()))
+        .thenReturn(new Credential("token", Credential.CredentialType.INTERNAL));
+    TaskWorkerClientAuthHeaders authHeaders = newTaskWorkerClientAuthHeaders(true);
+    authHeaders.setTaskDelegationTokenIssuer(issuer);
+    appender.setTaskWorkerClientAuthHeaders(authHeaders);
+
+    appender.start();
+
+    ArgumentCaptor<LogPublisherContext> context = ArgumentCaptor.forClass(LogPublisherContext.class);
+    verify(mockLogPublisher, times(1)).initialize(context.capture());
+    assertEquals(Collections.singletonMap(Constants.Security.Headers.WORKER_CLIENT_TOKEN,
+        "CDAP-Internal token"), context.getValue().getTokenEndpointAuthHeaders());
+    assertTrue(appender.isStarted());
+  }
+
+  private static TaskWorkerClientAuthHeaders newTaskWorkerClientAuthHeaders(
+      boolean internalAuthEnabled) {
+    CConfiguration cConf = CConfiguration.create();
+    cConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, internalAuthEnabled);
+    return new TaskWorkerClientAuthHeaders(cConf);
   }
 }
