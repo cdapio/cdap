@@ -17,7 +17,10 @@
 package io.cdap.cdap.security.authorization;
 
 import static org.mockito.Matchers.any;
+import static org.mockito.Matchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.inject.AbstractModule;
@@ -56,6 +59,7 @@ import io.cdap.cdap.proto.id.EntityId;
 import io.cdap.cdap.proto.id.InstanceId;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.ProgramRunId;
+import io.cdap.cdap.proto.id.SystemAppEntityId;
 import io.cdap.cdap.proto.security.Authorizable;
 import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.proto.security.NamespacePermission;
@@ -916,6 +920,148 @@ public class AuthorizationDelegationAndCacheSecurityTest {
     Credential otherCred = cipherService.wrapExternalCredential("bob", "bob-bearer");
     Principal bob = new Principal("bob", Principal.PrincipalType.USER, otherCred);
     enforcer.enforce(new NamespaceId("ns2").app("bob-app"), bob, StandardPermission.GET);
+  }
+
+  /**
+   * Verifies that {@link DefaultAccessEnforcer} and {@link TrustTierAccessPolicy} permit
+   * {@link StandardPermission#GET} on the non-secret system dataprep directive config entity
+   * ({@code system_app_entity:system.dataprep.config.directives}) for {@code RUNTIME},
+   * {@code TASK_DELEGATION}, and worker-delegated {@code EXTERNAL_USER} callers (while still
+   * delegating worker-wrapped {@code EXTERNAL_USER} checks to external RBAC), and deny mutations,
+   * {@code LIST}, other {@code system}-namespace {@code SYSTEM_APP_ENTITY} instances, and
+   * direct worker role tokens.
+   */
+  @Test
+  public void testSystemDataprepDirectivesConfigAccessAcrossTrustTiers() throws Exception {
+    CConfiguration cConf = CConfiguration.create();
+    cConf.setBoolean(Constants.Security.ENABLED, true);
+    cConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
+    cConf.setBoolean(Constants.Security.Authorization.ENABLED, true);
+
+    AccessControllerSpi spi = mock(AccessControllerSpi.class);
+    when(spi.enforce(any(EntityId.class), any(Principal.class), any(Set.class)))
+        .thenReturn(new AuthorizationResponse.Builder()
+            .setAuthorized(AuthorizationResponse.AuthorizationStatus.AUTHORIZED)
+            .setAuditLogContext(AuditLogContext.Builder.defaultNotRequired())
+            .build());
+    AccessControllerInstantiator instantiator = mock(AccessControllerInstantiator.class);
+    when(instantiator.get()).thenReturn(spi);
+    InternalAccessEnforcer internalEnforcer = new InternalAccessEnforcer(
+        cConf, tokenManager, accessTokenCodec);
+    DefaultAccessEnforcer enforcer = new DefaultAccessEnforcer(
+        cConf, instantiator, internalEnforcer, resolver, metricsService);
+
+    AtomicReference<VerifiedCaller> activeCaller = new AtomicReference<>();
+    enforcer.setCallerIdentityAccessor(() -> Optional.ofNullable(activeCaller.get()));
+
+    SystemAppEntityId dataprepConfig = new SystemAppEntityId(
+        NamespaceId.SYSTEM.getNamespace(), "dataprep", "config", "directives");
+    SystemAppEntityId otherDataprepEntity = new SystemAppEntityId(
+        NamespaceId.SYSTEM.getNamespace(), "dataprep", "workspace", "ws-1");
+    SystemAppEntityId otherDataprepConfig = new SystemAppEntityId(
+        NamespaceId.SYSTEM.getNamespace(), "dataprep", "config", "other");
+    SystemAppEntityId otherSystemAppConfig = new SystemAppEntityId(
+        NamespaceId.SYSTEM.getNamespace(), "otherapp", "config", "directives");
+    ConnectionEntityId systemConn = new ConnectionEntityId(
+        NamespaceId.SYSTEM.getNamespace(), "conn-1");
+
+    // 1. RUNTIME caller: strictly GET on system.dataprep.config.directives allowed; LIST/USE/
+    // mutations, parent LIST, and other system SYSTEM_APP_ENTITY instances denied.
+    ProgramRunId boundRun = new ProgramRunId(
+        new ApplicationId("ns1", "app1", "1.0"), ProgramType.SPARK, "spark1",
+        RunIds.generate().getId());
+    String rtToken = signTokenWithGroups(claimsCodec.encodeRuntimeUsername(boundRun),
+        IdentifierType.RUNTIME, Collections.emptyList());
+    Principal rtPrincipal = new Principal("runtime", Principal.PrincipalType.USER,
+        new Credential(rtToken, Credential.CredentialType.INTERNAL));
+
+    enforcer.enforce(dataprepConfig, rtPrincipal, StandardPermission.GET);
+    Assert.assertEquals(Collections.singleton(dataprepConfig), enforcer.isVisible(
+        new HashSet<>(Arrays.asList(dataprepConfig, otherDataprepEntity, otherDataprepConfig,
+            otherSystemAppConfig, systemConn)), rtPrincipal));
+    assertUnauthorized(() -> enforcer.enforce(dataprepConfig, rtPrincipal,
+        StandardPermission.LIST));
+    assertUnauthorized(() -> enforcer.enforce(dataprepConfig, rtPrincipal,
+        StandardPermission.USE));
+    assertUnauthorized(() -> enforcer.enforce(dataprepConfig, rtPrincipal,
+        StandardPermission.UPDATE));
+    assertUnauthorized(() -> enforcer.enforce(dataprepConfig, rtPrincipal,
+        StandardPermission.DELETE));
+    assertUnauthorized(() -> enforcer.enforce(otherDataprepEntity, rtPrincipal,
+        StandardPermission.GET));
+    assertUnauthorized(() -> enforcer.enforce(otherDataprepConfig, rtPrincipal,
+        StandardPermission.GET));
+    assertUnauthorized(() -> enforcer.enforce(otherSystemAppConfig, rtPrincipal,
+        StandardPermission.GET));
+    assertUnauthorized(() -> enforcer.enforce(systemConn, rtPrincipal, StandardPermission.GET));
+    assertUnauthorized(() -> enforcer.enforceOnParent(
+        EntityType.SYSTEM_APP_ENTITY, NamespaceId.SYSTEM, rtPrincipal, StandardPermission.LIST));
+
+    // 2. TASK_DELEGATION caller: strictly GET on system.dataprep.config.directives allowed;
+    // LIST/USE/mutations and other system SYSTEM_APP_ENTITY instances denied.
+    String tdToken = signTokenWithGroups("task-delegation", IdentifierType.TASK_DELEGATION,
+        claimsCodec.encodeTaskDelegationClaims("task-cfg", "ns1", "alice", null));
+    Principal tdPrincipal = new Principal("task-delegation", Principal.PrincipalType.USER,
+        new Credential(tdToken, Credential.CredentialType.INTERNAL));
+
+    enforcer.enforce(dataprepConfig, tdPrincipal, StandardPermission.GET);
+    assertUnauthorized(() -> enforcer.enforce(dataprepConfig, tdPrincipal,
+        StandardPermission.LIST));
+    assertUnauthorized(() -> enforcer.enforce(dataprepConfig, tdPrincipal,
+        StandardPermission.USE));
+    assertUnauthorized(() -> enforcer.enforce(dataprepConfig, tdPrincipal,
+        StandardPermission.UPDATE));
+    assertUnauthorized(() -> enforcer.enforce(otherDataprepEntity, tdPrincipal,
+        StandardPermission.GET));
+    assertUnauthorized(() -> enforcer.enforce(otherDataprepConfig, tdPrincipal,
+        StandardPermission.GET));
+    assertUnauthorized(() -> enforcer.enforce(systemConn, tdPrincipal, StandardPermission.GET));
+    assertUnauthorized(() -> enforcer.enforceOnParent(
+        EntityType.SYSTEM_APP_ENTITY, NamespaceId.SYSTEM, tdPrincipal, StandardPermission.LIST));
+
+    // 3. Worker-delegated EXTERNAL_USER (PREVIEW_RUNNER and TASK_WORKER): passes local tier
+    // containment strictly for GET on system.dataprep.config.directives and delegates to external
+    // RBAC; rejects mutations, LIST, and other system SYSTEM_APP_ENTITY instances locally.
+    Credential aliceCred = cipherService.wrapExternalCredential("alice", "alice-bearer");
+    Principal alice = new Principal("alice", Principal.PrincipalType.USER, aliceCred);
+    for (WorkerScope scope : Arrays.asList(WorkerScope.PREVIEW_RUNNER, WorkerScope.TASK_WORKER)) {
+      activeCaller.set(new VerifiedCaller.Builder(CallerTrustTier.EXTERNAL_USER, "alice")
+          .setCredential(aliceCred)
+          .setDelegatedViaWorker(scope)
+          .setBoundNamespace("ns1")
+          .build());
+      enforcer.enforce(dataprepConfig, alice, StandardPermission.GET);
+      assertUnauthorized(() -> enforcer.enforce(dataprepConfig, alice, StandardPermission.LIST));
+      assertUnauthorized(() -> enforcer.enforce(dataprepConfig, alice, StandardPermission.UPDATE));
+      assertUnauthorized(() -> enforcer.enforce(dataprepConfig, alice, StandardPermission.DELETE));
+      assertUnauthorized(() -> enforcer.enforce(otherDataprepEntity, alice,
+          StandardPermission.GET));
+      assertUnauthorized(() -> enforcer.enforce(otherDataprepConfig, alice,
+          StandardPermission.GET));
+      assertUnauthorized(() -> enforcer.enforce(otherSystemAppConfig, alice,
+          StandardPermission.GET));
+      assertUnauthorized(() -> enforcer.enforce(systemConn, alice, StandardPermission.GET));
+      assertUnauthorized(() -> enforcer.enforceOnParent(
+          EntityType.SYSTEM_APP_ENTITY, NamespaceId.SYSTEM, alice, StandardPermission.LIST));
+    }
+    // External RBAC SPI was invoked exactly twice (once for PREVIEW_RUNNER, once for TASK_WORKER)
+    // and never for denied local-policy checks.
+    verify(spi, times(2)).enforce(
+        eq(dataprepConfig), any(Principal.class), eq(Collections.singleton(StandardPermission.GET)));
+    activeCaller.set(null);
+
+    // 4. Direct TASK_WORKER and PREVIEW_RUNNER role tokens remain unconditionally denied.
+    String twToken = signTokenWithGroups("task-worker", IdentifierType.TASK_WORKER,
+        claimsCodec.encodeWorkerRoleClaims("pod-1", "ns1"));
+    Principal twPrincipal = new Principal("task-worker", Principal.PrincipalType.USER,
+        new Credential(twToken, Credential.CredentialType.INTERNAL));
+    assertUnauthorized(() -> enforcer.enforce(dataprepConfig, twPrincipal, StandardPermission.GET));
+
+    String prToken = signTokenWithGroups("preview-runner", IdentifierType.PREVIEW_RUNNER,
+        claimsCodec.encodeWorkerRoleClaims("pod-2", "ns1"));
+    Principal prPrincipal = new Principal("preview-runner", Principal.PrincipalType.USER,
+        new Credential(prToken, Credential.CredentialType.INTERNAL));
+    assertUnauthorized(() -> enforcer.enforce(dataprepConfig, prPrincipal, StandardPermission.GET));
   }
 
   /**
