@@ -78,41 +78,28 @@ public class ExtensionLogAppender extends LogAppender {
   }
 
   /**
-   * Starts the appender and initializes the log publisher.
+   * Starts the appender. Loads and initializes the log publisher, or uses a no-op publisher when
+   * TaskWorker token endpoint authentication is unavailable in this process.
    */
   @Override
   public void start() {
+    TaskWorkerClientAuthHeaders authHeaders = taskWorkerClientAuthHeaders;
+    if (authHeaders != null && !authHeaders.isAvailable()) {
+      // Processes without a TaskDelegationTokenIssuer, such as secret-less worker containers,
+      // cannot authenticate to the TaskWorker token endpoint. Publishers may request tokens
+      // lazily (for example, on flush), so decide here before loading the publisher.
+      LOG.warn("Disabling {}: TaskWorker token endpoint authentication is unavailable in this "
+          + "process, so log publisher '{}' is not loaded", APPENDER_NAME, provider);
+      publisher.getAndSet(NO_OP_LOG_PUBLISHER).close();
+      super.start();
+      return;
+    }
     LogPublisher newPublisher = loadLogPublisher();
     publisher.getAndSet(newPublisher).close();
-    try {
-      publisher.get().initialize(
-          new DefaultLogPublisherContext(cConf, provider, () -> tokenAuthHeadersSupplier.get()));
-    } catch (RuntimeException e) {
-      TaskWorkerClientAuthHeaders authHeaders = taskWorkerClientAuthHeaders;
-      if (authHeaders != null && !authHeaders.isAvailable() && hasIllegalStateCause(e)) {
-        LOG.warn("Disabling {} because log publisher '{}' requires TaskWorker token endpoint "
-            + "authentication which is unavailable in this process: {}",
-            APPENDER_NAME, provider, e.getMessage());
-        publisher.getAndSet(NO_OP_LOG_PUBLISHER).close();
-      } else {
-        throw e;
-      }
-    }
+    publisher.get().initialize(
+        new DefaultLogPublisherContext(cConf, provider, () -> tokenAuthHeadersSupplier.get()));
     super.start();
     LOG.info("Successfully started {}.", APPENDER_NAME);
-  }
-
-  /**
-   * Returns {@code true} if {@code throwable} or any cause in its chain is an
-   * {@link IllegalStateException}.
-   */
-  private boolean hasIllegalStateCause(Throwable throwable) {
-    for (Throwable current = throwable; current != null; current = current.getCause()) {
-      if (current instanceof IllegalStateException) {
-        return true;
-      }
-    }
-    return false;
   }
 
   /**
