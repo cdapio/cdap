@@ -21,6 +21,8 @@ import com.google.inject.Inject;
 import com.google.inject.name.Named;
 import io.cdap.cdap.common.guice.preview.PreviewDiscoveryRuntimeModule;
 import io.netty.util.internal.ConcurrentSet;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Set;
 import org.apache.twill.common.Cancellable;
 import org.apache.twill.discovery.Discoverable;
@@ -38,13 +40,18 @@ public class PreviewDiscoveryService implements DiscoveryService, DiscoveryServi
   private final DiscoveryServiceClient actual;
   private final InMemoryDiscoveryService local;
   private final Set<String> registeredLocalServices;
+  private final Set<String> localOnlyServices;
 
   @Inject
   PreviewDiscoveryService(
-      @Named(PreviewDiscoveryRuntimeModule.ACTUAL_DISCOVERY_CLIENT) DiscoveryServiceClient actual) {
+      @Named(PreviewDiscoveryRuntimeModule.ACTUAL_DISCOVERY_CLIENT) DiscoveryServiceClient actual,
+      @Named(PreviewDiscoveryRuntimeModule.LOCAL_ONLY_SERVICES) Set<String> localOnlyServices) {
     this.actual = actual;
     this.local = new InMemoryDiscoveryService();
     this.registeredLocalServices = new ConcurrentSet<>();
+    this.localOnlyServices = localOnlyServices.isEmpty()
+        ? Collections.emptySet()
+        : Collections.unmodifiableSet(new HashSet<>(localOnlyServices));
   }
 
   // we only allow register using local discovery service as preview should not affect actual environment
@@ -60,8 +67,9 @@ public class PreviewDiscoveryService implements DiscoveryService, DiscoveryServi
 
   @Override
   public ServiceDiscovered discover(String name) {
-    // if this service is registered in local, discover it using local discovery service
-    if (registeredLocalServices.contains(name)) {
+    // Services hosted locally in the preview sandbox must never fall back to the shared discovery
+    // service, even before local registration completes.
+    if (localOnlyServices.contains(name) || registeredLocalServices.contains(name)) {
       return local.discover(name);
     }
     return actual.discover(name);
