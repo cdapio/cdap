@@ -25,6 +25,7 @@ import io.cdap.cdap.proto.id.InstanceId;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.NamespacedEntityId;
 import io.cdap.cdap.proto.id.ProgramRunId;
+import io.cdap.cdap.proto.id.SystemAppEntityId;
 import io.cdap.cdap.proto.security.NamespacePermission;
 import io.cdap.cdap.proto.security.Permission;
 import io.cdap.cdap.proto.security.StandardPermission;
@@ -50,6 +51,9 @@ import javax.annotation.Nullable;
 final class TrustTierAccessPolicy {
 
   private static final String OAUTH_REFRESH_TOKEN_KEY_PREFIX = "oauthrefreshtoken-";
+  private static final String DATAPREP_APP_NAME = "dataprep";
+  private static final String DATAPREP_CONFIG_ENTITY_TYPE = "config";
+  private static final String DATAPREP_DIRECTIVES_ENTITY_NAME = "directives";
   private static final Set<Permission> READ_ONLY_PERMISSIONS = Collections.unmodifiableSet(
       EnumSet.of(StandardPermission.GET, StandardPermission.LIST));
   private static final Set<Permission> RUNTIME_CONNECTION_PERMISSIONS = Collections.unmodifiableSet(
@@ -83,9 +87,14 @@ final class TrustTierAccessPolicy {
     if (boundNs.equals(targetNs)) {
       return true;
     }
-    return NamespaceId.SYSTEM.getNamespace().equals(targetNs)
-        && READ_ONLY_PERMISSIONS.containsAll(permissions)
-        && isSystemReadableByScopedCaller(entity.getEntityType());
+    if (NamespaceId.SYSTEM.getNamespace().equals(targetNs)) {
+      if (isSystemDataprepDirectivesConfig(entity)) {
+        return permissions.equals(Collections.singleton(StandardPermission.GET));
+      }
+      return READ_ONLY_PERMISSIONS.containsAll(permissions)
+          && isSystemReadableByScopedCaller(entity.getEntityType());
+    }
+    return false;
   }
 
   /**
@@ -227,6 +236,10 @@ final class TrustTierAccessPolicy {
         return permissions.equals(Collections.singleton(StandardPermission.GET))
             && matchesAllowedOAuthRefreshKey(entity.getEntityName(), caller);
       }
+      if (isSystemDataprepDirectivesConfig(entity)) {
+        // Allow GET strictly on non-secret dataprep directive configuration.
+        return permissions.equals(Collections.singleton(StandardPermission.GET));
+      }
       // Read-only access to system artifacts, system namespace metadata, and system services.
       return readOnly && isSystemReadableByScopedCaller(entity.getEntityType());
     }
@@ -329,6 +342,9 @@ final class TrustTierAccessPolicy {
     }
 
     if (NamespaceId.SYSTEM.getNamespace().equals(targetNs)) {
+      if (isSystemDataprepDirectivesConfig(entity)) {
+        return permissions.equals(Collections.singleton(StandardPermission.GET));
+      }
       return isSystemReadableByScopedCaller(entity.getEntityType());
     }
     return boundNs.equals(targetNs);
@@ -385,6 +401,23 @@ final class TrustTierAccessPolicy {
         || type == EntityType.PROGRAM
         || type == EntityType.DATASET_TYPE
         || type == EntityType.DATASET_MODULE;
+  }
+
+  /**
+   * Returns {@code true} when {@code entity} is the read-only, non-secret dataprep directive
+   * configuration entity ({@code system_app_entity:system.dataprep.config.directives}) in
+   * {@code NamespaceId.SYSTEM}.
+   */
+  private boolean isSystemDataprepDirectivesConfig(EntityId entity) {
+    if (entity.getEntityType() != EntityType.SYSTEM_APP_ENTITY
+        || !(entity instanceof SystemAppEntityId)) {
+      return false;
+    }
+    SystemAppEntityId systemAppEntity = (SystemAppEntityId) entity;
+    return NamespaceId.SYSTEM.getNamespace().equals(systemAppEntity.getNamespace())
+        && DATAPREP_APP_NAME.equals(systemAppEntity.getAppName())
+        && DATAPREP_CONFIG_ENTITY_TYPE.equals(systemAppEntity.getType())
+        && DATAPREP_DIRECTIVES_ENTITY_NAME.equals(systemAppEntity.getName());
   }
 
   /**
