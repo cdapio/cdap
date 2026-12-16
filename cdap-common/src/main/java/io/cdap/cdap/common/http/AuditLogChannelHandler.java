@@ -46,6 +46,13 @@ public final class AuditLogChannelHandler extends ChannelDuplexHandler {
   private static final Logger OUTAGE_LOG =
       Loggers.sampling(LOG, LogSamplers.limitRate(TimeUnit.MINUTES.toMillis(1)));
 
+  /**
+   * Caller IP recorded when a request carries no {@code CDAP-UserIP} header, for example internal
+   * calls between CDAP services. Matches the value CDAP sent before 6.11.2, so audit consumers never
+   * receive a {@code null} caller IP.
+   */
+  static final String EMPTY_USER_IP = "CDAP-empty-user-ip";
+
   private final boolean auditLoggingEnabled;
   @Nullable
   private final AuditLogWriter auditLogWriter;
@@ -284,6 +291,11 @@ public final class AuditLogChannelHandler extends ChannelDuplexHandler {
     String userIp = ctx.channel().attr(ChannelAuthAttributes.AUDIT_LOG_USER_IP).get();
     if (userIp == null) {
       userIp = SecurityRequestContext.getUserIp();
+    }
+    if (userIp == null) {
+      // Internal callers do not always send CDAP-UserIP. Audit log subscribers pass the IP to
+      // Service Control, which rejects null, so publish the placeholder instead.
+      userIp = EMPTY_USER_IP;
     }
 
     clearAuditAttributes(ctx);

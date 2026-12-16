@@ -138,6 +138,51 @@ public class AuditLogChannelHandlerTest {
   }
 
   @Test
+  public void testMissingUserIpPublishesEmptyUserIpPlaceholder() {
+    List<AuditLogRequest> published = new ArrayList<>();
+    ChannelInboundHandlerAdapter delegate = new ChannelInboundHandlerAdapter() {
+      @Override
+      public void channelRead(ChannelHandlerContext ctx, Object msg) {
+        SecurityRequestContext.reset();
+        SecurityRequestContext.enqueueAuditLogContext(newContext("ns-no-ip"));
+        SecurityRequestContext.setAuditLogRequestBuilder(newRequestBuilder("/v3/no-ip"));
+      }
+    };
+
+    EmbeddedChannel channel = new EmbeddedChannel(
+        new AuditLogChannelHandler(true, published::add, delegate));
+    try {
+      channel.writeInbound(
+          new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/v3/no-ip"));
+      Assert.assertEquals(1, published.size());
+      Assert.assertEquals(AuditLogChannelHandler.EMPTY_USER_IP, published.get(0).getUserIp());
+      Assert.assertNull(channel.attr(ChannelAuthAttributes.AUDIT_LOG_USER_IP).get());
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  @Test
+  public void testCloseWithoutUserIpPublishesEmptyUserIpPlaceholder() {
+    List<AuditLogRequest> published = new ArrayList<>();
+    EmbeddedChannel channel = new EmbeddedChannel(
+        new AuditLogChannelHandler(true, published::add));
+    try {
+      channel.attr(ChannelAuthAttributes.AUDIT_LOG_REQ_BUILDER)
+          .set(newRequestBuilder("/v3/close-no-ip"));
+      Queue<AuditLogContext> queue = new ArrayDeque<>();
+      queue.add(newContext("close-no-ip"));
+      channel.attr(ChannelAuthAttributes.AUDIT_LOG_CONTEXT_QUEUE).set(queue);
+
+      channel.close().syncUninterruptibly();
+      Assert.assertEquals(1, published.size());
+      Assert.assertEquals(AuditLogChannelHandler.EMPTY_USER_IP, published.get(0).getUserIp());
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  @Test
   public void testPublishFailureSwallowedAndAttributesCleared() {
     AtomicInteger attempts = new AtomicInteger(0);
     AuditLogWriter failingWriter = request -> {
