@@ -41,6 +41,7 @@ import io.cdap.cdap.proto.DatasetTypeMeta;
 import io.cdap.cdap.proto.id.KerberosPrincipalId;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.security.authorization.AuthorizationUtil;
+import io.cdap.cdap.security.impersonation.SecurityUtil;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
 import io.cdap.cdap.security.spi.authorization.UnauthorizedException;
 import io.cdap.common.http.HttpMethod;
@@ -117,7 +118,9 @@ public class DatasetServiceClient {
 
   /**
    * Resolves the master short user name whenever security is enabled with either authorization or
-   * internal authentication enabled, without relying on authorization being active.
+   * internal authentication enabled, matching {@code SystemInternalTokenIssuer}: only uses
+   * {@code cdap.master.kerberos.principal} when Kerberos security is actually active, otherwise
+   * uses the OS login user.
    */
   @Nullable
   private String resolveMasterShortUserName(CConfiguration cConf) {
@@ -126,9 +129,12 @@ public class DatasetServiceClient {
     }
     String masterPrincipal = cConf.getTrimmed(Constants.Security.CFG_CDAP_MASTER_KRB_PRINCIPAL);
     try {
-      return masterPrincipal == null || masterPrincipal.isEmpty()
-          ? UserGroupInformation.getLoginUser().getShortUserName()
-          : new KerberosName(masterPrincipal).getShortName();
+      if (SecurityUtil.isKerberosEnabled(cConf)
+          && UserGroupInformation.isSecurityEnabled()
+          && masterPrincipal != null && !masterPrincipal.isEmpty()) {
+        return new KerberosName(masterPrincipal).getShortName();
+      }
+      return UserGroupInformation.getLoginUser().getShortUserName();
     } catch (IOException e) {
       throw new RuntimeException(
           String.format("Failed to translate the principal name %s to an operating system "
@@ -378,12 +384,13 @@ public class DatasetServiceClient {
 
   /**
    * Selects the {@link RemoteClient} to authenticate this hop without emitting duplicate
-   * {@code CDAP-UserId} headers. System-namespace accesses by the master user and
-   * {@link AuthorizationUtil#authorizeAs} hops use the service-internal authenticator (passing
-   * the impersonated principal in {@code X-CDAP-Impersonation-User}).
+   * {@code CDAP-UserId} headers. Master-service {@code SYSTEM} calls (determined strictly from the
+   * master-injector {@link #systemInternalRemoteClient} binding and verified caller tier, never
+   * {@code UserGroupInformation.getCurrentUser()}) authenticate directly with the service-internal
+   * authenticator; cross-user {@link AuthorizationUtil#authorizeAs} hops pass the target user in
+   * {@code X-CDAP-Impersonation-User}.
    */
-  private RemoteClient selectClientAndHeaders(HttpRequest.Builder builder)
-      throws DatasetManagementException {
+  private RemoteClient selectClientAndHeaders(HttpRequest.Builder builder) {
     if (LOG.isTraceEnabled()) {
       builder.addHeader("callerId", Thread.currentThread().getName());
     }
@@ -391,22 +398,22 @@ public class DatasetServiceClient {
       return remoteClient;
     }
 
-    String currUserShortName;
-    try {
-      currUserShortName = UserGroupInformation.getCurrentUser().getShortUserName();
-    } catch (IOException e) {
-      throw new DatasetManagementException("Unable to get the current user", e);
-    }
-
     VerifiedCaller verifiedCaller = callerIdentityAccessor != null
         ? callerIdentityAccessor.getVerifiedCaller().orElse(null)
         : null;
     String requestedUserId = SecurityRequestContext.getUserId();
 
+    boolean isTrustedSystemThread = systemInternalRemoteClient != null
+        && (verifiedCaller == null || verifiedCaller.getTrustTier() == CallerTrustTier.SYSTEM);
+    boolean isMasterSelfCall = isTrustedSystemThread
+        && (requestedUserId == null || requestedUserId.equals(masterShortUserName))
+        && (verifiedCaller == null || requestedUserId == null
+            || requestedUserId.equals(verifiedCaller.getPrincipalName()));
+
     // Evaluate explicit impersonation and cross-user propagation before any NamespaceId.SYSTEM
-    // master shortcut so an HTTP request or authorizeAs() hop targeting NamespaceId.SYSTEM never
-    // silently escalates to un-impersonated SYSTEM authority.
-    if (internalAuthEnabled && systemInternalRemoteClient != null) {
+    // master shortcut so an HTTP request or authorizeAs() hop targeting a distinct or non-master
+    // user never silently escalates to un-impersonated SYSTEM authority.
+    if (internalAuthEnabled && systemInternalRemoteClient != null && !isMasterSelfCall) {
       if (requestedUserId != null
           && ((verifiedCaller != null && !requestedUserId.equals(verifiedCaller.getPrincipalName()))
               || AuthorizationUtil.isAuthorizingAs(requestedUserId)
@@ -421,17 +428,17 @@ public class DatasetServiceClient {
       }
     }
 
-    boolean isExternalOrNonMasterCaller =
-        (verifiedCaller != null && verifiedCaller.getTrustTier() != CallerTrustTier.SYSTEM)
-            || (requestedUserId != null && !requestedUserId.equals(masterShortUserName));
-    if (NamespaceId.SYSTEM.equals(namespaceId)
-        && currUserShortName.equals(masterShortUserName)
-        && systemInternalRemoteClient != null
-        && !isExternalOrNonMasterCaller) {
+    // Master-service SYSTEM self-calls on NamespaceId.SYSTEM or inside
+    // AuthorizationUtil.authorizeAs(masterShortUserName, ...) authenticate directly with the
+    // master-injector SYSTEM authenticator without emitting X-CDAP-Impersonation-User.
+    if (isMasterSelfCall
+        && (NamespaceId.SYSTEM.equals(namespaceId)
+            || (internalAuthEnabled && requestedUserId != null
+                && AuthorizationUtil.isAuthorizingAs(requestedUserId)))) {
       LOG.trace(
-          "Accessing dataset in system namespace using the master system authenticator "
-              + "because current user {} matches CDAP master user {}.",
-          currUserShortName, masterShortUserName);
+          "Accessing dataset in namespace {} using the master system authenticator "
+              + "for verified master caller {}.",
+          namespaceId, masterShortUserName);
       return systemInternalRemoteClient;
     }
 

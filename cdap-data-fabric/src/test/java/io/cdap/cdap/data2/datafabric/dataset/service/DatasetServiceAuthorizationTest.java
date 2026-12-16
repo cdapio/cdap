@@ -51,6 +51,7 @@ import io.cdap.cdap.proto.security.StandardPermission;
 import io.cdap.cdap.security.auth.AccessToken;
 import io.cdap.cdap.security.auth.TokenManager;
 import io.cdap.cdap.security.auth.UserIdentity;
+import io.cdap.cdap.security.authorization.AuthorizationUtil;
 import io.cdap.cdap.security.authorization.InMemoryAccessControllerV2;
 import io.cdap.cdap.security.authorization.RoleController;
 import io.cdap.cdap.security.spi.authentication.SecurityRequestContext;
@@ -63,6 +64,7 @@ import java.util.Collections;
 import java.util.EnumSet;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import org.apache.hadoop.security.UserGroupInformation;
 import org.apache.twill.filesystem.LocalLocationFactory;
 import org.apache.twill.filesystem.Location;
 import org.junit.After;
@@ -341,6 +343,26 @@ public class DatasetServiceAuthorizationTest extends DatasetServiceTestBase {
       // expected
     }
     assertNotFound(() -> dsFramework.deleteModule(module), String.format("Expected %s to not exist", module));
+  }
+
+  @Test
+  public void testMasterAuthorizeAsSelfInSystemNamespace() throws Exception {
+    SecurityRequestContext.reset();
+    String masterUser = UserGroupInformation.getLoginUser().getShortUserName();
+    DatasetId systemDsId = NamespaceId.SYSTEM.dataset("sysAppDataset");
+    try {
+      AuthorizationUtil.authorizeAs(masterUser, () -> {
+        dsFramework.addInstance(Table.class.getName(), systemDsId, DatasetProperties.EMPTY);
+        return null;
+      });
+      Assert.assertNotNull(AuthorizationUtil.authorizeAs(masterUser,
+          () -> dsFramework.getDatasetSpec(systemDsId)));
+    } finally {
+      SecurityRequestContext.reset();
+      if (dsFramework.hasInstance(systemDsId)) {
+        dsFramework.deleteInstance(systemDsId);
+      }
+    }
   }
 
   @After
