@@ -56,6 +56,7 @@ import io.cdap.cdap.proto.id.EntityId;
 import io.cdap.cdap.proto.id.InstanceId;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.ProgramRunId;
+import io.cdap.cdap.proto.id.SystemAppEntityId;
 import io.cdap.cdap.proto.security.Authorizable;
 import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.proto.security.NamespacePermission;
@@ -916,6 +917,82 @@ public class AuthorizationDelegationAndCacheSecurityTest {
     Credential otherCred = cipherService.wrapExternalCredential("bob", "bob-bearer");
     Principal bob = new Principal("bob", Principal.PrincipalType.USER, otherCred);
     enforcer.enforce(new NamespaceId("ns2").app("bob-app"), bob, StandardPermission.GET);
+  }
+
+  /**
+   * Verifies {@code RUNTIME}, {@code TASK_DELEGATION}, and worker-delegated {@code EXTERNAL_USER}
+   * callers can {@code GET} the system-wide Wrangler directive config (read by Wrangler stages when
+   * a run or preview is prepared), including through a {@link SystemAppEntityId} subclass, while
+   * other permissions and other system app entities stay denied.
+   */
+  @Test
+  public void testScopedCallersCanReadWranglerDirectiveConfig()
+      throws Exception {
+    CConfiguration cConf = CConfiguration.create();
+    cConf.setBoolean(Constants.Security.ENABLED, true);
+    cConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
+    cConf.setBoolean(Constants.Security.Authorization.ENABLED, false);
+
+    AccessControllerInstantiator instantiator = mock(AccessControllerInstantiator.class);
+    when(instantiator.get()).thenReturn(mock(AccessControllerSpi.class));
+    InternalAccessEnforcer internalEnforcer = new InternalAccessEnforcer(
+        cConf, tokenManager, accessTokenCodec);
+    DefaultAccessEnforcer enforcer = new DefaultAccessEnforcer(
+        cConf, instantiator, internalEnforcer, resolver, metricsService);
+    AtomicReference<VerifiedCaller> activeCaller = new AtomicReference<>();
+    enforcer.setCallerIdentityAccessor(() -> Optional.ofNullable(activeCaller.get()));
+
+    String system = NamespaceId.SYSTEM.getNamespace();
+    SystemAppEntityId directiveConfig =
+        new SystemAppEntityId(system, "dataprep", "config", "directives");
+    // Wrangler enforces with its own SystemAppEntityId subclass (DirectiveConfigEntityId).
+    SystemAppEntityId directiveConfigSubclass =
+        new SystemAppEntityId(system, "dataprep", "config", "directives") { };
+
+    ProgramRunId boundRun = new ProgramRunId(
+        new ApplicationId("ns1", "app1", "1.0"), ProgramType.SPARK, "spark1",
+        RunIds.generate().getId());
+    String rtToken = signTokenWithGroups(claimsCodec.encodeRuntimeUsername(boundRun),
+        IdentifierType.RUNTIME, Collections.emptyList());
+    Principal runtime = new Principal("runtime", Principal.PrincipalType.USER,
+        new Credential(rtToken, Credential.CredentialType.INTERNAL));
+
+    enforcer.enforce(directiveConfig, runtime, StandardPermission.GET);
+    enforcer.enforce(directiveConfigSubclass, runtime, StandardPermission.GET);
+    assertUnauthorized(() -> enforcer.enforce(directiveConfig, runtime, StandardPermission.UPDATE));
+    assertUnauthorized(() -> enforcer.enforce(directiveConfig, runtime, StandardPermission.LIST));
+    assertUnauthorized(() -> enforcer.enforce(directiveConfig, runtime,
+        EnumSet.of(StandardPermission.GET, StandardPermission.UPDATE)));
+    assertUnauthorized(() -> enforcer.enforce(
+        new SystemAppEntityId(system, "dataprep", "config", "other"), runtime,
+        StandardPermission.GET));
+    assertUnauthorized(() -> enforcer.enforce(
+        new SystemAppEntityId(system, "pipeline", "config", "directives"), runtime,
+        StandardPermission.GET));
+
+    String tdToken = signTokenWithGroups("task-delegation", IdentifierType.TASK_DELEGATION,
+        claimsCodec.encodeTaskDelegationClaims("task-cfg", "ns1", "alice", null));
+    Principal taskDelegation = new Principal("task-delegation", Principal.PrincipalType.USER,
+        new Credential(tdToken, Credential.CredentialType.INTERNAL));
+    enforcer.enforce(directiveConfig, taskDelegation, StandardPermission.GET);
+    assertUnauthorized(() -> enforcer.enforce(directiveConfig, taskDelegation,
+        StandardPermission.UPDATE));
+    assertUnauthorized(() -> enforcer.enforce(
+        new SystemAppEntityId(system, "dataprep", "config", "other"), taskDelegation,
+        StandardPermission.GET));
+
+    Credential aliceCred = cipherService.wrapExternalCredential("alice", "alice-bearer");
+    Principal alice = new Principal("alice", Principal.PrincipalType.USER, aliceCred);
+    activeCaller.set(new VerifiedCaller.Builder(CallerTrustTier.EXTERNAL_USER, "alice")
+        .setCredential(aliceCred)
+        .setDelegatedViaWorker(WorkerScope.PREVIEW_RUNNER)
+        .setBoundNamespace("ns1")
+        .build());
+    enforcer.enforce(directiveConfig, alice, StandardPermission.GET);
+    assertUnauthorized(() -> enforcer.enforce(directiveConfig, alice, StandardPermission.UPDATE));
+    assertUnauthorized(() -> enforcer.enforce(
+        new SystemAppEntityId(system, "dataprep", "config", "other"), alice,
+        StandardPermission.GET));
   }
 
   /**

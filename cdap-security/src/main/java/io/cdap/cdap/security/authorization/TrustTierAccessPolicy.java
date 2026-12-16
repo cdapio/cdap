@@ -25,6 +25,7 @@ import io.cdap.cdap.proto.id.InstanceId;
 import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.id.NamespacedEntityId;
 import io.cdap.cdap.proto.id.ProgramRunId;
+import io.cdap.cdap.proto.id.SystemAppEntityId;
 import io.cdap.cdap.proto.security.NamespacePermission;
 import io.cdap.cdap.proto.security.Permission;
 import io.cdap.cdap.proto.security.StandardPermission;
@@ -61,6 +62,10 @@ final class TrustTierAccessPolicy {
           StandardPermission.CREATE,
           StandardPermission.UPDATE,
           StandardPermission.USE));
+  // System-wide Wrangler directive config that pipelines with a Wrangler stage read when a run is
+  // prepared, so that admin-configured directive exclusions, aliases, and the JEXL allowlist apply.
+  private static final SystemAppEntityId WRANGLER_DIRECTIVE_CONFIG = new SystemAppEntityId(
+      NamespaceId.SYSTEM.getNamespace(), "dataprep", "config", "directives");
 
   /**
    * Returns {@code true} when a worker-delegated {@code EXTERNAL_USER} bound to {@code boundNs}
@@ -85,7 +90,8 @@ final class TrustTierAccessPolicy {
     }
     return NamespaceId.SYSTEM.getNamespace().equals(targetNs)
         && READ_ONLY_PERMISSIONS.containsAll(permissions)
-        && isSystemReadableByScopedCaller(entity.getEntityType());
+        && (isSystemReadableByScopedCaller(entity.getEntityType())
+            || isWranglerDirectiveConfigRead(entity, permissions));
   }
 
   /**
@@ -203,9 +209,10 @@ final class TrustTierAccessPolicy {
    * Evaluates the {@link CallerTrustTier#RUNTIME} tier policy: strictly run-scoped resources in the
    * bound run's namespace (including {@code GET} and {@code USE} on named
    * {@link EntityType#SYSTEM_APP_ENTITY} connections), read-only access to {@code NamespaceId.SYSTEM}
-   * artifacts and system services, and exact {@code GET} on the {@code NamespaceId.SYSTEM} OAuth
-   * refresh-token secure key matched by an exchanged token's {@code oauth:<provider>/<credential>}
-   * claim. Cross-namespace entities, {@code system} writes, and admin operations are rejected.
+   * artifacts and system services, exact {@code GET} on the system-wide Wrangler directive config,
+   * and exact {@code GET} on the {@code NamespaceId.SYSTEM} OAuth refresh-token secure key matched
+   * by an exchanged token's {@code oauth:<provider>/<credential>} claim. Cross-namespace entities,
+   * {@code system} writes, and admin operations are rejected.
    */
   boolean isRuntimeAllowed(EntityId entity, Set<? extends Permission> permissions,
       VerifiedCaller caller) {
@@ -228,7 +235,8 @@ final class TrustTierAccessPolicy {
             && matchesAllowedOAuthRefreshKey(entity.getEntityName(), caller);
       }
       // Read-only access to system artifacts, system namespace metadata, and system services.
-      return readOnly && isSystemReadableByScopedCaller(entity.getEntityType());
+      return readOnly && (isSystemReadableByScopedCaller(entity.getEntityType())
+          || isWranglerDirectiveConfigRead(entity, permissions));
     }
 
     if (!boundNs.equals(targetNs)) {
@@ -296,7 +304,8 @@ final class TrustTierAccessPolicy {
   /**
    * Evaluates the {@link CallerTrustTier#TASK_DELEGATION} tier policy: read-only ({@code GET}/
    * {@code LIST}) access within {@code boundNamespace} or {@code NamespaceId.SYSTEM} artifacts,
-   * {@code GET} on the exact named {@code key:<name>} secure key when explicitly scoped, and
+   * exact {@code GET} on the system-wide Wrangler directive config, {@code GET} on the exact named
+   * {@code key:<name>} secure key when explicitly scoped, and
    * {@link NamespacePermission#PROVISION_CREDENTIAL} strictly on {@code boundNamespace} for
    * sidecar GCP workload identity metadata provisioning.
    */
@@ -329,7 +338,8 @@ final class TrustTierAccessPolicy {
     }
 
     if (NamespaceId.SYSTEM.getNamespace().equals(targetNs)) {
-      return isSystemReadableByScopedCaller(entity.getEntityType());
+      return isSystemReadableByScopedCaller(entity.getEntityType())
+          || isWranglerDirectiveConfigRead(entity, permissions);
     }
     return boundNs.equals(targetNs);
   }
@@ -401,6 +411,24 @@ final class TrustTierAccessPolicy {
         || type == EntityType.DATASET_MODULE
         || type == EntityType.SCHEDULE
         || type == EntityType.PROFILE;
+  }
+
+  /**
+   * Returns {@code true} for an exact {@code GET} on the system-wide Wrangler directive config.
+   * Compares fields rather than using {@code equals()} because Wrangler enforces with its own
+   * {@link SystemAppEntityId} subclass.
+   */
+  private boolean isWranglerDirectiveConfigRead(EntityId entity,
+      Set<? extends Permission> permissions) {
+    if (!(entity instanceof SystemAppEntityId)
+        || !permissions.equals(Collections.singleton(StandardPermission.GET))) {
+      return false;
+    }
+    SystemAppEntityId id = (SystemAppEntityId) entity;
+    return WRANGLER_DIRECTIVE_CONFIG.getNamespace().equals(id.getNamespace())
+        && WRANGLER_DIRECTIVE_CONFIG.getAppName().equals(id.getAppName())
+        && WRANGLER_DIRECTIVE_CONFIG.getType().equals(id.getType())
+        && WRANGLER_DIRECTIVE_CONFIG.getName().equals(id.getName());
   }
 
   /**
