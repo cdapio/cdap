@@ -699,6 +699,85 @@ public class NettyPipelineSecurityRegressionTest {
   }
 
   /**
+   * Verifies that an audited request without a {@code CDAP-UserIP} header, as sent by internal
+   * callers, publishes the {@code CDAP-empty-user-ip} placeholder instead of a {@code null} caller
+   * IP, and that the placeholder does not leak into the next keep-alive request that does send an
+   * IP.
+   */
+  @Test
+  public void testAuditLogWithoutUserIpHeaderPublishesPlaceholder() throws Exception {
+    CConfiguration auditConf = CConfiguration.create();
+    auditConf.setBoolean(Constants.Security.ENABLED, true);
+    auditConf.setBoolean("feature." + Feature.DATAPLANE_AUDIT_LOGGING
+        .getFeatureFlagString(), true);
+    List<AuditLogRequest> published = new CopyOnWriteArrayList<>();
+    CountDownLatch firstPublished = new CountDownLatch(1);
+    CountDownLatch secondPublished = new CountDownLatch(2);
+
+    AuditLogWriter writer = req -> {
+      published.add(req);
+      firstPublished.countDown();
+      secondPublished.countDown();
+    };
+
+    NettyHttpService auditSvc = new CommonNettyHttpServiceBuilder(
+        auditConf, "missing-user-ip-audit-test", new NoOpMetricsCollectionService(),
+        ChannelAuthenticationMode.LOOPBACK_LOCAL,
+        new ServiceEndpointAuthPolicy(),
+        new LoopbackLocalVerifier(),
+        writer)
+        .setHost("127.0.0.1")
+        .setPort(0)
+        .setHttpHandlers(new AuditedTestHandler())
+        .build();
+    auditSvc.start();
+    try (Socket socket = new Socket("127.0.0.1", auditSvc.getBindAddress().getPort())) {
+      socket.setSoTimeout(5000);
+      OutputStream out = socket.getOutputStream();
+      BufferedReader reader = new BufferedReader(
+          new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+
+      // Request 1 has no CDAP-UserIP header, like an internal service-to-service call.
+      String req1 = String.join("\r\n",
+          "GET /v3/audited HTTP/1.1",
+          "Host: 127.0.0.1",
+          "Connection: keep-alive",
+          Constants.Security.Headers.USER_ID + ": internal",
+          "",
+          "");
+      out.write(req1.getBytes(StandardCharsets.UTF_8));
+      out.flush();
+      readSingleHttpResponse(reader);
+
+      Assert.assertTrue("Audit log for Request 1 must publish",
+          firstPublished.await(5, TimeUnit.SECONDS));
+      Assert.assertEquals(1, published.size());
+      Assert.assertEquals("CDAP-empty-user-ip", published.get(0).getUserIp());
+
+      // Request 2 on the same keep-alive socket sends an IP, which must win over the placeholder.
+      String req2 = String.join("\r\n",
+          "GET /v3/audited HTTP/1.1",
+          "Host: 127.0.0.1",
+          "Connection: close",
+          Constants.Security.Headers.USER_ID + ": bob",
+          Constants.Security.Headers.USER_IP + ": 2.2.2.2",
+          "",
+          "");
+      out.write(req2.getBytes(StandardCharsets.UTF_8));
+      out.flush();
+      readSingleHttpResponse(reader);
+
+      Assert.assertTrue("Audit log for Request 2 must publish",
+          secondPublished.await(5, TimeUnit.SECONDS));
+      Assert.assertEquals(2, published.size());
+      Assert.assertEquals("CDAP-empty-user-ip", published.get(0).getUserIp());
+      Assert.assertEquals("2.2.2.2", published.get(1).getUserIp());
+    } finally {
+      auditSvc.stop();
+    }
+  }
+
+  /**
    * Verifies that {@code AuthenticationHandlerHook} cryptographic verification (including AEAD
    * decryption) executes off the Netty I/O event-loop thread, and that a single keep-alive TCP
    * connection cleanly switches between non-streaming ({@code HttpObjectAggregator}), streaming
