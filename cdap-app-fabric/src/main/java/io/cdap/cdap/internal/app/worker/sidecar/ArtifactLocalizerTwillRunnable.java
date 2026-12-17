@@ -52,6 +52,7 @@ import io.cdap.cdap.logging.guice.KafkaLogAppenderModule;
 import io.cdap.cdap.logging.guice.RemoteLogAppenderModule;
 import io.cdap.cdap.master.environment.MasterEnvironments;
 import io.cdap.cdap.master.spi.environment.MasterEnvironment;
+import io.cdap.cdap.master.spi.twill.ExtendedTwillContext;
 import io.cdap.cdap.messaging.guice.MessagingServiceModule;
 import io.cdap.cdap.metrics.guice.MetricsClientRuntimeModule;
 import io.cdap.cdap.proto.id.NamespaceId;
@@ -68,6 +69,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import javax.annotation.Nullable;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.twill.api.AbstractTwillRunnable;
 import org.apache.twill.api.TwillContext;
@@ -270,17 +272,32 @@ public class ArtifactLocalizerTwillRunnable extends AbstractTwillRunnable {
   }
 
   /**
-   * Resolves a stable pod identifier for sidecar-minted worker role tokens.
+   * Resolves a stable pod identifier for sidecar-minted worker role tokens. When running in
+   * Kubernetes ({@link ExtendedTwillContext}), appends the pod UID ({@code <podName>/<podUid>})
+   * so recreated StatefulSet pods do not inherit stale per-pod preview slot leases. Note that an
+   * in-place container restart within the same pod retains the same pod UID until the pod is
+   * recreated (for example, via {@code restartInstance}) or the lease timeout elapses.
    */
   private String resolvePodId() {
-    String hostname = System.getenv("HOSTNAME");
+    return resolvePodId(System.getenv("HOSTNAME"), getContext());
+  }
+
+  @VisibleForTesting
+  static String resolvePodId(@Nullable String hostname, @Nullable TwillContext context) {
+    String basePodId;
     if (hostname != null && !hostname.trim().isEmpty()) {
-      return hostname.trim();
+      basePodId = hostname.trim();
+    } else if (context != null) {
+      basePodId = context.getRunId().getId() + "-" + context.getInstanceId();
+    } else {
+      basePodId = "local-sidecar-" + UUID.randomUUID();
     }
-    TwillContext context = getContext();
-    if (context != null) {
-      return context.getRunId().getId() + "-" + context.getInstanceId();
+    if (context instanceof ExtendedTwillContext) {
+      String podUid = ((ExtendedTwillContext) context).getUID();
+      if (podUid != null && !podUid.trim().isEmpty()) {
+        return basePodId + "/" + podUid.trim();
+      }
     }
-    return "local-sidecar-" + UUID.randomUUID();
+    return basePodId;
   }
 }
