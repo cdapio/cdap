@@ -23,12 +23,16 @@ import com.google.inject.Guice;
 import com.google.inject.Injector;
 import io.cdap.cdap.AllProgramsApp;
 import io.cdap.cdap.ConfigTestApp;
+import io.cdap.cdap.api.Config;
+import io.cdap.cdap.api.app.AbstractApplication;
 import io.cdap.cdap.api.app.ApplicationSpecification;
 import io.cdap.cdap.api.app.ProgramType;
 import io.cdap.cdap.api.artifact.ApplicationClass;
 import io.cdap.cdap.api.metrics.MetricsCollectionService;
+import io.cdap.cdap.api.plugin.InvalidPluginConfigException;
 import io.cdap.cdap.app.deploy.ConfigResponse;
 import io.cdap.cdap.app.deploy.Configurator;
+import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.guice.ConfigModule;
@@ -51,6 +55,7 @@ import io.cdap.cdap.security.impersonation.DefaultImpersonator;
 import io.cdap.cdap.security.spi.authentication.AuthenticationContext;
 import io.cdap.cdap.security.spi.authorization.AccessEnforcer;
 import java.io.IOException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.apache.twill.filesystem.LocalLocationFactory;
 import org.apache.twill.filesystem.Location;
@@ -208,5 +213,103 @@ public class ConfiguratorTest {
     ProgramStatusTrigger trigger = (ProgramStatusTrigger) specification.getProgramSchedules()
                                                                        .get(ConfigTestApp.SCHEDULE_NAME).getTrigger();
     Assert.assertEquals(trigger.getProgramId().getProgram(), ConfigTestApp.WORKFLOW_NAME);
+  }
+
+  /**
+   * Config selecting the failure mode thrown by {@link FailingApp#configure()}.
+   */
+  public static class FailureModeConfig extends Config {
+    private String mode;
+  }
+
+  /**
+   * Test application throwing validation or runtime exceptions during {@link #configure()}.
+   */
+  public static class FailingApp extends AbstractApplication<FailureModeConfig> {
+    @Override
+    public void configure() {
+      String mode = getConfig().mode;
+      if ("iae".equals(mode)) {
+        throw new IllegalArgumentException(
+            "Failed to configure pipeline: Stage 'BigQueryExecute:load' failed");
+      }
+      if ("null-iae".equals(mode)) {
+        throw new IllegalArgumentException();
+      }
+      if ("nfe".equals(mode)) {
+        throw new NumberFormatException("For input string: \"abc\"");
+      }
+      if ("plugin-config".equals(mode)) {
+        throw new InvalidPluginConfigException("Missing required plugin property 'table'", null);
+      }
+      if ("runtime".equals(mode)) {
+        throw new RuntimeException("unexpected configure failure");
+      }
+    }
+  }
+
+  @Test
+  public void testInMemoryConfiguratorUpgradeValidationExceptions() throws Exception {
+    LocationFactory locationFactory = new LocalLocationFactory(TMP_FOLDER.newFolder());
+    Location appJar = AppJarHelper.createDeploymentJar(locationFactory, FailingApp.class);
+    Id.Artifact artifactId = Id.Artifact.from(Id.Namespace.DEFAULT, "FailingApp", "1.0.0");
+    DefaultImpersonator impersonator = new DefaultImpersonator(conf, null);
+    ArtifactRepository artifactRepo = new AuthorizationArtifactRepository(
+        new DefaultArtifactRepository(conf, null, null, null, impersonator),
+        authEnforcer, authenticationContext);
+    PluginFinder pluginFinder = new LocalPluginFinder(artifactRepo);
+
+    assertConfigureFailure(artifactId, appJar, impersonator, artifactRepo, pluginFinder,
+        "{\"mode\":\"iae\"}", true, BadRequestException.class,
+        "Failed to configure pipeline: Stage 'BigQueryExecute:load' failed");
+    assertConfigureFailure(artifactId, appJar, impersonator, artifactRepo, pluginFinder,
+        "{\"mode\":\"null-iae\"}", true, BadRequestException.class,
+        "Invalid application configuration.");
+    assertConfigureFailure(artifactId, appJar, impersonator, artifactRepo, pluginFinder,
+        "{\"mode\":\"nfe\"}", true, BadRequestException.class,
+        "For input string: \"abc\"");
+    assertConfigureFailure(artifactId, appJar, impersonator, artifactRepo, pluginFinder,
+        "{\"mode\":\"plugin-config\"}", true, BadRequestException.class,
+        "Missing required plugin property 'table'");
+    assertConfigureFailure(artifactId, appJar, impersonator, artifactRepo, pluginFinder,
+        "{bad-json", true, BadRequestException.class,
+        "Invalid JSON configuration was provided. Please check the syntax.");
+    assertConfigureFailure(artifactId, appJar, impersonator, artifactRepo, pluginFinder,
+        "{\"mode\":\"runtime\"}", true, RuntimeException.class,
+        "unexpected configure failure");
+
+    // Non-upgrade deploy keeps original exception types unchanged.
+    assertConfigureFailure(artifactId, appJar, impersonator, artifactRepo, pluginFinder,
+        "{\"mode\":\"iae\"}", false, IllegalArgumentException.class,
+        "Failed to configure pipeline: Stage 'BigQueryExecute:load' failed");
+    assertConfigureFailure(artifactId, appJar, impersonator, artifactRepo, pluginFinder,
+        "{\"mode\":\"plugin-config\"}", false, InvalidPluginConfigException.class,
+        "Missing required plugin property 'table'");
+    assertConfigureFailure(artifactId, appJar, impersonator, artifactRepo, pluginFinder,
+        "{bad-json", false, IllegalArgumentException.class,
+        "Invalid JSON configuration was provided. Please check the syntax.");
+  }
+
+  private void assertConfigureFailure(Id.Artifact artifactId, Location appJar,
+      DefaultImpersonator impersonator, ArtifactRepository artifactRepo, PluginFinder pluginFinder,
+      String configJson, boolean isUpgrade, Class<? extends Throwable> expectedType,
+      String expectedMessage) throws Exception {
+    AppDeploymentInfo deploymentInfo = AppDeploymentInfo.builder()
+        .setArtifactId(artifactId.toEntityId())
+        .setArtifactLocation(appJar)
+        .setNamespaceId(NamespaceId.DEFAULT)
+        .setApplicationClass(new ApplicationClass(FailingApp.class.getName(), "", null))
+        .setConfigString(configJson)
+        .setIsUpgrade(isUpgrade)
+        .build();
+    Configurator configurator = new InMemoryConfigurator(
+        conf, pluginFinder, impersonator, artifactRepo, null, deploymentInfo);
+    try {
+      configurator.config().get(10, TimeUnit.SECONDS);
+      Assert.fail("Expected " + expectedType.getSimpleName());
+    } catch (ExecutionException e) {
+      Assert.assertEquals(expectedType, e.getCause().getClass());
+      Assert.assertEquals(expectedMessage, e.getCause().getMessage());
+    }
   }
 }
