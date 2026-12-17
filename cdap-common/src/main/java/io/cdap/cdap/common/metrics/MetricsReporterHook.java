@@ -75,14 +75,14 @@ public class MetricsReporterHook extends AbstractHandlerHook {
 
   @Override
   public boolean preCall(HttpRequest request, HttpResponder responder, HandlerInfo handlerInfo) {
-
+    // Overwrite any inbound timestamp header so callers cannot spoof or poison downstream parsing.
+    request.headers().set(HttpHeaderNames.CDAP_REQ_TIMESTAMP_HDR, System.nanoTime());
     if (collectorCache == null) {
       return true;
     }
     try {
       MetricsContext collector = collectorCache.get(createContext(request, handlerInfo));
       collector.increment("request.received", 1);
-      request.headers().add(HttpHeaderNames.CDAP_REQ_TIMESTAMP_HDR, System.nanoTime());
     } catch (Throwable e) {
       LOG.error("Got exception while getting collector", e);
     }

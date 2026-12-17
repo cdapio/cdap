@@ -320,15 +320,16 @@ public class AuthenticationHandler extends ChannelInboundHandlerAdapter {
   }
 
   /**
-   * Unconditionally removes all reserved internal security headers and any configured proxy user
-   * identity header before emitting verified headers, auditing errors, or forwarding bypassed
-   * requests.
+   * Unconditionally removes all reserved internal security headers, the internal request timestamp
+   * header, and any configured proxy user identity header before emitting verified headers,
+   * auditing errors, or forwarding bypassed requests.
    */
   private void stripInboundIdentityHeaders(HttpRequest request) {
     HttpHeaders headers = request.headers();
     for (String reservedHeader : Constants.Security.Headers.RESERVED_INTERNAL_HEADERS) {
       headers.remove(reservedHeader);
     }
+    headers.remove(io.cdap.cdap.common.http.HttpHeaderNames.CDAP_REQ_TIMESTAMP_HDR);
     if (proxyUserIdHeader != null) {
       headers.remove(proxyUserIdHeader);
     }
