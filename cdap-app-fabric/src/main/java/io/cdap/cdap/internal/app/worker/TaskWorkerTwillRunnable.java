@@ -40,6 +40,7 @@ import io.cdap.cdap.common.guice.ZkClientModule;
 import io.cdap.cdap.common.guice.ZkDiscoveryModule;
 import io.cdap.cdap.common.logging.LoggingContext;
 import io.cdap.cdap.common.logging.LoggingContextAccessor;
+import io.cdap.cdap.common.logging.NamespaceLoggingContext;
 import io.cdap.cdap.common.logging.ServiceLoggingContext;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.logging.appender.LogAppenderInitializer;
@@ -213,12 +214,13 @@ public class TaskWorkerTwillRunnable extends AbstractTwillRunnable {
    * service itself so user plugin or task threads cannot push disallowed contexts into
    * {@code RemoteLogAppender}.
    */
-  private static boolean isAllowedServiceLoggingContext(@Nullable LoggingContext context) {
+  @VisibleForTesting
+  static boolean isAllowedServiceLoggingContext(@Nullable LoggingContext context) {
     if (!(context instanceof ServiceLoggingContext)) {
       return false;
     }
     LoggingContext.SystemTag systemTag =
-        context.getSystemTagsMap().get(ServiceLoggingContext.TAG_SYSTEM_ID);
+        context.getSystemTagsMap().get(NamespaceLoggingContext.TAG_NAMESPACE_ID);
     LoggingContext.SystemTag serviceTag =
         context.getSystemTagsMap().get(ServiceLoggingContext.TAG_SERVICE_ID);
     return systemTag != null
