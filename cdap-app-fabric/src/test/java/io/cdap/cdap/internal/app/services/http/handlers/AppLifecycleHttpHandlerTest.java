@@ -41,6 +41,7 @@ import io.cdap.cdap.app.store.Store;
 import io.cdap.cdap.common.ArtifactNotFoundException;
 import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.InvalidArtifactException;
+import io.cdap.cdap.common.InvalidMetadataException;
 import io.cdap.cdap.common.NamespaceNotFoundException;
 import io.cdap.cdap.common.NotFoundException;
 import io.cdap.cdap.common.NotImplementedException;
@@ -1888,6 +1889,8 @@ public class AppLifecycleHttpHandlerTest extends AppFabricTestBase {
     ApplicationReference app404Artifact =
         new ApplicationReference(TEST_NAMESPACE1, "app404Artifact");
     ApplicationReference app500 = new ApplicationReference(TEST_NAMESPACE1, "app500");
+    ApplicationReference app500IllegalArg =
+        new ApplicationReference(TEST_NAMESPACE1, "app500IllegalArg");
 
     ArtifactId missingArtifactId = new ArtifactId(TEST_NAMESPACE1, "missing-art", "1.0.0");
     ArtifactNotFoundException artifactNotFoundEx = new ArtifactNotFoundException(missingArtifactId);
@@ -1920,6 +1923,11 @@ public class AppLifecycleHttpHandlerTest extends AppFabricTestBase {
             new BasicThrowable(new RuntimeException("unexpected worker crash"))))
         .when(lifecycleService)
         .upgradeLatestApplication(Mockito.eq(app500), Mockito.anySet(), Mockito.anyBoolean());
+    Mockito.doThrow(RemoteExecutionException.fromBasicThrowable(
+            new BasicThrowable(new IllegalArgumentException("Invalid AppConfigUpdateRequest"))))
+        .when(lifecycleService)
+        .upgradeLatestApplication(
+            Mockito.eq(app500IllegalArg), Mockito.anySet(), Mockito.anyBoolean());
 
     // Single POST /apps/{app-id}/upgrade (mapped in handler and propagated via HttpExceptionHandler)
     HttpResponse single501 = doPost(getVersionedApiPath(
@@ -1955,16 +1963,24 @@ public class AppLifecycleHttpHandlerTest extends AppFabricTestBase {
     Assert.assertEquals("Upgrade failed due to internal error.",
         single500.getResponseBodyAsString());
 
+    HttpResponse single500IllegalArg = doPost(getVersionedApiPath(
+        "apps/app500IllegalArg/upgrade", Constants.Gateway.API_VERSION_3_TOKEN, TEST_NAMESPACE1));
+    Assert.assertEquals(HttpURLConnection.HTTP_INTERNAL_ERROR,
+        single500IllegalArg.getResponseCode());
+    Assert.assertEquals("Upgrade failed due to internal error.",
+        single500IllegalArg.getResponseBodyAsString());
+
     // Batch POST /upgrade
     String batchBody = "[{\"name\":\"app501\"},{\"name\":\"app400Invalid\"},"
         + "{\"name\":\"app400BadReq\"},{\"name\":\"app404NotFound\"},"
-        + "{\"name\":\"app404Artifact\"},{\"name\":\"app500\"}]";
+        + "{\"name\":\"app404Artifact\"},{\"name\":\"app500\"},"
+        + "{\"name\":\"app500IllegalArg\"}]";
     HttpResponse batchResp = doPost(getVersionedApiPath(
         "upgrade", Constants.Gateway.API_VERSION_3_TOKEN, TEST_NAMESPACE1), batchBody);
     Assert.assertEquals(HttpURLConnection.HTTP_OK, batchResp.getResponseCode());
     List<ApplicationUpdateDetail> details = readResponse(
         batchResp, new TypeToken<List<ApplicationUpdateDetail>>() { }.getType());
-    Assert.assertEquals(6, details.size());
+    Assert.assertEquals(7, details.size());
 
     Assert.assertEquals(HttpURLConnection.HTTP_NOT_IMPLEMENTED, details.get(0).getStatusCode());
     Assert.assertEquals("App does not support update", details.get(0).getError());
@@ -1983,6 +1999,84 @@ public class AppLifecycleHttpHandlerTest extends AppFabricTestBase {
 
     Assert.assertEquals(HttpURLConnection.HTTP_INTERNAL_ERROR, details.get(5).getStatusCode());
     Assert.assertEquals("Upgrade failed due to internal error.", details.get(5).getError());
+
+    Assert.assertEquals(HttpURLConnection.HTTP_INTERNAL_ERROR, details.get(6).getStatusCode());
+    Assert.assertEquals("Upgrade failed due to internal error.", details.get(6).getError());
+  }
+
+  @Test
+  public void testUpgradeLocalExceptionPropagation() throws Exception {
+    ApplicationLifecycleService lifecycleService =
+        getInjector().getInstance(ApplicationLifecycleService.class);
+
+    ApplicationReference appBadReq =
+        new ApplicationReference(TEST_NAMESPACE1, "localAppBadReq");
+    ApplicationReference appInvalidArtifact =
+        new ApplicationReference(TEST_NAMESPACE1, "localAppInvalidArtifact");
+    ApplicationReference appInvalidMeta =
+        new ApplicationReference(TEST_NAMESPACE1, "localAppInvalidMeta");
+    ApplicationReference appIllegalArg =
+        new ApplicationReference(TEST_NAMESPACE1, "localAppIllegalArg");
+    ApplicationReference appInternal =
+        new ApplicationReference(TEST_NAMESPACE1, "localAppInternal");
+    InvalidMetadataException invalidMetadataEx = new InvalidMetadataException(
+        appInvalidMeta.app(ApplicationId.DEFAULT_VERSION).toMetadataEntity(),
+        "Metadata tag exceeds max length");
+
+    Mockito.doThrow(new BadRequestException("Invalid JVM options"))
+        .when(lifecycleService)
+        .upgradeLatestApplication(Mockito.eq(appBadReq), Mockito.anySet(), Mockito.anyBoolean());
+    Mockito.doThrow(new InvalidArtifactException("Invalid user artifact"))
+        .when(lifecycleService)
+        .upgradeLatestApplication(
+            Mockito.eq(appInvalidArtifact), Mockito.anySet(), Mockito.anyBoolean());
+    Mockito.doThrow(invalidMetadataEx)
+        .when(lifecycleService)
+        .upgradeLatestApplication(
+            Mockito.eq(appInvalidMeta), Mockito.anySet(), Mockito.anyBoolean());
+    Mockito.doThrow(new IllegalArgumentException("internal handler bug"))
+        .when(lifecycleService)
+        .upgradeLatestApplication(
+            Mockito.eq(appIllegalArg), Mockito.anySet(), Mockito.anyBoolean());
+    Mockito.doThrow(new RuntimeException("unexpected local failure"))
+        .when(lifecycleService)
+        .upgradeLatestApplication(Mockito.eq(appInternal), Mockito.anySet(), Mockito.anyBoolean());
+
+    HttpResponse singleBadReq = doPost(getVersionedApiPath(
+        "apps/localAppBadReq/upgrade", Constants.Gateway.API_VERSION_3_TOKEN, TEST_NAMESPACE1));
+    Assert.assertEquals(HttpURLConnection.HTTP_BAD_REQUEST, singleBadReq.getResponseCode());
+    Assert.assertEquals("Invalid JVM options", singleBadReq.getResponseBodyAsString());
+
+    HttpResponse singleInvalidMeta = doPost(getVersionedApiPath(
+        "apps/localAppInvalidMeta/upgrade", Constants.Gateway.API_VERSION_3_TOKEN,
+        TEST_NAMESPACE1));
+    Assert.assertEquals(HttpURLConnection.HTTP_BAD_REQUEST, singleInvalidMeta.getResponseCode());
+    Assert.assertEquals(invalidMetadataEx.getMessage(), singleInvalidMeta.getResponseBodyAsString());
+
+    String batchBody = "[{\"name\":\"localAppBadReq\"},{\"name\":\"localAppInvalidArtifact\"},"
+        + "{\"name\":\"localAppInvalidMeta\"},{\"name\":\"localAppIllegalArg\"},"
+        + "{\"name\":\"localAppInternal\"}]";
+    HttpResponse batchResp = doPost(getVersionedApiPath(
+        "upgrade", Constants.Gateway.API_VERSION_3_TOKEN, TEST_NAMESPACE1), batchBody);
+    Assert.assertEquals(HttpURLConnection.HTTP_OK, batchResp.getResponseCode());
+    List<ApplicationUpdateDetail> details = readResponse(
+        batchResp, new TypeToken<List<ApplicationUpdateDetail>>() { }.getType());
+    Assert.assertEquals(5, details.size());
+
+    Assert.assertEquals(HttpURLConnection.HTTP_BAD_REQUEST, details.get(0).getStatusCode());
+    Assert.assertEquals("Invalid JVM options", details.get(0).getError());
+
+    Assert.assertEquals(HttpURLConnection.HTTP_BAD_REQUEST, details.get(1).getStatusCode());
+    Assert.assertEquals("Invalid user artifact", details.get(1).getError());
+
+    Assert.assertEquals(HttpURLConnection.HTTP_BAD_REQUEST, details.get(2).getStatusCode());
+    Assert.assertEquals(invalidMetadataEx.getMessage(), details.get(2).getError());
+
+    Assert.assertEquals(HttpURLConnection.HTTP_INTERNAL_ERROR, details.get(3).getStatusCode());
+    Assert.assertEquals("Upgrade failed due to internal error.", details.get(3).getError());
+
+    Assert.assertEquals(HttpURLConnection.HTTP_INTERNAL_ERROR, details.get(4).getStatusCode());
+    Assert.assertEquals("Upgrade failed due to internal error.", details.get(4).getError());
   }
 
   @After
