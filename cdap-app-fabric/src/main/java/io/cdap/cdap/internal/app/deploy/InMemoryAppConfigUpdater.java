@@ -16,6 +16,7 @@
 
 package io.cdap.cdap.internal.app.deploy;
 
+import com.google.common.base.Strings;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import io.cdap.cdap.api.Config;
@@ -23,6 +24,8 @@ import io.cdap.cdap.api.app.Application;
 import io.cdap.cdap.api.app.ApplicationSpecification;
 import io.cdap.cdap.api.app.ApplicationUpdateResult;
 import io.cdap.cdap.api.artifact.ApplicationClass;
+import io.cdap.cdap.api.plugin.InvalidPluginConfigException;
+import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.InvalidArtifactException;
 import io.cdap.cdap.common.io.CaseInsensitiveEnumTypeAdapterFactory;
 import io.cdap.cdap.common.lang.ClassLoaders;
@@ -50,6 +53,7 @@ public final class InMemoryAppConfigUpdater {
    * @param artifactClassLoader classloader to load application class from
    * @param artifactRepository artifact repository
    * @return JSON string of the updated configuration
+   * @throws BadRequestException if the application rejects its configuration during update
    * @throws InvalidArtifactException if the application class cannot be loaded or instantiated, or
    *     a required dependency is missing
    * @throws UnsupportedOperationException if the application does not support update
@@ -101,13 +105,20 @@ public final class InMemoryAppConfigUpdater {
 
   private static String executeConfigUpdate(ApplicationId appId, Application<?> app,
       DefaultApplicationUpdateContext updateContext) throws Exception {
-    Type configType = Artifacts.getConfigType(app.getClass());
+    final Type configType = Artifacts.getConfigType(app.getClass());
     if (!app.isUpdateSupported()) {
       throw new UnsupportedOperationException(
           String.format("Application %s does not support update.", appId));
     }
 
-    ApplicationUpdateResult<?> updateResult = app.updateConfig(updateContext);
+    ApplicationUpdateResult<?> updateResult;
+    try {
+      updateResult = app.updateConfig(updateContext);
+    } catch (IllegalArgumentException | InvalidPluginConfigException e) {
+      String message = Strings.isNullOrEmpty(e.getMessage())
+          ? "Invalid application configuration." : e.getMessage();
+      throw new BadRequestException(message, e);
+    }
     if (updateResult == null) {
       throw new IllegalStateException(
           String.format("Application %s returned a null update result.", appId));

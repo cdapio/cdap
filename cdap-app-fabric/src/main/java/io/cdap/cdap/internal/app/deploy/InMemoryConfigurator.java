@@ -16,6 +16,7 @@
 
 package io.cdap.cdap.internal.app.deploy;
 
+import com.google.common.base.Strings;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
@@ -30,11 +31,13 @@ import io.cdap.cdap.api.app.ApplicationSpecification;
 import io.cdap.cdap.api.app.RuntimeConfigurer;
 import io.cdap.cdap.api.artifact.CloseableClassLoader;
 import io.cdap.cdap.api.feature.FeatureFlagsProvider;
+import io.cdap.cdap.api.plugin.InvalidPluginConfigException;
 import io.cdap.cdap.app.DefaultAppConfigurer;
 import io.cdap.cdap.app.DefaultAppRuntimeConfigurer;
 import io.cdap.cdap.app.DefaultApplicationContext;
 import io.cdap.cdap.app.deploy.ConfigResponse;
 import io.cdap.cdap.app.deploy.Configurator;
+import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.feature.DefaultFeatureFlagsProvider;
@@ -85,6 +88,7 @@ public final class InMemoryConfigurator implements Configurator {
   private final AppDeploymentRuntimeInfo runtimeInfo;
   private final FeatureFlagsProvider featureFlagsProvider;
   private final ApplicationSpecification deployedApplicationSpec;
+  private final boolean isUpgrade;
 
   // These fields are needed to create the classLoader in the config method
   private final ArtifactRepository artifactRepository;
@@ -115,6 +119,7 @@ public final class InMemoryConfigurator implements Configurator {
     this.runtimeInfo = deploymentInfo.getRuntimeInfo();
     this.featureFlagsProvider = new DefaultFeatureFlagsProvider(cConf);
     this.deployedApplicationSpec = deploymentInfo.getDeployedApplicationSpec();
+    this.isUpgrade = deploymentInfo.isUpgrade();
   }
 
   /**
@@ -183,8 +188,11 @@ public final class InMemoryConfigurator implements Configurator {
         try {
           appConfig = gson.fromJson(configString, configType);
         } catch (JsonSyntaxException e) {
-          throw new IllegalArgumentException(
-              "Invalid JSON configuration was provided. Please check the syntax.", e);
+          String message = "Invalid JSON configuration was provided. Please check the syntax.";
+          if (isUpgrade) {
+            throw new BadRequestException(message, e);
+          }
+          throw new IllegalArgumentException(message, e);
         }
       }
 
@@ -199,6 +207,13 @@ public final class InMemoryConfigurator implements Configurator {
         }
       } catch (Throwable t) {
         Artifacts.throwIfMissingDependency(t, artifactClassLoader);
+        if (isUpgrade
+            && (t instanceof IllegalArgumentException
+                || t instanceof InvalidPluginConfigException)) {
+          String message = Strings.isNullOrEmpty(t.getMessage())
+              ? "Invalid application configuration." : t.getMessage();
+          throw new BadRequestException(message, t);
+        }
         throw t;
       }
     } finally {
