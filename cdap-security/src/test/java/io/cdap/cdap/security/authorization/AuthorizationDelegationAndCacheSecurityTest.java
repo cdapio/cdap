@@ -620,6 +620,96 @@ public class AuthorizationDelegationAndCacheSecurityTest {
   }
 
   /**
+   * Verifies {@link RemoteAccessEnforcer} reuses cached results for a verified {@code EXTERNAL_USER}
+   * caller whose credential digest differs on every request, while still isolating different
+   * users and different verified scopes.
+   */
+  @Test
+  public void testRemoteAccessEnforcerCacheHitsForVerifiedExternalUserAcrossCredentialDigests()
+      throws Exception {
+    AtomicInteger enforceCalls = new AtomicInteger();
+    AtomicInteger visibleCalls = new AtomicInteger();
+    NettyHttpService server = NettyHttpService.builder("mock-appfabric-external-user-cache")
+        .setHost(InetAddress.getLoopbackAddress().getHostAddress())
+        .setHttpHandlers(new AllowAllCountingPrivilegesHandler(enforceCalls, visibleCalls))
+        .build();
+    server.start();
+    InMemoryDiscoveryService discovery = new InMemoryDiscoveryService();
+    Cancellable registration = discovery.register(
+        URIScheme.createDiscoverable(Constants.Service.APP_FABRIC_HTTP, server));
+    try {
+      CConfiguration cConf = CConfiguration.create();
+      cConf.setBoolean(Constants.Security.ENABLED, true);
+      cConf.setBoolean(Constants.Security.Authorization.ENABLED, true);
+      cConf.setInt(Constants.Security.Authorization.CACHE_MAX_ENTRIES, 100);
+      cConf.setInt(Constants.Security.Authorization.CACHE_TTL_SECS, 300);
+
+      RemoteClientFactory factory = new RemoteClientFactory(
+          discovery, new NoOpInternalAuthenticator(), new NoOpRemoteAuthenticator());
+      RemoteAccessEnforcer enforcer = new RemoteAccessEnforcer(cConf, factory);
+      AtomicReference<VerifiedCaller> activeCaller = new AtomicReference<>();
+      enforcer.setCallerIdentityAccessor(() -> Optional.ofNullable(activeCaller.get()));
+      enforcer.setCredentialCipherService(cipherService);
+
+      NamespaceId ns = new NamespaceId("ns1");
+      Credential aliceCred1 = cipherService.wrapExternalCredential("alice", "alice-token-1");
+      Credential aliceCred2 = cipherService.wrapExternalCredential("alice", "alice-token-2");
+      Credential bobCred = cipherService.wrapExternalCredential("bob", "bob-token");
+      Principal alice1 = new Principal("alice", Principal.PrincipalType.USER, null, aliceCred1);
+      Principal alice2 = new Principal("alice", Principal.PrincipalType.USER, null, aliceCred2);
+      Principal bob = new Principal("bob", Principal.PrincipalType.USER, null, bobCred);
+
+      // 1. Same user and verified scope with a different credential digest per request hits cache.
+      activeCaller.set(new VerifiedCaller.Builder(CallerTrustTier.EXTERNAL_USER, "alice")
+          .setCredential(aliceCred1)
+          .setCredentialDigest("digest-1")
+          .build());
+      enforcer.isVisible(Collections.singleton(ns), alice1);
+      enforcer.enforce(ns, alice1, StandardPermission.GET);
+      Assert.assertEquals(1, visibleCalls.get());
+      Assert.assertEquals(1, enforceCalls.get());
+
+      activeCaller.set(new VerifiedCaller.Builder(CallerTrustTier.EXTERNAL_USER, "alice")
+          .setCredential(aliceCred2)
+          .setCredentialDigest("digest-2")
+          .build());
+      enforcer.isVisible(Collections.singleton(ns), alice2);
+      enforcer.enforce(ns, alice2, StandardPermission.GET);
+      Assert.assertEquals("isVisible must hit cache for the same verified user",
+          1, visibleCalls.get());
+      Assert.assertEquals("enforce must hit cache for the same verified user",
+          1, enforceCalls.get());
+
+      // 2. A different user never shares cache entries.
+      activeCaller.set(new VerifiedCaller.Builder(CallerTrustTier.EXTERNAL_USER, "bob")
+          .setCredential(bobCred)
+          .setCredentialDigest("digest-1")
+          .build());
+      enforcer.isVisible(Collections.singleton(ns), bob);
+      enforcer.enforce(ns, bob, StandardPermission.GET);
+      Assert.assertEquals("isVisible must miss cache for a different user", 2, visibleCalls.get());
+      Assert.assertEquals("enforce must miss cache for a different user", 2, enforceCalls.get());
+
+      // 3. The same user with a different verified scope does not share cache entries.
+      activeCaller.set(new VerifiedCaller.Builder(CallerTrustTier.EXTERNAL_USER, "alice")
+          .setCredential(aliceCred1)
+          .setCredentialDigest("digest-1")
+          .setDelegatedViaWorker(WorkerScope.TASK_WORKER)
+          .setBoundNamespace("ns1")
+          .build());
+      enforcer.isVisible(Collections.singleton(ns), alice1);
+      enforcer.enforce(ns, alice1, StandardPermission.GET);
+      Assert.assertEquals("isVisible must miss cache for a different verified scope",
+          3, visibleCalls.get());
+      Assert.assertEquals("enforce must miss cache for a different verified scope",
+          3, enforceCalls.get());
+    } finally {
+      registration.cancel();
+      server.stop();
+    }
+  }
+
+  /**
    * Verifies {@link DefaultAccessEnforcer} enforces non-{@code SYSTEM} internal token tiers
    * ({@code RUNTIME}, {@code TASK_DELEGATION}, {@code TASK_WORKER}, {@code PREVIEW_RUNNER}) AND
    * {@code SYSTEM} via {@link InternalAccessEnforcer} when authorization is enabled, and verifies
