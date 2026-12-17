@@ -53,12 +53,15 @@ public class AuditLogSetterHook extends AbstractHandlerHook {
     }
 
     String startTimeStr = request.headers().get(HttpHeaderNames.CDAP_REQ_TIMESTAMP_HDR);
-    Long endTimeNanos = System.nanoTime();
-    Long startTimeNanos = null;
+    long endTimeNanos = System.nanoTime();
+    long startTimeNanos = endTimeNanos;
     if (startTimeStr != null) {
-      startTimeNanos = Long.parseLong(startTimeStr);
-    } else {
-      startTimeNanos = endTimeNanos;
+      try {
+        startTimeNanos = Long.parseLong(startTimeStr);
+      } catch (NumberFormatException e) {
+        LOG.debug("Ignoring malformed {} header; defaulting start time to end time",
+            HttpHeaderNames.CDAP_REQ_TIMESTAMP_HDR);
+      }
     }
     long endTime = System.currentTimeMillis() * 1000000;
     long startTime = endTime - (endTimeNanos - startTimeNanos);

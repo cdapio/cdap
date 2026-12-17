@@ -412,6 +412,8 @@ public class RouterProxySecurityTest {
       spoofHeaders.put(Constants.Security.Headers.TASK_ID, "forged-task");
       spoofHeaders.put(Constants.Security.Headers.WORKER_CLIENT_TOKEN, "forged-worker-token");
       spoofHeaders.put(HttpHeaderNames.AUTHORIZATION.toString(), "Bearer forged-bearer");
+      spoofHeaders.put(io.cdap.cdap.common.http.HttpHeaderNames.CDAP_REQ_TIMESTAMP_HDR,
+          "not-a-number");
       spoofHeaders.put(PROXY_HEADER, "spoofed-proxy-user");
       Assert.assertEquals(200, sendHttpGet(addr, "/v3/namespaces/default/bypass", spoofHeaders));
       Map<String, String> bypassSeen = LAST_APPFABRIC_HEADERS.get();
@@ -420,8 +422,21 @@ public class RouterProxySecurityTest {
         Assert.assertNull("Bypassed route must strip reserved header " + reserved,
             bypassSeen.get(reserved));
       }
+      Assert.assertNull("Bypassed route must strip internal request timestamp header",
+          bypassSeen.get(io.cdap.cdap.common.http.HttpHeaderNames.CDAP_REQ_TIMESTAMP_HDR));
       Assert.assertNull("Bypassed route must strip configured proxy header",
           bypassSeen.get(PROXY_HEADER));
+
+      // 1b. Authenticated route also strips inbound CDAP_REQ_TIMESTAMP_HDR (case-insensitively)
+      LAST_APPFABRIC_HEADERS.set(null);
+      Map<String, String> authHeaders = new HashMap<>();
+      authHeaders.put(PROXY_HEADER, "alice");
+      authHeaders.put("cdap_req_timestamp_hdr", "not-a-number");
+      Assert.assertEquals(200, sendHttpGet(addr, "/v3/namespaces/default/echo", authHeaders));
+      Map<String, String> authSeen = LAST_APPFABRIC_HEADERS.get();
+      Assert.assertNotNull(authSeen);
+      Assert.assertNull("Authenticated route must strip internal request timestamp header",
+          authSeen.get(io.cdap.cdap.common.http.HttpHeaderNames.CDAP_REQ_TIMESTAMP_HDR));
 
       // 2. User-namespace program service strips X-CDAP-Runtime-Token and Authorization
       LAST_USERSVC_HEADERS.set(null);
