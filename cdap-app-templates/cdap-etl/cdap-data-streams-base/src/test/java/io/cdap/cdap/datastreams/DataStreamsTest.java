@@ -436,10 +436,13 @@ public class DataStreamsTest extends HydratorTestBase {
       StructuredRecord.builder(userSchema).set("id", 4L).set("name", "Terry").build(),
       StructuredRecord.builder(userSchema).set("id", 5L).set("name", "Christopher").build());
 
+    // The aggregator and the joiner work per micro-batch, so the records of both sources have to be processed in
+    // the same batch. Align both sources to the batch interval so that they cannot race a batch boundary.
+    long batchIntervalMillis = TimeUnit.SECONDS.toMillis(5);
     DataStreamsConfig pipelineConfig = DataStreamsConfig.builder()
       .setBatchInterval("5s")
-      .addStage(new ETLStage("users1", MockSource.getPlugin(userSchema, users1)))
-      .addStage(new ETLStage("users2", MockSource.getPlugin(userSchema, users2)))
+      .addStage(new ETLStage("users1", MockSource.getPlugin(userSchema, users1, 0L, null, batchIntervalMillis)))
+      .addStage(new ETLStage("users2", MockSource.getPlugin(userSchema, users2, 0L, null, batchIntervalMillis)))
       .addStage(new ETLStage("sink1", MockSink.getPlugin("sink1")))
       .addStage(new ETLStage("sink2", MockSink.getPlugin("sink2")))
       .addStage(new ETLStage("aggregator", isReducibleAggregator
@@ -491,17 +494,7 @@ public class DataStreamsTest extends HydratorTestBase {
       StructuredRecord.builder(outputSchema).set("id", 2L).set("name", "Dwayne").set("isDupe", true).build(),
       StructuredRecord.builder(outputSchema).set("id", 3L).set("name", "Terry").set("isDupe", false).build());
 
-    Tasks.waitFor(
-      true,
-      () -> {
-        sink1.flush();
-        sink2.flush();
-        Set<StructuredRecord> actualAggs = new HashSet<>(MockSink.readOutput(sink1));
-        Set<StructuredRecord> actualJoined = new HashSet<>(MockSink.readOutput(sink2));
-        return expectedAggregates.equals(actualAggs) && expectedJoined.equals(actualJoined);
-      },
-      1,
-      TimeUnit.MINUTES);
+    waitForSinkOutputs(sink1, expectedAggregates, sink2, expectedJoined);
 
     sparkManager.stop();
     sparkManager.waitForStopped(30, TimeUnit.SECONDS);
@@ -538,22 +531,55 @@ public class DataStreamsTest extends HydratorTestBase {
       StructuredRecord.builder(outputSchema).set("id", 2L).set("name", "Dwayne").set("dupe", true).build(),
       StructuredRecord.builder(outputSchema).set("id", 3L).set("name", "Terry").set("dupe", false).build());
 
-    Tasks.waitFor(
-      true,
-      () -> {
-        sink1.flush();
-        sink2.flush();
-        Set<StructuredRecord> actualAggs = new HashSet<>(MockSink.readOutput(sink1));
-        Set<StructuredRecord> actualJoined = new HashSet<>(MockSink.readOutput(sink2));
-        return expectedAggregates2.equals(actualAggs) && expectedJoined2.equals(actualJoined);
-      },
-      1,
-      TimeUnit.MINUTES);
+    waitForSinkOutputs(sink1, expectedAggregates2, sink2, expectedJoined2);
 
     sparkManager.stop();
 
     MockSink.clear(sink1);
     MockSink.clear(sink2);
+  }
+
+  /**
+   * Waits until both sinks contain exactly the expected records. On timeout, fails with the records that the sinks
+   * actually contain, so that a failure shows what the pipeline produced.
+   */
+  private static void waitForSinkOutputs(DataSetManager<Table> sink1, Set<StructuredRecord> expected1,
+                                         DataSetManager<Table> sink2, Set<StructuredRecord> expected2)
+    throws Exception {
+    try {
+      Tasks.waitFor(
+        true,
+        () -> {
+          sink1.flush();
+          sink2.flush();
+          Set<StructuredRecord> actual1 = new HashSet<>(MockSink.readOutput(sink1));
+          Set<StructuredRecord> actual2 = new HashSet<>(MockSink.readOutput(sink2));
+          return expected1.equals(actual1) && expected2.equals(actual2);
+        },
+        1,
+        TimeUnit.MINUTES);
+    } catch (TimeoutException e) {
+      sink1.flush();
+      sink2.flush();
+      throw new AssertionError(String.format(
+        "Timed out waiting for the sink output. First sink: expected %s but was %s. "
+          + "Second sink: expected %s but was %s.",
+        describe(expected1), describe(MockSink.readOutput(sink1)),
+        describe(expected2), describe(MockSink.readOutput(sink2))), e);
+    }
+  }
+
+  private static String describe(Iterable<StructuredRecord> records) {
+    List<String> descriptions = new ArrayList<>();
+    for (StructuredRecord record : records) {
+      List<String> fields = new ArrayList<>();
+      for (Schema.Field field : record.getSchema().getFields()) {
+        fields.add(field.getName() + "=" + record.get(field.getName()));
+      }
+      descriptions.add(fields.toString());
+    }
+    Collections.sort(descriptions);
+    return descriptions.toString();
   }
 
   @Test
@@ -1894,8 +1920,12 @@ public class DataStreamsTest extends HydratorTestBase {
     File outputDir2 = new File(TMP_FOLDER.newFolder(), "StateStorePrepArgApp-out2");
     List<StructuredRecord> input = Collections.singletonList(
       StructuredRecord.builder(inputSchema).set("id", "rec-1").build());
+    // The mock event source emits no RDD after its first batch, so Spark creates no jobs for the later batches.
+    // A graceful stop waits for those batches until the termination timeout, which is as long as the wait for
+    // the program to stop. Stop immediately instead, as the other tests using this source do.
     DataStreamsConfig config = buildPreparedTransformConfig(
-      MockStreamingEventSource.getPlugin(inputSchema, input), configFile1, outputDir1, configFile2, outputDir2);
+      MockStreamingEventSource.getPlugin(inputSchema, input), configFile1, outputDir1, configFile2, outputDir2,
+      false);
     Map<String, String> runArgs = ImmutableMap.of(
       PrepareRunArgTransform.ARG_KEY, "spoofed-by-user",
       io.cdap.cdap.etl.common.Constants.CONSOLIDATE_STAGES, "true");
@@ -1993,6 +2023,13 @@ public class DataStreamsTest extends HydratorTestBase {
   private DataStreamsConfig buildPreparedTransformConfig(io.cdap.cdap.etl.proto.v2.ETLPlugin sourcePlugin,
                                                          File configFile1, File outputDir1,
                                                          File configFile2, File outputDir2) {
+    return buildPreparedTransformConfig(sourcePlugin, configFile1, outputDir1, configFile2, outputDir2, true);
+  }
+
+  private DataStreamsConfig buildPreparedTransformConfig(io.cdap.cdap.etl.proto.v2.ETLPlugin sourcePlugin,
+                                                         File configFile1, File outputDir1,
+                                                         File configFile2, File outputDir2,
+                                                         boolean stopGracefully) {
     DataStreamsConfig.Builder builder = DataStreamsConfig.builder()
       .addStage(new ETLStage("source", sourcePlugin))
       .addStage(new ETLStage("transform", PrepareRunArgTransform.getPlugin(configFile1.getAbsolutePath())))
@@ -2001,7 +2038,8 @@ public class DataStreamsTest extends HydratorTestBase {
       .addConnection("source", "transform")
       .addConnection("transform", "sink")
       .setCheckpointDir(checkpointDir)
-      .setBatchInterval("1s");
+      .setBatchInterval("1s")
+      .setStopGracefully(stopGracefully);
     if (configFile2 != null && outputDir2 != null) {
       // CombinerDag requires >=2 combinable sink branches from a common ancestor to consolidate
       // transforms and sinks into StreamingMultiSinkFunction / MultiSinkFunction.
