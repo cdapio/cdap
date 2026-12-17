@@ -583,12 +583,13 @@ public class AppLifecycleHttpHandler extends AbstractAppLifecycleHttpHandler {
     validateApplicationId(namespaceId, appName);
     Set<ArtifactScope> allowedArtifactScopes = getArtifactScopes(artifactScopes);
     // Always upgrade the latest version
+    ApplicationReference appRef = new ApplicationReference(namespaceId, appName);
     ApplicationId appId;
     try {
       appId = applicationLifecycleService.upgradeLatestApplication(
-          new ApplicationReference(namespaceId, appName), allowedArtifactScopes, allowSnapshot);
+          appRef, allowedArtifactScopes, allowSnapshot);
     } catch (RemoteExecutionException e) {
-      throw (Exception) toStatusCodeProviderException(e);
+      throw (Exception) toStatusCodeProviderException(appRef, e);
     }
     ApplicationUpdateDetail updateDetail = new ApplicationUpdateDetail(appId);
     responder.sendJson(HttpResponseStatus.OK, GSON.toJson(updateDetail));
@@ -643,16 +644,16 @@ public class AppLifecycleHttpHandler extends AbstractAppLifecycleHttpHandler {
             String errorMessage = String.format("Application %s does not support upgrade.", appId);
             updateDetail = new ApplicationUpdateDetail(appId,
                 new NotImplementedException(errorMessage));
-          } catch (InvalidArtifactException | NotFoundException e) {
+          } catch (BadRequestException | NotFoundException e) {
             updateDetail = new ApplicationUpdateDetail(appId, e);
           } catch (RemoteExecutionException e) {
-            HttpErrorStatusProvider statusException = toStatusCodeProviderException(e);
+            HttpErrorStatusProvider statusException = toStatusCodeProviderException(appId, e);
             updateDetail = new ApplicationUpdateDetail(appId, statusException);
           } catch (Exception e) {
             updateDetail = new ApplicationUpdateDetail(appId,
                 new ServiceException("Upgrade failed due to internal error.", e,
                     HttpResponseStatus.INTERNAL_SERVER_ERROR));
-            LOG.error("Application upgrade failed with exception", e);
+            LOG.error("Application {} upgrade failed with exception", appId, e);
           }
           GSON.toJson(updateDetail, ApplicationUpdateDetail.class, jsonWriter);
           jsonWriter.flush();
@@ -666,19 +667,21 @@ public class AppLifecycleHttpHandler extends AbstractAppLifecycleHttpHandler {
     }
   }
 
-private HttpErrorStatusProvider toStatusCodeProviderException(RemoteExecutionException e) {
-  RemoteTaskException cause = e.getCause();
-  String exceptionClass = cause != null ? cause.getRemoteExceptionClassName() : null;
-  String message = cause != null ? cause.getMessage() : e.getMessage();
+  private HttpErrorStatusProvider toStatusCodeProviderException(
+      EntityId appId, RemoteExecutionException e) {
+    RemoteTaskException cause = e.getCause();
+    String exceptionClass = cause != null ? cause.getRemoteExceptionClassName() : null;
+    String message = cause != null ? cause.getMessage() : e.getMessage();
 
-  var mapper = REMOTE_EXCEPTION_MAPPERS.get(exceptionClass);
-  if (mapper != null) {
-    return mapper.apply(message, e);
+    var mapper = REMOTE_EXCEPTION_MAPPERS.get(exceptionClass);
+    if (mapper != null) {
+      return mapper.apply(message, e);
+    }
+
+    LOG.error("Application {} upgrade failed with exception", appId, e);
+    return new ServiceException(
+        "Upgrade failed due to internal error.", e, HttpResponseStatus.INTERNAL_SERVER_ERROR);
   }
-
-  return new ServiceException(
-      "Upgrade failed due to internal error.", e, HttpResponseStatus.INTERNAL_SERVER_ERROR);
-}
 
   /**
    * Gets {@link ApplicationDetail} for a set of applications. It expects a post body as a array of

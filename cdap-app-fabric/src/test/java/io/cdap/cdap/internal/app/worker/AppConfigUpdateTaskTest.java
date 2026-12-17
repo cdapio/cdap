@@ -28,9 +28,11 @@ import io.cdap.cdap.api.app.ApplicationUpdateResult;
 import io.cdap.cdap.api.artifact.ApplicationClass;
 import io.cdap.cdap.api.artifact.ArtifactScope;
 import io.cdap.cdap.api.data.schema.Schema;
+import io.cdap.cdap.api.plugin.InvalidPluginConfigException;
 import io.cdap.cdap.api.plugin.Requirements;
 import io.cdap.cdap.api.service.worker.RunnableTaskContext;
 import io.cdap.cdap.api.service.worker.RunnableTaskRequest;
+import io.cdap.cdap.common.BadRequestException;
 import io.cdap.cdap.common.InvalidArtifactException;
 import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
@@ -148,6 +150,36 @@ public class AppConfigUpdateTaskTest {
 
     @Override
     public void configure() {
+    }
+  }
+
+  /**
+   * Test Application that rejects its configuration based on the raw config string.
+   */
+  public static class InvalidConfigUpdateApp extends AbstractApplication {
+    @Override
+    public void configure() {
+    }
+
+    @Override
+    public boolean isUpdateSupported() {
+      return true;
+    }
+
+    @Override
+    public ApplicationUpdateResult<?> updateConfig(ApplicationUpdateContext updateContext) {
+      String mode = updateContext.getConfigAsString();
+      if ("null-iae".equals(mode)) {
+        throw new IllegalArgumentException();
+      }
+      if ("plugin-config".equals(mode)) {
+        throw new InvalidPluginConfigException("Missing required plugin property 'table'", null);
+      }
+      if ("runtime".equals(mode)) {
+        throw new RuntimeException("unexpected update failure");
+      }
+      updateContext.getConfig(Config.class);
+      throw new IllegalArgumentException("Bad config: " + mode);
     }
   }
 
@@ -552,6 +584,49 @@ public class AppConfigUpdateTaskTest {
       } catch (IllegalArgumentException e) {
         Assert.assertTrue(e.getMessage().contains("Invalid AppConfigUpdateRequest:"));
       }
+    }
+  }
+
+  @Test
+  public void testValidationExceptionsWrappedAsBadRequest() throws Exception {
+    ApplicationId appId = NamespaceId.DEFAULT.app("testApp");
+    ArtifactId artifactId = NamespaceId.DEFAULT.artifact("testArtifact", "1.0.0");
+    ApplicationClass appClass =
+        new ApplicationClass(InvalidConfigUpdateApp.class.getName(), "", null);
+
+    assertUpdateBadRequest(appId, artifactId, appClass, "{}", "Bad config: {}");
+    assertUpdateBadRequest(appId, artifactId, appClass, "null-iae",
+        "Invalid application configuration.");
+    assertUpdateBadRequest(appId, artifactId, appClass, "plugin-config",
+        "Missing required plugin property 'table'");
+    assertUpdateBadRequest(appId, artifactId, appClass, "{bad-json",
+        "Invalid JSON application configuration was provided. Please check the syntax.");
+
+    AppConfigUpdateRequest runtimeRequest = new AppConfigUpdateRequest(
+        appId, artifactId, appClass, createAppSpec(artifactId, "runtime"),
+        Collections.singletonList(ApplicationConfigUpdateAction.UPGRADE_ARTIFACT),
+        ImmutableSet.of(ArtifactScope.USER), false);
+    try {
+      InMemoryAppConfigUpdater.updateAppConfig(
+          runtimeRequest, InvalidConfigUpdateApp.class.getClassLoader(), artifactRepo);
+      Assert.fail("Expected RuntimeException");
+    } catch (RuntimeException e) {
+      Assert.assertEquals("unexpected update failure", e.getMessage());
+    }
+  }
+
+  private void assertUpdateBadRequest(ApplicationId appId, ArtifactId artifactId,
+      ApplicationClass appClass, String config, String expectedMessage) throws Exception {
+    AppConfigUpdateRequest request = new AppConfigUpdateRequest(
+        appId, artifactId, appClass, createAppSpec(artifactId, config),
+        Collections.singletonList(ApplicationConfigUpdateAction.UPGRADE_ARTIFACT),
+        ImmutableSet.of(ArtifactScope.USER), false);
+    try {
+      InMemoryAppConfigUpdater.updateAppConfig(
+          request, InvalidConfigUpdateApp.class.getClassLoader(), artifactRepo);
+      Assert.fail("Expected BadRequestException for config: " + config);
+    } catch (BadRequestException e) {
+      Assert.assertEquals(expectedMessage, e.getMessage());
     }
   }
 
