@@ -88,7 +88,7 @@ final class TrustTierAccessPolicy {
       return true;
     }
     if (NamespaceId.SYSTEM.getNamespace().equals(targetNs)) {
-      if (isSystemDataprepDirectivesConfig(entity)) {
+      if (isSystemDataprepDirectivesConfig(entity) || isSystemOAuthRefreshTokenKey(entity)) {
         return permissions.equals(Collections.singleton(StandardPermission.GET));
       }
       return READ_ONLY_PERMISSIONS.containsAll(permissions)
@@ -418,6 +418,27 @@ final class TrustTierAccessPolicy {
         && DATAPREP_APP_NAME.equals(systemAppEntity.getAppName())
         && DATAPREP_CONFIG_ENTITY_TYPE.equals(systemAppEntity.getType())
         && DATAPREP_DIRECTIVES_ENTITY_NAME.equals(systemAppEntity.getName());
+  }
+
+  /**
+   * Returns {@code true} when {@code entity} is a {@code SECUREKEY} whose name matches the OAuth
+   * refresh-token key layout ({@code oauthrefreshtoken-<provider>-<credential>}).
+   *
+   * <p>Used strictly in {@link #isWorkerDelegatedEntityAllowed} so OAuth macro reads checked
+   * against {@code NamespaceId.SYSTEM} are still evaluated by external RBAC for the underlying
+   * user; direct worker reads against {@code SecureStoreHandler} remain blocked independently.
+   */
+  private boolean isSystemOAuthRefreshTokenKey(EntityId entity) {
+    if (entity.getEntityType() != EntityType.SECUREKEY) {
+      return false;
+    }
+    String name = entity.getEntityName();
+    if (name == null || !name.startsWith(OAUTH_REFRESH_TOKEN_KEY_PREFIX)) {
+      return false;
+    }
+    String suffix = name.substring(OAUTH_REFRESH_TOKEN_KEY_PREFIX.length());
+    int dash = suffix.indexOf('-');
+    return dash > 0 && dash < suffix.length() - 1;
   }
 
   /**
