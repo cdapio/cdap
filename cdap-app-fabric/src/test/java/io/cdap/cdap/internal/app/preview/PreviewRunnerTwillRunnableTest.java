@@ -36,6 +36,8 @@ import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.NoOpInternalAuthenticator;
 import io.cdap.cdap.common.internal.remote.RemoteClient;
 import io.cdap.cdap.common.internal.remote.RemoteClientFactory;
+import io.cdap.cdap.common.logging.ComponentLoggingContext;
+import io.cdap.cdap.common.logging.ServiceLoggingContext;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.namespace.NamespaceAdmin;
 import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
@@ -116,6 +118,27 @@ public class PreviewRunnerTwillRunnableTest {
       .getInstance(PreviewRunnerManager.class);
     Injector previewInjector = defaultPreviewRunnerManager.createPreviewInjector();
     previewInjector.getInstance(PreviewRunner.class);
+  }
+
+  @Test
+  public void testIsAllowedServiceLoggingContext() {
+    Assert.assertTrue(PreviewRunnerTwillRunnable.isAllowedServiceLoggingContext(
+        new ServiceLoggingContext(NamespaceId.SYSTEM.getNamespace(),
+            Constants.Logging.COMPONENT_NAME, PreviewRunnerTwillApplication.NAME)));
+    Assert.assertTrue(PreviewRunnerTwillRunnable.isAllowedServiceLoggingContext(
+        new ServiceLoggingContext(NamespaceId.SYSTEM.getNamespace(),
+            Constants.Logging.COMPONENT_NAME, Constants.Service.PREVIEW_HTTP)));
+    Assert.assertFalse(PreviewRunnerTwillRunnable.isAllowedServiceLoggingContext(
+        new ServiceLoggingContext("userns",
+            Constants.Logging.COMPONENT_NAME, PreviewRunnerTwillApplication.NAME)));
+    Assert.assertFalse(PreviewRunnerTwillRunnable.isAllowedServiceLoggingContext(
+        new ServiceLoggingContext(NamespaceId.SYSTEM.getNamespace(),
+            Constants.Logging.COMPONENT_NAME, Constants.Service.APP_FABRIC_HTTP)));
+    Assert.assertFalse(PreviewRunnerTwillRunnable.isAllowedServiceLoggingContext(
+        new ComponentLoggingContext(NamespaceId.SYSTEM.getNamespace(),
+            Constants.Logging.COMPONENT_NAME) {
+        }));
+    Assert.assertFalse(PreviewRunnerTwillRunnable.isAllowedServiceLoggingContext(null));
   }
 
   /**
