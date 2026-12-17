@@ -24,6 +24,8 @@ import io.cdap.cdap.common.conf.CConfiguration;
 import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceFactory;
 import io.cdap.cdap.common.internal.remote.InternalAuthenticator;
+import io.cdap.cdap.common.logging.ComponentLoggingContext;
+import io.cdap.cdap.common.logging.ServiceLoggingContext;
 import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
 import io.cdap.cdap.common.service.RetryStrategies;
 import io.cdap.cdap.features.Feature;
@@ -85,6 +87,24 @@ public class TaskWorkerTwillRunnableTest {
     } finally {
       MasterEnvironments.setMasterEnvironment(null);
     }
+  }
+
+  @Test
+  public void testIsAllowedServiceLoggingContext() {
+    Assert.assertTrue(TaskWorkerTwillRunnable.isAllowedServiceLoggingContext(
+        new ServiceLoggingContext(NamespaceId.SYSTEM.getNamespace(),
+            Constants.Logging.COMPONENT_NAME, TaskWorkerTwillApplication.NAME)));
+    Assert.assertFalse(TaskWorkerTwillRunnable.isAllowedServiceLoggingContext(
+        new ServiceLoggingContext("userns",
+            Constants.Logging.COMPONENT_NAME, TaskWorkerTwillApplication.NAME)));
+    Assert.assertFalse(TaskWorkerTwillRunnable.isAllowedServiceLoggingContext(
+        new ServiceLoggingContext(NamespaceId.SYSTEM.getNamespace(),
+            Constants.Logging.COMPONENT_NAME, Constants.Service.APP_FABRIC_HTTP)));
+    Assert.assertFalse(TaskWorkerTwillRunnable.isAllowedServiceLoggingContext(
+        new ComponentLoggingContext(NamespaceId.SYSTEM.getNamespace(),
+            Constants.Logging.COMPONENT_NAME) {
+        }));
+    Assert.assertFalse(TaskWorkerTwillRunnable.isAllowedServiceLoggingContext(null));
   }
 }
 
