@@ -22,16 +22,20 @@ import io.cdap.cdap.common.conf.Constants;
 import io.cdap.cdap.common.encryption.TestAesGcmCipherCryptor;
 import io.cdap.cdap.internal.app.runtime.distributed.MockMasterEnvironment;
 import io.cdap.cdap.master.environment.MasterEnvironments;
+import io.cdap.cdap.master.spi.twill.ExtendedTwillContext;
 import io.cdap.cdap.security.auth.UserIdentity;
 import io.cdap.cdap.security.tools.AuthenticationTool;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import org.apache.twill.api.RunId;
+import org.apache.twill.api.TwillContext;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.mockito.Mockito;
 
 /**
  * Tests for the Artifact Localizer Twill runnable.
@@ -122,6 +126,25 @@ public class ArtifactLocalizerTwillRunnableTest {
     } catch (IllegalStateException expected) {
       Assert.assertTrue(expected.getMessage().contains(Constants.Security.INTERNAL_AUTH_ENABLED));
     }
+  }
+
+  @Test
+  public void testResolvePodIdIncludesK8sUidWhenAvailable() {
+    ExtendedTwillContext extendedContext = Mockito.mock(ExtendedTwillContext.class);
+    Mockito.when(extendedContext.getUID()).thenReturn("pod-uid-123");
+    RunId runId = Mockito.mock(RunId.class);
+    Mockito.when(runId.getId()).thenReturn("run-abc");
+    Mockito.when(extendedContext.getRunId()).thenReturn(runId);
+    Mockito.when(extendedContext.getInstanceId()).thenReturn(0);
+
+    Assert.assertEquals("cdap-preview-runner-0/pod-uid-123",
+        ArtifactLocalizerTwillRunnable.resolvePodId("cdap-preview-runner-0", extendedContext));
+    Assert.assertEquals("run-abc-0/pod-uid-123",
+        ArtifactLocalizerTwillRunnable.resolvePodId(null, extendedContext));
+
+    TwillContext plainContext = Mockito.mock(TwillContext.class);
+    Assert.assertEquals("cdap-preview-runner-0",
+        ArtifactLocalizerTwillRunnable.resolvePodId("cdap-preview-runner-0", plainContext));
   }
 
   /**

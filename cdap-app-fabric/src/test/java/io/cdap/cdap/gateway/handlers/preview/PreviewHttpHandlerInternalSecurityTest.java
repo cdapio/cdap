@@ -229,6 +229,76 @@ public class PreviewHttpHandlerInternalSecurityTest {
     verify(unicodeResp).sendStatus(HttpResponseStatus.OK);
   }
 
+  @Test
+  public void testRecreatedStatefulSetPodWithNewUidReclaimsSlotImmediately() throws Exception {
+    PreviewManager previewManager = mock(PreviewManager.class);
+    ProgramId previewProgram1 = new NamespaceId("ns1").app("preview-1").workflow("wf");
+    ProgramId previewProgram2 = new NamespaceId("ns1").app("preview-2").workflow("wf");
+    PreviewRequest previewRequest1 = new PreviewRequest(previewProgram1, null, null);
+    PreviewRequest previewRequest2 = new PreviewRequest(previewProgram2, null, null);
+    when(previewManager.poll(any()))
+        .thenReturn(Optional.of(previewRequest1))
+        .thenReturn(Optional.of(previewRequest2));
+
+    Map<ApplicationId, PreviewStatus> storeStatuses = new ConcurrentHashMap<>();
+    storeStatuses.put(previewProgram1.getParent(),
+        new PreviewStatus(PreviewStatus.Status.RUNNING, 0L, null, 0L, null));
+    PreviewStore previewStore = mock(PreviewStore.class);
+    when(previewStore.getPreviewStatus(any())).thenAnswer(
+        invocation -> storeStatuses.get(invocation.getArguments()[0]));
+
+    AtomicReference<VerifiedCaller> activeCaller = new AtomicReference<>();
+    InternalCallAuthorizer authorizer = allowedTiers -> activeCaller.get();
+
+    AtomicLong nowMillis = new AtomicLong(1_000_000L);
+    CConfiguration cConf = CConfiguration.create();
+    cConf.setInt(Constants.Preview.MAX_ACTIVE_PREVIEWS_PER_POD, 1);
+    cConf.setLong(Constants.Preview.RUNNER_LEASE_TIMEOUT_SECONDS, 900L);
+    PreviewHttpHandlerInternal handler = new PreviewHttpHandlerInternal(
+        previewManager, previewStore, authorizer, cConf, mutableClock(nowMillis));
+
+    // Pod incarnation 1 (StatefulSet ordinal 0, K8s UID uid-1) claims its 1 active slot
+    activeCaller.set(new VerifiedCaller.Builder(CallerTrustTier.PREVIEW_RUNNER, "preview-runner")
+        .setPodId("cdap-preview-runner-0/uid-1").build());
+    HttpResponder firstResponder = mock(HttpResponder.class);
+    handler.poll(pollerRequest(0, "uid-1"), firstResponder);
+    verify(firstResponder).sendString(Matchers.eq(HttpResponseStatus.OK),
+        Matchers.contains("preview-1"));
+
+    // Same pod incarnation polling again while preview-1 is RUNNING -> 429
+    HttpResponder sameIncarnationResponder = mock(HttpResponder.class);
+    handler.poll(pollerRequest(0, "uid-1"), sameIncarnationResponder);
+    verify(sameIncarnationResponder).sendString(
+        Matchers.eq(HttpResponseStatus.TOO_MANY_REQUESTS), Matchers.anyString());
+
+    // Compromised pod incarnation 1 spoofing, omitting, or emptying instanceUid in JSON -> 403
+    for (String badUid : new String[]{"uid-2", null, ""}) {
+      try {
+        handler.poll(pollerRequest(0, badUid), mock(HttpResponder.class));
+        Assert.fail("Expected UnauthorizedException for invalid instanceUid: " + badUid);
+      } catch (UnauthorizedException expected) {
+        // expected
+      }
+    }
+
+    // Compromised pod incarnation 1 spoofing a different StatefulSet ordinal -> 403
+    try {
+      handler.poll(pollerRequest(1, "uid-1"), mock(HttpResponder.class));
+      Assert.fail("Expected UnauthorizedException for mismatched pod ordinal");
+    } catch (UnauthorizedException expected) {
+      // expected
+    }
+
+    // Pod is recreated by K8s after crash/OOM with same pod name but new verified UID uid-2:
+    // immediately receives preview-2 without waiting for the 900s lease timeout.
+    activeCaller.set(new VerifiedCaller.Builder(CallerTrustTier.PREVIEW_RUNNER, "preview-runner")
+        .setPodId("cdap-preview-runner-0/uid-2").build());
+    HttpResponder recreatedPodResponder = mock(HttpResponder.class);
+    handler.poll(pollerRequest(0, "uid-2"), recreatedPodResponder);
+    verify(recreatedPodResponder).sendString(Matchers.eq(HttpResponseStatus.OK),
+        Matchers.contains("preview-2"));
+  }
+
   @Test(expected = IllegalArgumentException.class)
   public void testNonPositiveMaxActivePerPodRejected() {
     CConfiguration cConf = CConfiguration.create();

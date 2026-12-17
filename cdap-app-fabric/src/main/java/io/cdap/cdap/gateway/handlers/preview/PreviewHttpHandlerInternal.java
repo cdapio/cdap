@@ -177,7 +177,8 @@ public class PreviewHttpHandlerInternal extends AbstractHttpHandler {
   /**
    * Validates and parses {@code pollerInfoBytes} before leasing a preview and verifies that the
    * declared runner {@code instanceId} matches the trailing StatefulSet ordinal of {@code podId}
-   * when present.
+   * when present, and that {@code instanceUid} matches the verified pod UID suffix when present
+   * ({@code <podName>/<podUid>}).
    */
   private PreviewRequestPollerInfo parseAndBindPollerInfo(String podId, byte[] pollerInfoBytes)
       throws BadRequestException, UnauthorizedException {
@@ -188,11 +189,21 @@ public class PreviewHttpHandlerInternal extends AbstractHttpHandler {
     if (parsed.getInstanceId() < 0) {
       throw new BadRequestException("Preview poller instanceId must be non-negative");
     }
-    Integer podOrdinal = extractPodOrdinal(podId);
+    int slashIdx = podId.indexOf('/');
+    String podName = slashIdx > 0 ? podId.substring(0, slashIdx) : podId;
+    String verifiedPodUid = (slashIdx > 0 && slashIdx < podId.length() - 1)
+        ? podId.substring(slashIdx + 1)
+        : null;
+    Integer podOrdinal = extractPodOrdinal(podName);
     if (podOrdinal != null && parsed.getInstanceId() != podOrdinal) {
       throw new UnauthorizedException(String.format(
           "Preview runner poller instanceId %d does not match verified pod '%s'",
           parsed.getInstanceId(), podId));
+    }
+    if (verifiedPodUid != null && !verifiedPodUid.equals(parsed.getInstanceUid())) {
+      throw new UnauthorizedException(String.format(
+          "Preview runner poller instanceUid '%s' does not match verified pod '%s'",
+          parsed.getInstanceUid(), podId));
     }
     return parsed;
   }
