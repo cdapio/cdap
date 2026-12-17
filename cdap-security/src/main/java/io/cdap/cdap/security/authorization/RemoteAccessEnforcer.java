@@ -606,9 +606,9 @@ public class RemoteAccessEnforcer extends AbstractAccessEnforcer {
    *       {@code boundNamespace}, {@code allowedSecureKey}, {@code allowedOAuthCredential},
    *       {@code delegatedViaWorker}, {@code readOnlyDelegation}) without hashing ephemeral
    *       timestamped token bytes.</li>
-   *   <li>{@code EXTERNAL_USER} callers are keyed by their verified scope plus the non-reversible
-   *       SHA-256 digest of the decrypted bearer secret so randomized AEAD ciphertexts achieve
-   *       cache hits while distinct bearer tokens stay isolated.</li>
+   *   <li>{@code EXTERNAL_USER} callers are keyed by their verified scope only. The cache keys
+   *       already include the {@link Principal}, and the bearer secret can differ on every request
+   *       from the same user, which would otherwise prevent any cache hits.</li>
    * </ul>
    */
   @Nullable
@@ -630,18 +630,13 @@ public class RemoteAccessEnforcer extends AbstractAccessEnforcer {
         return CallerScopeKey.forVerifiedCaller(activeCaller, credType, null);
       }
       if (tier == CallerTrustTier.EXTERNAL_USER) {
-        String digest = activeCaller.getCredentialDigest().orElse(null);
-        if (digest == null) {
-          if (credType == Credential.CredentialType.EXTERNAL_ENCRYPTED) {
-            digest = unwrapExternalEncryptedDigest(principal.getName(), principalCred);
-            if (digest == null) {
-              return null;
-            }
-          } else {
-            digest = computeRawCredentialDigest(principalCred);
-          }
+        // Bypass cache if an encrypted credential without a verified digest cannot be unwrapped.
+        if (!activeCaller.getCredentialDigest().isPresent()
+            && credType == Credential.CredentialType.EXTERNAL_ENCRYPTED
+            && unwrapExternalEncryptedDigest(principal.getName(), principalCred) == null) {
+          return null;
         }
-        return CallerScopeKey.forVerifiedCaller(activeCaller, credType, digest);
+        return CallerScopeKey.forVerifiedCaller(activeCaller, credType, null);
       }
       // TASK_WORKER, PREVIEW_RUNNER, and ANONYMOUS are never authorized; bypass cache.
       return null;
