@@ -62,6 +62,7 @@ import io.cdap.cdap.test.TestConfiguration;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.ClassRule;
+import org.junit.Ignore;
 import org.junit.Test;
 
 import java.time.LocalDate;
@@ -280,6 +281,7 @@ public class PreviewDataPipelineTest extends HydratorTestBase {
   }
 
   @Test
+  @Ignore("Flaky (CDAP-21120): stopping a Spark preview during startup makes Spark exit the test JVM")
   public void testPreviewStop() throws Exception {
     testDataPipelinePreviewStop(Engine.MAPREDUCE, null);
     testDataPipelinePreviewStop(Engine.SPARK, null);
