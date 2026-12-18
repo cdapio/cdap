@@ -51,7 +51,13 @@ import org.slf4j.LoggerFactory;
 /**
  * Extracts the {@link RuntimeScopes} (connections, OAuth credentials, secrets, and dynamic-secret
  * flag) reachable by a program run from its deployed {@link ApplicationSpecification}, resolved
- * user arguments, trigger-mapped arguments, and referenced connections.
+ * user arguments, trigger-mapped arguments, and referenced connections. When the application can
+ * set runtime arguments dynamically (an {@code action}, {@code condition}, or
+ * {@code sparkprogram} plugin, a non-JDBC user-scoped plugin, or a user-scoped application
+ * artifact) and any scanned text contains a {@code ${...}} lookup, connection
+ * ({@link RuntimeScopes#WILDCARD}) and OAuth ({@link RuntimeScopes#OAUTH_WILDCARD}) wildcards are
+ * also added because a runtime-set argument may expand to a {@code conn(...)} or
+ * {@code oauth(...)} macro.
  */
 public final class RuntimeScopesExtractor {
 
@@ -213,6 +219,7 @@ public final class RuntimeScopesExtractor {
     private final Map<String, String> userArgs;
     private final Map<String, String> triggerArgs;
     private final ConnectionReader connectionReader;
+    private final boolean canSetRuntimeArgs;
     private final List<String> remainingScopedKeys;
 
     private final Set<String> connections = new LinkedHashSet<>();
@@ -232,6 +239,7 @@ public final class RuntimeScopesExtractor {
       this.userArgs = userArgs;
       this.triggerArgs = triggerArgs;
       this.connectionReader = connectionReader;
+      this.canSetRuntimeArgs = canSetRuntimeArgs;
       this.remainingScopedKeys = collectRemainingScopedKeys(programId, userArgs, triggerArgs);
 
       MacroParser.EvaluationBudget budget = new MacroParser.EvaluationBudget(
@@ -532,6 +540,9 @@ public final class RuntimeScopesExtractor {
 
       @Override
       public String lookup(String property) {
+        if (canSetRuntimeArgs) {
+          widenUnknownConnection();
+        }
         if (treatAllLookupsUnknown || property == null) {
           return LOOKUP_MARKER_STR;
         }
