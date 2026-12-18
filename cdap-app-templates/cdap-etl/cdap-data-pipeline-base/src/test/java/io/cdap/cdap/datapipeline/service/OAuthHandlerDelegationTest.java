@@ -45,8 +45,8 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 /**
- * Unit tests verifying {@link OAuthHandler} authorization scoping for worker-delegated OAuth
- * credential reads versus direct REST reads and mutations.
+ * Unit tests verifying {@link OAuthHandler} enforces {@code system}-namespace authorization for
+ * both worker-delegated OAuth credential reads and direct REST calls.
  */
 public class OAuthHandlerDelegationTest {
 
@@ -111,7 +111,7 @@ public class OAuthHandlerDelegationTest {
   }
 
   @Test
-  public void testDelegatedGetCredentialEnforcesIncomingNamespaceSecureKey() {
+  public void testDelegatedGetCredentialEnforcesSystemNamespaceSecureKey() {
     Mockito.when(context.getDelegatedNamespace()).thenReturn(Optional.of("ns1"));
     HttpServiceResponder responder = Mockito.mock(HttpServiceResponder.class);
 
@@ -119,10 +119,10 @@ public class OAuthHandlerDelegationTest {
         "GitHub", "Cred1");
 
     Mockito.verify(enforcer).enforce(
-        new NamespaceId("ns1").secureKey("oauthrefreshtoken-github-cred1"),
+        NamespaceId.SYSTEM.secureKey("oauthrefreshtoken-github-cred1"),
         StandardPermission.GET);
     Mockito.verify(enforcer, Mockito.never()).enforce(
-        NamespaceId.SYSTEM.secureKey("oauthrefreshtoken-github-cred1"),
+        new NamespaceId("ns1").secureKey("oauthrefreshtoken-github-cred1"),
         StandardPermission.GET);
 
     ArgumentCaptor<String> bodyCaptor = ArgumentCaptor.forClass(String.class);
@@ -131,14 +131,14 @@ public class OAuthHandlerDelegationTest {
   }
 
   @Test
-  public void testDelegatedGetCredentialDeniedOnIncomingNamespaceReturns403() {
+  public void testDelegatedGetCredentialDeniedOnSystemNamespaceReturns403() {
     Mockito.when(context.getDelegatedNamespace()).thenReturn(Optional.of("ns1"));
     Mockito.doThrow(new UnauthorizedException(
         new Principal("alice", Principal.PrincipalType.USER),
         StandardPermission.GET,
-        new NamespaceId("ns1").secureKey("oauthrefreshtoken-github-cred1")))
+        NamespaceId.SYSTEM.secureKey("oauthrefreshtoken-github-cred1")))
         .when(enforcer)
-        .enforce(new NamespaceId("ns1").secureKey("oauthrefreshtoken-github-cred1"),
+        .enforce(NamespaceId.SYSTEM.secureKey("oauthrefreshtoken-github-cred1"),
             StandardPermission.GET);
     HttpServiceResponder responder = Mockito.mock(HttpServiceResponder.class);
 
