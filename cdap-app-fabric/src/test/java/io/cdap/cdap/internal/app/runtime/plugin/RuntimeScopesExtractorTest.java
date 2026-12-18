@@ -715,7 +715,8 @@ public class RuntimeScopesExtractorTest {
         actionConnScopes.getOauth());
     Assert.assertTrue(actionConnScopes.hasExternalDynamicSecret());
 
-    // 2. c=dev at launch + action plugin + ${oauth(p,${c})} & ${oauthAccessToken(p2,${c})}
+    // 2. c=dev at launch + action plugin + ${oauth(p,${c})} & ${oauthAccessToken(p2,${c})}:
+    //    exact/partial OAuth entries are preserved and ${c} widens connections "*" and OAuth "*/*"
     Plugin oauthSource = makePlugin("batchsource", "OAuthSrc", Collections.emptyMap(),
         ImmutableMap.of("o1", "${oauth(p,${c})}", "o2", "${oauthAccessToken(p2,${c})}"));
     RuntimeScopes actionOauthScopes = RuntimeScopesExtractor.extract(
@@ -723,12 +724,14 @@ public class RuntimeScopesExtractorTest {
             ImmutableMap.of("src", oauthSource, "act", actionPlugin)),
         WORKFLOW_ID, Collections.singletonMap("c", "dev"),
         TriggerMappedArguments.Result.empty(), NOOP_READER);
-    Assert.assertEquals(ImmutableSet.of("p/dev", "p/*", "p2/dev", "p2/*"),
+    Assert.assertEquals(
+        ImmutableSet.of("p/dev", "p/*", "p2/dev", "p2/*", RuntimeScopes.OAUTH_WILDCARD),
         actionOauthScopes.getOauth());
-    Assert.assertTrue(actionOauthScopes.getConnections().isEmpty());
+    Assert.assertEquals(Collections.singleton(RuntimeScopes.WILDCARD),
+        actionOauthScopes.getConnections());
 
-    // 3. action plugin + ${conn(fixed)} -> connections strictly {fixed}, no "*"; nested secret
-    //    lookup inside connection properties records both resolved value and wildcard pattern.
+    // 3. action plugin + ${conn(fixed)} with ${k} inside connection properties: keeps "fixed" and
+    //    records both secret forms while widening connections "*" and OAuth "*/*" via ${k}.
     Plugin fixedConnSource = makePlugin("batchsource", "FixedSrc", Collections.emptyMap(),
         Collections.singletonMap("conn", "${conn(fixed)}"));
     RuntimeScopesExtractor.ConnectionReader fixedReader = name -> "fixed".equals(name)
@@ -738,8 +741,10 @@ public class RuntimeScopesExtractorTest {
         makeSpec(SYSTEM_ARTIFACT, null,
             ImmutableMap.of("src", fixedConnSource, "act", actionPlugin)),
         WORKFLOW_ID, connLaunchArgs, TriggerMappedArguments.Result.empty(), fixedReader);
-    Assert.assertEquals(Collections.singleton("fixed"), fixedConnScopes.getConnections());
-    Assert.assertTrue(fixedConnScopes.getOauth().isEmpty());
+    Assert.assertEquals(ImmutableSet.of("fixed", RuntimeScopes.WILDCARD),
+        fixedConnScopes.getConnections());
+    Assert.assertEquals(Collections.singleton(RuntimeScopes.OAUTH_WILDCARD),
+        fixedConnScopes.getOauth());
     Assert.assertEquals(ImmutableSet.of("c-dev_conn", "c-*"), fixedConnScopes.getSecrets());
     Assert.assertTrue(fixedConnScopes.hasExternalDynamicSecret());
 
@@ -805,6 +810,173 @@ public class RuntimeScopesExtractorTest {
         userAppScopes.getConnections());
     Assert.assertEquals(Collections.singleton(RuntimeScopes.OAUTH_WILDCARD),
         userAppScopes.getOauth());
+  }
+
+  @Test
+  public void testArgumentSettingStagesWidenConnectionAndOauthOnAnyLookup() {
+    Plugin lookupSource = makePlugin("batchsource", "Src", Collections.emptyMap(),
+        Collections.singletonMap("prop", "${x}"));
+    Plugin actionPlugin = makePlugin("action", "ArgSetter", Collections.emptyMap(),
+        Collections.emptyMap());
+
+    // 1. Action stage + plain ${x} lookup with no launch value -> widens connections & OAuth
+    RuntimeScopes actionLookup = RuntimeScopesExtractor.extract(
+        makeSpec(SYSTEM_ARTIFACT, null,
+            ImmutableMap.of("src", lookupSource, "act", actionPlugin)),
+        WORKFLOW_ID, Collections.emptyMap(), TriggerMappedArguments.Result.empty(), NOOP_READER);
+    assertWildcardConnectionAndOauth(actionLookup);
+
+    // 2. condition, sparkprogram, USER-scoped plugin, and USER-scoped application artifact
+    for (String argSettingType : ImmutableSet.of("condition", "sparkprogram")) {
+      Plugin stage = makePlugin(argSettingType, "Stage", Collections.emptyMap(),
+          Collections.emptyMap());
+      RuntimeScopes stageScopes = RuntimeScopesExtractor.extract(
+          makeSpec(SYSTEM_ARTIFACT, null, ImmutableMap.of("src", lookupSource, "stage", stage)),
+          WORKFLOW_ID, Collections.emptyMap(), TriggerMappedArguments.Result.empty(), NOOP_READER);
+      assertWildcardConnectionAndOauth(stageScopes);
+    }
+
+    Plugin userLookupSource = makePlugin(USER_ARTIFACT, "batchsource", "UserSrc",
+        Collections.emptyMap(), Collections.singletonMap("prop", "${x}"));
+    assertWildcardConnectionAndOauth(RuntimeScopesExtractor.extract(
+        makeSpec(SYSTEM_ARTIFACT, null, Collections.singletonMap("src", userLookupSource)),
+        WORKFLOW_ID, Collections.emptyMap(), TriggerMappedArguments.Result.empty(), NOOP_READER));
+
+    assertWildcardConnectionAndOauth(RuntimeScopesExtractor.extract(
+        makeSpec(USER_ARTIFACT, null, Collections.singletonMap("src", lookupSource)),
+        WORKFLOW_ID, Collections.emptyMap(), TriggerMappedArguments.Result.empty(), NOOP_READER));
+
+    // 3. Action stage + ${x} nested inside another macro's argument (${secure(k-${x})}) -> widened
+    Plugin nestedLookupSource = makePlugin("batchsource", "Src", Collections.emptyMap(),
+        Collections.singletonMap("prop", "${secure(k-${x})}"));
+    RuntimeScopes nestedScopes = RuntimeScopesExtractor.extract(
+        makeSpec(SYSTEM_ARTIFACT, null,
+            ImmutableMap.of("src", nestedLookupSource, "act", actionPlugin)),
+        WORKFLOW_ID, Collections.emptyMap(), TriggerMappedArguments.Result.empty(), NOOP_READER);
+    assertWildcardConnectionAndOauth(nestedScopes);
+    Assert.assertEquals(Collections.singleton("k-*"), nestedScopes.getSecrets());
+
+    // 4. Action stage + ${x} where x also has a launch value -> still widened, exact names kept
+    assertWildcardConnectionAndOauth(RuntimeScopesExtractor.extract(
+        makeSpec(SYSTEM_ARTIFACT, null,
+            ImmutableMap.of("src", lookupSource, "act", actionPlugin)),
+        WORKFLOW_ID, Collections.singletonMap("x", "literal-val"),
+        TriggerMappedArguments.Result.empty(), NOOP_READER));
+
+    RuntimeScopes launchConnScopes = RuntimeScopesExtractor.extract(
+        makeSpec(SYSTEM_ARTIFACT, null,
+            ImmutableMap.of("src", lookupSource, "act", actionPlugin)),
+        WORKFLOW_ID, Collections.singletonMap("x", "${conn(launch_conn)}"),
+        TriggerMappedArguments.Result.empty(), NOOP_READER);
+    Assert.assertEquals(ImmutableSet.of("launch_conn", RuntimeScopes.WILDCARD),
+        launchConnScopes.getConnections());
+    Assert.assertEquals(Collections.singleton(RuntimeScopes.OAUTH_WILDCARD),
+        launchConnScopes.getOauth());
+    Assert.assertTrue(launchConnScopes.hasExternalDynamicSecret());
+
+    // 5. Lookup appears only in runtime args, trigger args, app config, or connection properties
+    assertWildcardConnectionAndOauth(RuntimeScopesExtractor.extract(
+        makeSpec(SYSTEM_ARTIFACT, null, Collections.singletonMap("act", actionPlugin)),
+        WORKFLOW_ID, Collections.singletonMap("a", "${b}"),
+        TriggerMappedArguments.Result.empty(), NOOP_READER));
+
+    assertWildcardConnectionAndOauth(RuntimeScopesExtractor.extract(
+        makeSpec(SYSTEM_ARTIFACT, null, Collections.singletonMap("act", actionPlugin)),
+        WORKFLOW_ID, Collections.emptyMap(),
+        TriggerMappedArguments.Result.of(Collections.singletonMap("t", "${b}")), NOOP_READER));
+
+    assertWildcardConnectionAndOauth(RuntimeScopesExtractor.extract(
+        makeSpec(SYSTEM_ARTIFACT, "{\"note\":\"${x}\"}",
+            Collections.singletonMap("act", actionPlugin)),
+        WORKFLOW_ID, Collections.emptyMap(), TriggerMappedArguments.Result.empty(), NOOP_READER));
+
+    Plugin fixedSalesSource = makePlugin("batchsource", "Src", Collections.emptyMap(),
+        Collections.singletonMap("conn", "${conn(sales_db)}"));
+    RuntimeScopesExtractor.ConnectionReader salesReader = name -> "sales_db".equals(name)
+        ? Optional.of(Collections.singletonMap("token", "${x}"))
+        : Optional.empty();
+    RuntimeScopes connPropOnlyScopes = RuntimeScopesExtractor.extract(
+        makeSpec(SYSTEM_ARTIFACT, null,
+            ImmutableMap.of("src", fixedSalesSource, "act", actionPlugin)),
+        WORKFLOW_ID, Collections.emptyMap(), TriggerMappedArguments.Result.empty(), salesReader);
+    Assert.assertEquals(ImmutableSet.of("sales_db", RuntimeScopes.WILDCARD),
+        connPropOnlyScopes.getConnections());
+    Assert.assertEquals(Collections.singleton(RuntimeScopes.OAUTH_WILDCARD),
+        connPropOnlyScopes.getOauth());
+    Assert.assertTrue(connPropOnlyScopes.hasExternalDynamicSecret());
+
+    // 6. Escaped syntax error on the right still widens via ESCAPING_ON
+    Plugin escapedErrorSource = makePlugin("batchsource", "Src", Collections.emptyMap(),
+        Collections.singletonMap("prop", "${x} \\${unclosed"));
+    assertWildcardConnectionAndOauth(RuntimeScopesExtractor.extract(
+        makeSpec(SYSTEM_ARTIFACT, null,
+            ImmutableMap.of("src", escapedErrorSource, "act", actionPlugin)),
+        WORKFLOW_ID, Collections.emptyMap(), TriggerMappedArguments.Result.empty(), NOOP_READER));
+  }
+
+  @Test
+  public void testLookupFreeAndNonArgumentSettingAppsDoNotWidenOnLookup() {
+    Plugin lookupSource = makePlugin("batchsource", "Src", Collections.emptyMap(),
+        Collections.singletonMap("prop", "${x}"));
+    Plugin actionPlugin = makePlugin("action", "ArgSetter", Collections.emptyMap(),
+        Collections.emptyMap());
+
+    // 1. Action stage + fixed ${conn(sales_db)} with no lookup anywhere -> narrow scopes
+    Plugin fixedSalesSource = makePlugin("batchsource", "Src", Collections.emptyMap(),
+        Collections.singletonMap("conn", "${conn(sales_db)}"));
+    RuntimeScopes fixedSalesScopes = RuntimeScopesExtractor.extract(
+        makeSpec(SYSTEM_ARTIFACT, null,
+            ImmutableMap.of("src", fixedSalesSource, "act", actionPlugin)),
+        WORKFLOW_ID, Collections.emptyMap(), TriggerMappedArguments.Result.empty(), NOOP_READER);
+    Assert.assertEquals(Collections.singleton("sales_db"), fixedSalesScopes.getConnections());
+    Assert.assertTrue(fixedSalesScopes.getOauth().isEmpty());
+    Assert.assertTrue(fixedSalesScopes.hasExternalDynamicSecret());
+
+    // 2. No argument-setting stage + ${x} -> not widened
+    RuntimeScopes plainLookupScopes = RuntimeScopesExtractor.extract(
+        makeSpec(SYSTEM_ARTIFACT, null, Collections.singletonMap("src", lookupSource)),
+        WORKFLOW_ID, Collections.emptyMap(), TriggerMappedArguments.Result.empty(), NOOP_READER);
+    Assert.assertTrue(plainLookupScopes.getConnections().isEmpty());
+    Assert.assertTrue(plainLookupScopes.getOauth().isEmpty());
+    Assert.assertFalse(plainLookupScopes.hasExternalDynamicSecret());
+
+    // 3. Post-action only + ${x} -> not widened (hasExternalDynamicSecret remains true)
+    Plugin postActionPlugin = makePlugin("postaction", "EmailAlert", Collections.emptyMap(),
+        Collections.emptyMap());
+    RuntimeScopes postActionLookupScopes = RuntimeScopesExtractor.extract(
+        makeSpec(SYSTEM_ARTIFACT, null,
+            ImmutableMap.of("src", lookupSource, "post", postActionPlugin)),
+        WORKFLOW_ID, Collections.emptyMap(), TriggerMappedArguments.Result.empty(), NOOP_READER);
+    Assert.assertTrue(postActionLookupScopes.getConnections().isEmpty());
+    Assert.assertTrue(postActionLookupScopes.getOauth().isEmpty());
+    Assert.assertTrue(postActionLookupScopes.hasExternalDynamicSecret());
+
+    // 4. skipNormalMacroEvaluation only + ${x} -> not widened
+    RuntimeScopes skipMacroLookupScopes = RuntimeScopesExtractor.extract(
+        makeSpec(SYSTEM_ARTIFACT, null, Collections.singletonMap("src", lookupSource)),
+        WORKFLOW_ID,
+        Collections.singletonMap(SystemArguments.SKIP_NORMAL_MACRO_EVALUATION, "true"),
+        TriggerMappedArguments.Result.empty(), NOOP_READER);
+    Assert.assertTrue(skipMacroLookupScopes.getConnections().isEmpty());
+    Assert.assertTrue(skipMacroLookupScopes.getOauth().isEmpty());
+    Assert.assertFalse(skipMacroLookupScopes.hasExternalDynamicSecret());
+
+    // 5. USER-scoped "jdbc" driver only + ${x} -> not widened
+    Plugin userJdbc = makePlugin(USER_ARTIFACT, "jdbc", "mysql",
+        Collections.emptyMap(), Collections.emptyMap());
+    RuntimeScopes userJdbcLookupScopes = RuntimeScopesExtractor.extract(
+        makeSpec(SYSTEM_ARTIFACT, null,
+            ImmutableMap.of("src", lookupSource, "driver", userJdbc)),
+        WORKFLOW_ID, Collections.emptyMap(), TriggerMappedArguments.Result.empty(), NOOP_READER);
+    Assert.assertTrue(userJdbcLookupScopes.getConnections().isEmpty());
+    Assert.assertTrue(userJdbcLookupScopes.getOauth().isEmpty());
+    Assert.assertFalse(userJdbcLookupScopes.hasExternalDynamicSecret());
+  }
+
+  private static void assertWildcardConnectionAndOauth(RuntimeScopes scopes) {
+    Assert.assertEquals(Collections.singleton(RuntimeScopes.WILDCARD), scopes.getConnections());
+    Assert.assertEquals(Collections.singleton(RuntimeScopes.OAUTH_WILDCARD), scopes.getOauth());
+    Assert.assertTrue(scopes.hasExternalDynamicSecret());
   }
 
   @Test
