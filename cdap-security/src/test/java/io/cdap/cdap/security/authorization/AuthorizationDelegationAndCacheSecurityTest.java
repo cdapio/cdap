@@ -63,6 +63,7 @@ import io.cdap.cdap.proto.id.SystemAppEntityId;
 import io.cdap.cdap.proto.security.Authorizable;
 import io.cdap.cdap.proto.security.Credential;
 import io.cdap.cdap.proto.security.NamespacePermission;
+import io.cdap.cdap.proto.security.Permission;
 import io.cdap.cdap.proto.security.Principal;
 import io.cdap.cdap.proto.security.Role;
 import io.cdap.cdap.proto.security.StandardPermission;
@@ -1152,6 +1153,93 @@ public class AuthorizationDelegationAndCacheSecurityTest {
     Principal prPrincipal = new Principal("preview-runner", Principal.PrincipalType.USER,
         new Credential(prToken, Credential.CredentialType.INTERNAL));
     assertUnauthorized(() -> enforcer.enforce(dataprepConfig, prPrincipal, StandardPermission.GET));
+  }
+
+  /**
+   * Verifies that worker-delegated {@code EXTERNAL_USER} callers may delegate strictly
+   * {@link StandardPermission#GET} on {@code system.oauthrefreshtoken-<provider>-<credential>}
+   * secure keys to external RBAC (so instance-level users keep working while namespace-only users
+   * are rejected by RBAC), while mutations, {@code LIST}, malformed names, and other
+   * {@code system} secure keys stay denied locally.
+   */
+  @Test
+  public void testWorkerDelegatedSystemOAuthRefreshTokenKeyAccess() throws Exception {
+    CConfiguration cConf = CConfiguration.create();
+    cConf.setBoolean(Constants.Security.ENABLED, true);
+    cConf.setBoolean(Constants.Security.INTERNAL_AUTH_ENABLED, true);
+    cConf.setBoolean(Constants.Security.Authorization.ENABLED, true);
+
+    EntityId oauthKey = NamespaceId.SYSTEM.secureKey("oauthrefreshtoken-github-cred-1");
+    EntityId oauthClientCreds = NamespaceId.SYSTEM.secureKey("oauthclientcreds-github");
+    EntityId oauthAccessToken = NamespaceId.SYSTEM.secureKey("oauthaccesstoken-github-cred-1");
+    EntityId otherSystemKey = NamespaceId.SYSTEM.secureKey("other-secret");
+    EntityId prefixOnlyKey = NamespaceId.SYSTEM.secureKey("oauthrefreshtoken-");
+    EntityId missingCredKey = NamespaceId.SYSTEM.secureKey("oauthrefreshtoken-github");
+    EntityId trailingDashKey = NamespaceId.SYSTEM.secureKey("oauthrefreshtoken-github-");
+    EntityId leadingDashKey = NamespaceId.SYSTEM.secureKey("oauthrefreshtoken--cred-1");
+
+    AccessControllerSpi spi = mock(AccessControllerSpi.class);
+    when(spi.enforce(any(EntityId.class), any(Principal.class), any(Set.class)))
+        .thenAnswer(invocation -> {
+          EntityId entity = invocation.getArgument(0);
+          Principal p = invocation.getArgument(1);
+          Set<Permission> perms = invocation.getArgument(2);
+          if (!"admin".equals(p.getName())) {
+            throw new UnauthorizedException(p, perms, entity);
+          }
+          return new AuthorizationResponse.Builder()
+              .setAuthorized(AuthorizationResponse.AuthorizationStatus.AUTHORIZED)
+              .setAuditLogContext(AuditLogContext.Builder.defaultNotRequired())
+              .build();
+        });
+    AccessControllerInstantiator instantiator = mock(AccessControllerInstantiator.class);
+    when(instantiator.get()).thenReturn(spi);
+    InternalAccessEnforcer internalEnforcer = new InternalAccessEnforcer(
+        cConf, tokenManager, accessTokenCodec);
+    DefaultAccessEnforcer enforcer = new DefaultAccessEnforcer(
+        cConf, instantiator, internalEnforcer, resolver, metricsService);
+
+    AtomicReference<VerifiedCaller> activeCaller = new AtomicReference<>();
+    enforcer.setCallerIdentityAccessor(() -> Optional.ofNullable(activeCaller.get()));
+
+    Credential adminCred = cipherService.wrapExternalCredential("admin", "admin-bearer");
+    Principal admin = new Principal("admin", Principal.PrincipalType.USER, adminCred);
+    Credential aliceCred = cipherService.wrapExternalCredential("alice", "alice-bearer");
+    Principal alice = new Principal("alice", Principal.PrincipalType.USER, aliceCred);
+
+    for (WorkerScope scope : Arrays.asList(WorkerScope.PREVIEW_RUNNER, WorkerScope.TASK_WORKER)) {
+      activeCaller.set(new VerifiedCaller.Builder(CallerTrustTier.EXTERNAL_USER, "admin")
+          .setCredential(adminCred)
+          .setDelegatedViaWorker(scope)
+          .setBoundNamespace("ns1")
+          .build());
+      enforcer.enforce(oauthKey, admin, StandardPermission.GET);
+      assertUnauthorized(() -> enforcer.enforce(oauthKey, admin, StandardPermission.LIST));
+      assertUnauthorized(() -> enforcer.enforce(oauthKey, admin, StandardPermission.UPDATE));
+      assertUnauthorized(() -> enforcer.enforce(oauthKey, admin, StandardPermission.DELETE));
+      assertUnauthorized(() -> enforcer.enforce(oauthClientCreds, admin, StandardPermission.GET));
+      assertUnauthorized(() -> enforcer.enforce(oauthAccessToken, admin, StandardPermission.GET));
+      assertUnauthorized(() -> enforcer.enforce(otherSystemKey, admin, StandardPermission.GET));
+      assertUnauthorized(() -> enforcer.enforce(prefixOnlyKey, admin, StandardPermission.GET));
+      assertUnauthorized(() -> enforcer.enforce(missingCredKey, admin, StandardPermission.GET));
+      assertUnauthorized(() -> enforcer.enforce(trailingDashKey, admin, StandardPermission.GET));
+      assertUnauthorized(() -> enforcer.enforce(leadingDashKey, admin, StandardPermission.GET));
+      assertUnauthorized(() -> enforcer.enforceOnParent(
+          EntityType.SECUREKEY, NamespaceId.SYSTEM, admin, StandardPermission.LIST));
+
+      activeCaller.set(new VerifiedCaller.Builder(CallerTrustTier.EXTERNAL_USER, "alice")
+          .setCredential(aliceCred)
+          .setDelegatedViaWorker(scope)
+          .setBoundNamespace("ns1")
+          .build());
+      assertUnauthorized(() -> enforcer.enforce(oauthKey, alice, StandardPermission.GET));
+    }
+    // External RBAC SPI is consulted only for GET on the valid oauthrefreshtoken key (4 calls:
+    // admin + alice across PREVIEW_RUNNER and TASK_WORKER), never for rejected local checks.
+    verify(spi, times(4)).enforce(
+        eq(oauthKey), any(Principal.class), eq(Collections.singleton(StandardPermission.GET)));
+    verify(spi, times(4)).enforce(any(EntityId.class), any(Principal.class), any(Set.class));
+    activeCaller.set(null);
   }
 
   /**

@@ -54,12 +54,10 @@ import io.cdap.cdap.common.encryption.guice.UserCredentialAeadEncryptionModule;
 import io.cdap.cdap.common.guice.ConfigModule;
 import io.cdap.cdap.common.guice.IOModule;
 import io.cdap.cdap.common.http.CommonNettyHttpServiceBuilder;
-import io.cdap.cdap.common.http.DefaultCallerIdentityAccessor;
 import io.cdap.cdap.common.io.Codec;
 import io.cdap.cdap.common.logging.LoggingContext;
 import io.cdap.cdap.common.metrics.NoOpMetricsCollectionService;
 import io.cdap.cdap.common.namespace.NamespaceQueryAdmin;
-import io.cdap.cdap.common.security.auth.CallerIdentityAccessor;
 import io.cdap.cdap.common.security.auth.CallerTrustTier;
 import io.cdap.cdap.common.security.auth.ChannelAuthenticationMode;
 import io.cdap.cdap.common.security.auth.EndpointAuthAnnotationScanner;
@@ -68,7 +66,6 @@ import io.cdap.cdap.common.security.auth.InternalCallAuthorizer;
 import io.cdap.cdap.common.security.auth.ServiceEndpointAuthPolicy;
 import io.cdap.cdap.common.security.auth.TaskDelegationTokenIssuer;
 import io.cdap.cdap.common.security.auth.TokenClaimsCodec;
-import io.cdap.cdap.common.security.auth.VerifiedCaller;
 import io.cdap.cdap.common.security.auth.WorkerScope;
 import io.cdap.cdap.common.service.Services;
 import io.cdap.cdap.data2.datafabric.dataset.service.executor.DatasetAdminOpHTTPHandler;
@@ -230,11 +227,16 @@ public class RedTeamFiveAttackerClassesTest {
     grantedAuthorizables = new ArrayList<>();
     Principal alice = new Principal("alice", Principal.PrincipalType.USER);
     Principal bob = new Principal("bob", Principal.PrincipalType.USER);
+    Principal oauthAdmin = new Principal("oauthadmin", Principal.PrincipalType.USER);
     grantAndTrack(Authorizable.fromEntityId(new NamespaceId(NS1).secureKey("k1")), alice,
         EnumSet.of(StandardPermission.GET, StandardPermission.UPDATE, StandardPermission.DELETE));
     grantAndTrack(
         Authorizable.fromEntityId(new NamespaceId(NS1).secureKey("oauthrefreshtoken-github-cred1")),
         alice, EnumSet.of(StandardPermission.GET));
+    grantAndTrack(
+        Authorizable.fromEntityId(
+            NamespaceId.SYSTEM.secureKey("oauthrefreshtoken-github-cred1")),
+        oauthAdmin, EnumSet.of(StandardPermission.GET));
     grantAndTrack(Authorizable.fromEntityId(new ConnectionEntityId(NS1, "c1")),
         alice, EnumSet.of(StandardPermission.GET, StandardPermission.USE));
     grantAndTrack(Authorizable.fromEntityId(new NamespaceId(NS2).secureKey("k1")), bob,
@@ -362,7 +364,7 @@ public class RedTeamFiveAttackerClassesTest {
         .setHost("127.0.0.1")
         .setPort(0)
         .setHttpHandlers(new StudioProxyStubHandler(
-            authorizer, realAccessEnforcer, masterAuthContext, new DefaultCallerIdentityAccessor()))
+            authorizer, realAccessEnforcer, masterAuthContext))
         .build();
     studioServer.start();
     studioServerAddr = studioServer.getBindAddress();
@@ -535,15 +537,28 @@ public class RedTeamFiveAttackerClassesTest {
         "/v3/namespaces/system/apps/pipeline/services/studio/methods/v1/namespaces/ns1/connections/c1",
         "alice", wrappedAliceHdr, null));
 
-    // Worker-delegated OAuth credential read enforces on the bound incoming namespace (ns1):
-    // granted ns1 secureKey succeeds (200), ungranted ns1 secureKey fails (403), and direct
-    // system or cross-namespace secureKey access stays blocked (403).
-    Assert.assertEquals(200, callOn(studioServerAddr, "GET",
+    // Worker-delegated OAuth credential read enforces on the system namespace (where OAuth
+    // credentials are stored), not the bound namespace: alice (ns1-only grant) gets 403, while
+    // oauthadmin (system grant) gets 200 on the granted credential, 403 on ungranted credentials,
+    // and 403 on direct system secureKey reads via SecureStoreHandler.
+    Assert.assertEquals(403, callOn(studioServerAddr, "GET",
         "/v3/namespaces/system/apps/pipeline/services/studio/methods/v1/oauth/provider/github/credential/cred1",
         "alice", wrappedAliceHdr, null));
+    Credential adminOuter = cipherService.wrapExternalCredential("oauthadmin", "oauth-admin");
+    WrappedWorkerCredential wrappedAdmin = cipherService.wrapForWorker(
+        WorkerScope.TASK_WORKER, "oauthadmin", adminOuter,
+        new WorkerWrapContext(NS1, "task-1b", System.currentTimeMillis() + 60_000L));
+    String wrappedAdminHdr = wrappedAdmin.getWireType().getQualifiedName()
+        + " " + wrappedAdmin.getWireValue();
+    Assert.assertEquals(200, callOn(studioServerAddr, "GET",
+        "/v3/namespaces/system/apps/pipeline/services/studio/methods/v1/oauth/provider/github/credential/cred1",
+        "oauthadmin", wrappedAdminHdr, null));
     Assert.assertEquals(403, callOn(studioServerAddr, "GET",
         "/v3/namespaces/system/apps/pipeline/services/studio/methods/v1/oauth/provider/github/credential/cred-denied",
-        "alice", wrappedAliceHdr, null));
+        "oauthadmin", wrappedAdminHdr, null));
+    Assert.assertEquals(403, call("GET",
+        "/v3/namespaces/system/securekeys/oauthrefreshtoken-github-cred1",
+        "oauthadmin", wrappedAdminHdr, null));
     Assert.assertEquals(403, call("GET",
         "/v3/namespaces/system/securekeys/oauthrefreshtoken-github-cred1",
         "alice", wrappedAliceHdr, null));
@@ -633,7 +648,7 @@ public class RedTeamFiveAttackerClassesTest {
         call("DELETE", "/v3/namespaces/ns2/securekeys/k1", "bob", wrappedBobHdr, null));
     Assert.assertEquals(403,
         call("GET", "/v3/namespaces/ns1/securekeys/k1", "bob", wrappedBobHdr, null));
-    // PreviewRunner-wrapped bob is bound to ns2 and lacks ns2 OAuth secureKey grant -> 403
+    // PreviewRunner-wrapped bob is bound to ns2 and lacks system OAuth secureKey grant -> 403
     Assert.assertEquals(403, callOn(studioServerAddr, "GET",
         "/v3/namespaces/system/apps/pipeline/services/studio/methods/v1/oauth/provider/github/credential/cred1",
         "bob", wrappedBobHdr, null));
@@ -968,15 +983,12 @@ public class RedTeamFiveAttackerClassesTest {
     private final InternalCallAuthorizer authorizer;
     private final AccessEnforcer accessEnforcer;
     private final AuthenticationContext authenticationContext;
-    private final CallerIdentityAccessor callerIdentityAccessor;
 
     StudioProxyStubHandler(InternalCallAuthorizer authorizer, AccessEnforcer accessEnforcer,
-        AuthenticationContext authenticationContext,
-        CallerIdentityAccessor callerIdentityAccessor) {
+        AuthenticationContext authenticationContext) {
       this.authorizer = authorizer;
       this.accessEnforcer = accessEnforcer;
       this.authenticationContext = authenticationContext;
-      this.callerIdentityAccessor = callerIdentityAccessor;
     }
 
     @GET
@@ -1014,20 +1026,11 @@ public class RedTeamFiveAttackerClassesTest {
         throws Exception {
       authorizer.requireTier(CallerTrustTier.SYSTEM, CallerTrustTier.EXTERNAL_USER,
           CallerTrustTier.RUNTIME);
-      NamespaceId authNamespace = callerIdentityAccessor.getVerifiedCaller()
-          .filter(caller -> caller.getTrustTier() == CallerTrustTier.EXTERNAL_USER
-              && caller.isDelegatedViaWorker())
-          .flatMap(VerifiedCaller::getBoundNamespace)
-          .map(String::trim)
-          .filter(ns -> !ns.isEmpty()
-              && !NamespaceId.SYSTEM.getNamespace().equalsIgnoreCase(ns))
-          .map(NamespaceId::new)
-          .orElse(NamespaceId.SYSTEM);
       String key = "oauthrefreshtoken-"
           + provider.toLowerCase(Locale.ROOT) + "-" + credential.toLowerCase(Locale.ROOT);
-      accessEnforcer.enforce(authNamespace.secureKey(key), authenticationContext.getPrincipal(),
-          StandardPermission.GET);
-      responder.sendString(HttpResponseStatus.OK, authNamespace.getNamespace() + "/" + key);
+      accessEnforcer.enforce(NamespaceId.SYSTEM.secureKey(key),
+          authenticationContext.getPrincipal(), StandardPermission.GET);
+      responder.sendString(HttpResponseStatus.OK, NamespaceId.SYSTEM.getNamespace() + "/" + key);
     }
   }
 

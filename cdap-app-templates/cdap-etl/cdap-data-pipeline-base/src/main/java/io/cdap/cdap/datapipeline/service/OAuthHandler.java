@@ -299,12 +299,8 @@ public class OAuthHandler extends AbstractSystemHttpServiceHandler {
                                  @PathParam("provider") String provider,
                                  @PathParam("credential") String credentialId) {
     respond(responder, () -> {
-      String refreshTokenKey = OAuthStore.getRefreshTokenKey(provider, credentialId);
-      NamespaceId authNamespace = getContext().getDelegatedNamespace()
-          .filter(ns -> !NamespaceId.SYSTEM.getNamespace().equalsIgnoreCase(ns))
-          .map(NamespaceId::new)
-          .orElse(NamespaceId.SYSTEM);
-      enforceOnSecureKey(authNamespace, refreshTokenKey, StandardPermission.GET);
+      enforceOnSecureKey(OAuthStore.getRefreshTokenKey(provider, credentialId),
+          StandardPermission.GET);
       OAuthProvider oauthProvider = getProvider(provider);
 
       // 1. Check if a valid cached access token is already available
@@ -751,15 +747,8 @@ public class OAuthHandler extends AbstractSystemHttpServiceHandler {
    * Enforces the given permission on the secure key in the system namespace that backs the OAuth data.
    */
   private void enforceOnSecureKey(String secureKey, StandardPermission permission) {
-    enforceOnSecureKey(NamespaceId.SYSTEM, secureKey, permission);
-  }
-
-  /**
-   * Enforces the given permission on the given secure key in {@code namespace}.
-   */
-  private void enforceOnSecureKey(NamespaceId namespace, String secureKey,
-      StandardPermission permission) {
-    getContext().getContextAccessEnforcer().enforce(namespace.secureKey(secureKey), permission);
+    getContext().getContextAccessEnforcer().enforce(
+        NamespaceId.SYSTEM.secureKey(secureKey), permission);
   }
 
   private void respond(HttpServiceResponder responder, EndpointRunnable runnable) {
